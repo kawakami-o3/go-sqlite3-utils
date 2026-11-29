@@ -9,8 +9,6 @@ import (
 	"math"
 	"os"
 	"strconv"
-
-	u "github.com/kawakami-o3/undergo"
 )
 
 const (
@@ -32,20 +30,24 @@ func debug(msg ...interface{}) {
 	//fmt.Println(msg...)
 }
 
-/***********************************************************
+/*
+**********************************************************
 
 schema_master
 CREATE TABLE sqlite_master(
+
 	type text,
 	name text,
 	tbl_name text,
 	rootpage integer,
 	sql text
+
 );
 
 type =>  'table', 'index', 'view', or 'trigger'
 
-***********************************************************/
+**********************************************************
+*/
 func toInt(bytes []byte) int {
 	l := len(bytes)
 	ret := 0
@@ -87,7 +89,7 @@ func parseInteriorIndexPage(page *Page, bytes []byte, pageNum int, header *Heade
 
 		childPageNumber := toInt(fetch(bytes, cellOffset, 4))
 		delta += 4
-		debug("0x02:offset:", u.S16(cellOffset), page.startCellPtr, u.S16(pageSize*(pageNum-1)))
+		debug("0x02:offset:", fmt.Sprintf("%x", cellOffset), page.startCellPtr, fmt.Sprintf("%x", pageSize*(pageNum-1)))
 		debug("0x02:child:", childPageNumber, fetch(bytes, cellOffset, 4))
 
 		//v, i = decodeVarint32(fetch(bytes, cellOffset+delta, 8))
@@ -289,8 +291,9 @@ func parseLeafTablePage(page *Page, bytes []byte, pageNum int, header *Header) (
 			overflow := fetchInt(bytes, cellOffset+delta+nLocal, 4)
 			for overflow > 0 {
 				nPage := payloadSize - nLocal
-				if nPage > header.usableSize {
-					nPage = header.usableSize
+				// Each overflow page starts with a 4-byte next-page number.
+				if nPage > header.usableSize-4 {
+					nPage = header.usableSize - 4
 				}
 				payloadBytes = append(payloadBytes, fetchCopy(bytes, (overflow-1)*pageSize+4, nPage)...)
 				overflow = fetchInt(bytes, (overflow-1)*pageSize, 4)
@@ -693,8 +696,25 @@ func walkPage(page *Page, pageType int) []*Page {
 	if page.pageType == pageType {
 		ret = append(ret, page)
 	}
-	for _, p := range page.children {
+	for _, p := range orderedChildren(page) {
 		ret = append(ret, walkPage(p, pageType)...)
+	}
+	return ret
+}
+
+// orderedChildren returns the children of an interior page in key order:
+// the left children in cell order, then the right-most child.
+func orderedChildren(page *Page) []*Page {
+	ret := []*Page{}
+	if page.pageType == interiorTable {
+		for _, r := range page.rows {
+			if c, ok := page.children[r.childPageNumber]; ok {
+				ret = append(ret, c)
+			}
+		}
+	}
+	if c, ok := page.children[page.rightPtr]; ok && page.rightPtr != 0 {
+		ret = append(ret, c)
 	}
 	return ret
 }
@@ -710,9 +730,7 @@ func makeTables(pages []*Page) (map[string]*Table, error) {
 	if firstPageType == leafTable {
 		masterPages = append(masterPages, pages[0])
 	} else if firstPageType == interiorTable {
-		for _, page := range pages[0].children {
-			masterPages = append(masterPages, page)
-		}
+		masterPages = walkPage(pages[0], leafTable)
 	} else {
 		panic("!!!")
 	}
