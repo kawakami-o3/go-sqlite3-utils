@@ -2,97 +2,82 @@ package sqlite3utils
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"regexp"
+	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
 )
 
-func execSQLite(filename string, queries []string) {
-	script, _ := filepath.Abs("./script/sqlite.rb")
-	escape := regexp.MustCompile(`'`)
-	for _, q := range queries {
-		q = escape.ReplaceAllString(q, "\\'")
-		//fmt.Print("Query> " + q)
-		//out, err := exec.Command("ruby", script, filename, q).Output()
-		err := exec.Command("ruby", script, filename, q).Run()
-		//fmt.Print("Result> " + string(out))
-		if err != nil {
-			panic(err)
-		}
-	}
-}
-
-func rmSQLite(filename string) {
-	_, err := os.Stat(filename)
-	if err == nil {
-		err := exec.Command("rm", filename).Run()
-		if err != nil {
-			panic(err)
-		}
-	}
-}
-
 func TestSimpleLoad(t *testing.T) {
-	filename := "/tmp/test.db"
-	rmSQLite(filename)
+	path := sqlitecli.NewDB(t, `
+CREATE TABLE person(id integer, name text, hp integer);
+INSERT INTO person VALUES (1, 'hoge', 10);
+INSERT INTO person VALUES (2, 'foo', 100);
+INSERT INTO person VALUES (3, 'bar', 1000);
+`)
 
-	execSQLite(filename, []string{
-		"CREATE TABLE person(id integer, name text, hp integer);",
-		"INSERT INTO person VALUES (1, \"hoge\", 10);",
-		"INSERT INTO person VALUES (2, \"foo\", 100);",
-		"INSERT INTO person VALUES (3, \"bar\", 1000);",
-	})
-
-	pages, _ := Load(filename)
-	assert.Equal(t, pages.Tables["person"].Entries[0].Datas[0].Value, "1", "Should be same")
-	assert.Equal(t, pages.Tables["person"].Entries[0].Datas[1].Value, "hoge", "Should be same")
-	assert.Equal(t, pages.Tables["person"].Entries[1].Datas[0].Value, "2", "Should be same")
-	assert.Equal(t, pages.Tables["person"].Entries[1].Datas[1].Value, "foo", "Should be same")
-	assert.Equal(t, pages.Tables["person"].Entries[2].Datas[0].Value, "3", "Should be same")
-	assert.Equal(t, pages.Tables["person"].Entries[2].Datas[1].Value, "bar", "Should be same")
-
-	//pp.Println(pages.Tables["person"])
-
-	rmSQLite(filename)
-}
-
-/*
-func TestSvn(t *testing.T) {
-	//filename := "/home/vagrant/simple.wc.db"
-	filename := "/home/vagrant/wc.db"
-
-	//Load(filename)
-	pages, _ := Load(filename)
-
-	for _, e := range pages.Tables["NODES"].Entries {
-		pp.Println(e.Datas[5].Value)
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	//pp.Println(len(pages.Tables["NODES"].Entries))
+	want := [][]string{{"1", "hoge"}, {"2", "foo"}, {"3", "bar"}}
+	entries := s.Tables["person"].Entries
+	if len(entries) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(entries), len(want))
+	}
+	for i, w := range want {
+		for j, v := range w {
+			if got := entries[i].Datas[j].Value; got != v {
+				t.Errorf("row %d col %d: got %q, want %q", i, j, got, v)
+			}
+		}
+	}
 }
-*/
 
+// TestManyRows spans several leaf pages under an interior table page.
+func TestManyRows(t *testing.T) {
+	const n = 5000
+	var sql strings.Builder
+	sql.WriteString("CREATE TABLE person(id integer, name text);\nBEGIN;\n")
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&sql, "INSERT INTO person VALUES (%d, 'abc');\n", i)
+	}
+	sql.WriteString("COMMIT;\n")
+	path := sqlitecli.NewDB(t, sql.String())
+
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := s.Tables["person"].Entries
+	if len(entries) != n {
+		t.Fatalf("got %d rows, want %d", len(entries), n)
+	}
+	for i, e := range entries {
+		if got, want := e.Datas[0].Value, fmt.Sprint(i+1); got != want {
+			t.Fatalf("row %d: got id %q, want %q", i, got, want)
+		}
+	}
+}
+
+// TestOverflow stores a value larger than a page, so its payload continues on
+// overflow pages.
 func TestOverflow(t *testing.T) {
-	filename := "/tmp/test.db"
-	//rmSQLite(filename)
+	big := strings.Repeat("x", 10000)
+	path := sqlitecli.NewDB(t, fmt.Sprintf(`
+CREATE TABLE t(id integer, body text);
+INSERT INTO t VALUES (1, '%s');
+`, big))
 
-	cmd := []string{"CREATE TABLE person(id integer, name text);"}
-
-	//for i := 0; i < 4096; i++ {
-	//for i := 0; i < 128; i++ {
-	for i := 1; i < 10000000; i++ {
-		cmd = append(cmd, fmt.Sprintf("INSERT INTO person VALUES (%d, \"abc\");", i))
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	//execSQLite(filename, cmd)
-
-	Load(filename)
-	//pages, _ := Load(filename)
-	//pp.Print(pages.Header)
-	//pp.Print(pages)
-
-	//rmSQLite(filename)
+	entries := s.Tables["t"].Entries
+	if len(entries) != 1 {
+		t.Fatalf("got %d rows, want 1", len(entries))
+	}
+	if got := entries[0].Datas[1].Value; got != big {
+		t.Errorf("body: got %d bytes, want %d", len(got), len(big))
+	}
 }

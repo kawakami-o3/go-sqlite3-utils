@@ -1,64 +1,35 @@
+// Command simple prints every row of every table in a SQLite database file.
+//
+//	sqlite3 /tmp/test.db "CREATE TABLE person(id integer, name text); INSERT INTO person VALUES (1, 'hoge');"
+//	go run ./_example/simple /tmp/test.db
 package main
 
 import (
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"regexp"
+	"strings"
 
 	sqlite3utils "github.com/kawakami-o3/go-sqlite3-utils"
 )
 
-func execSQLite(filename string, queries []string) {
-	script, _ := filepath.Abs("../../script/sqlite.rb")
-	escape := regexp.MustCompile(`'`)
-	for _, q := range queries {
-		q = escape.ReplaceAllString(q, "\\'")
-		//fmt.Print("Query> " + q)
-		//out, err := exec.Command("ruby", script, filename, q).Output()
-		err := exec.Command("ruby", script, filename, q).Run()
-		//fmt.Print("Result> " + string(out))
-		if err != nil {
-			panic(err)
-		}
-	}
-}
-
-func rmSQLite(filename string) {
-	_, err := os.Stat(filename)
-	if err == nil {
-		err := exec.Command("rm", filename).Run()
-		if err != nil {
-			panic(err)
-		}
-	}
-}
-
 func main() {
-	filename := "/tmp/test.db"
-	rmSQLite(filename)
-
-	execSQLite(filename, []string{
-		"CREATE TABLE person(id integer, name text);",
-		"INSERT INTO person VALUES (1, \"hoge\");",
-		"INSERT INTO person VALUES (2, \"foo\");",
-		"INSERT INTO person VALUES (3, \"bar\");",
-	})
-
-	pages, _ := sqlite3utils.Load(filename)
-	fmt.Print(pages.Tables["person"].Entries[0].Datas[0].Value)
-	fmt.Print("|")
-	fmt.Print(pages.Tables["person"].Entries[0].Datas[1].Value)
-	fmt.Println()
-	fmt.Print(pages.Tables["person"].Entries[1].Datas[0].Value)
-	fmt.Print("|")
-	fmt.Print(pages.Tables["person"].Entries[1].Datas[1].Value)
-	fmt.Println()
-	fmt.Print(pages.Tables["person"].Entries[2].Datas[0].Value)
-	fmt.Print("|")
-	fmt.Print(pages.Tables["person"].Entries[2].Datas[1].Value)
-	fmt.Println()
-
-	rmSQLite(filename)
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: simple <db file>")
+		os.Exit(2)
+	}
+	s, err := sqlite3utils.Load(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	for name, table := range s.Tables {
+		fmt.Println("--", name)
+		for _, e := range table.Entries {
+			vals := make([]string, len(e.Datas))
+			for i, d := range e.Datas {
+				vals[i] = d.Value
+			}
+			fmt.Println(strings.Join(vals, "|"))
+		}
+	}
 }

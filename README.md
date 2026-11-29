@@ -1,33 +1,28 @@
-# go-sqlite-utils
-[![Go Report Card](https://goreportcard.com/badge/github.com/kawakami-o3/go-sqlite3-utils)](https://goreportcard.com/report/github.com/kawakami-o3/go-sqlite3-utils)
-[![Build Status](https://travis-ci.org/kawakami-o3/go-sqlite3-utils.svg?branch=master)](https://travis-ci.org/kawakami-o3/go-sqlite3-utils)
+# go-sqlite3-utils
+[![test](https://github.com/kawakami-o3/go-sqlite3-utils/actions/workflows/test.yml/badge.svg)](https://github.com/kawakami-o3/go-sqlite3-utils/actions/workflows/test.yml)
 
-Pure Go Libraries for manipulating a SQLite file.
+A hand-written, pure Go implementation of SQLite, aiming for on-disk
+compatibility with the reference `sqlite3`.
 
-## Installation
-
-```
-go get github.com/kawakami-o3/go-sqlite3-utils
-```
+Work in progress: today the package can only read a database file into memory.
+This reader will be replaced by a pager / B-tree based implementation.
 
 ## Usage
 
-Load the SQLite file, ```/tmp/test.db```,
-
-```
-sqlite3utils.Load("/tmp/test.db")
-```
-
-Get the first value at the second row in the table, "person",
-
-```
-pages.Tables["person"].Entries[1].Datas[0].Value
+```go
+s, err := sqlite3utils.Load("/tmp/test.db")
+// first value of the second row in table "person"
+v := s.Tables["person"].Entries[1].Datas[0].Value
 ```
 
-## Todo
+See [_example/simple](_example/simple) for a runnable example.
 
-- [x] Complicated file: Now, the parser can read wc.db of subversion.
-- [x] Overflow page
-- [ ] Schema parser
-- [ ] Index page
-- [ ] Writer
+## Development
+
+Tests use the reference `sqlite3` command-line shell as an oracle. It is taken
+from `$SQLITE3` if set, otherwise from `PATH`; tests that need it are skipped
+when it is missing.
+
+```bash
+go test ./...
+```
