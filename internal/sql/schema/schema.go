@@ -102,7 +102,7 @@ func Load(p *pager.Pager) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	for c.First(); !c.Eof(); c.Next() {
+	for err = c.First(); err == nil && !c.Eof(); err = c.Next() {
 		payload, err := c.Payload()
 		if err != nil {
 			return nil, err
@@ -125,6 +125,9 @@ func Load(p *pager.Pager) (*Schema, error) {
 			continue
 		}
 		s.tables[strings.ToLower(t.Name)] = t
+	}
+	if err != nil {
+		return nil, err
 	}
 	return s, nil
 }

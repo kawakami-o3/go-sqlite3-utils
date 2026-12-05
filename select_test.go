@@ -1,11 +1,13 @@
 package sqlite3utils_test
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -117,17 +119,141 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
+type selectCase struct {
+	name   string
+	setup  string
+	tables []string
+}
+
+// multiPageCases are tables that span many pages: deep trees, trees with
+// empty leaves left by deletes, free pages, pointer-map pages, and a
+// sqlite_schema that itself spans pages.
+func multiPageCases() []selectCase {
+	var many strings.Builder
+	many.WriteString("PRAGMA page_size = 512;\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&many, "CREATE TABLE t%d(a, b);\n", i)
+	}
+	many.WriteString("INSERT INTO t0 VALUES (1, 2); INSERT INTO t299 VALUES (3, 4);\n")
+	return []selectCase{
+		{
+			name: "deep tree",
+			setup: `PRAGMA page_size = 512;
+				CREATE TABLE t(a INTEGER PRIMARY KEY, b, c REAL);
+				WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+				INSERT INTO t SELECT i * 7, randomblob(i % 40), i / 3.0 FROM n;`,
+			tables: []string{"t"},
+		},
+		{
+			name: "deletes",
+			setup: `PRAGMA page_size = 512;
+				CREATE TABLE t(a, b);
+				WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+				INSERT INTO t SELECT i, randomblob(30) FROM n;
+				DELETE FROM t WHERE a % 3 = 0 OR a BETWEEN 1000 AND 3000;
+				CREATE TABLE gone(a, b);
+				WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+				INSERT INTO gone SELECT i, randomblob(30) FROM n;
+				DELETE FROM gone;`,
+			tables: []string{"t", "gone"},
+		},
+		{
+			name: "autovacuum",
+			setup: `PRAGMA page_size = 512;
+				PRAGMA auto_vacuum = FULL;
+				CREATE TABLE t(a, b);
+				WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+				INSERT INTO t SELECT i, randomblob(i % 600) FROM n;
+				DELETE FROM t WHERE a % 4 = 0;`,
+			tables: []string{"t"},
+		},
+		{
+			name:   "many tables",
+			setup:  many.String(),
+			tables: []string{"sqlite_schema", "t0", "t150", "t299"},
+		},
+	}
+}
+
+// overflowCases store single blobs whose payloads sit on the boundaries of
+// the overflow rules (fileformat2.html, "B-tree Cell Format"), for several
+// usable sizes U. Contents are random so that a misplaced byte shows up.
+func overflowCases() []selectCase {
+	var cases []selectCase
+	for _, cfg := range []struct {
+		pageSize, reserved int
+	}{{512, 0}, {4096, 0}, {65536, 0}, {1024, 8}, {4096, 33}} {
+		u := cfg.pageSize - cfg.reserved
+		x := u - 35             // largest payload kept entirely in the cell
+		m := (u-12)*32/255 - 23 // smallest local part when spilling
+		var payloads []int
+		for _, p := range []int{x - 1, x, x + 1, x + 2} {
+			payloads = append(payloads, p)
+		}
+		for n := 1; n <= 2; n++ {
+			// Local part exactly X (the largest K), and one byte more,
+			// which wraps K past X so the local part drops to M.
+			p := m + n*(u-4) + (x - m)
+			payloads = append(payloads, p-1, p, p+1)
+			// Overflow pages filled exactly when the local part is M.
+			p = m + n*(u-4)
+			payloads = append(payloads, p-1, p, p+1)
+		}
+		var setup strings.Builder
+		if cfg.reserved > 0 {
+			fmt.Fprintf(&setup, ".filectrl reserve_bytes %d\n", cfg.reserved)
+		}
+		fmt.Fprintf(&setup, "PRAGMA page_size = %d;\nCREATE TABLE t(b);\n", cfg.pageSize)
+		for _, p := range payloads {
+			// A one-column record holding a blob of n bytes has a 1-byte
+			// header size and the varint of serial type 2n+12.
+			n := blobLenForPayload(p)
+			if n < 0 {
+				continue
+			}
+			fmt.Fprintf(&setup, "INSERT INTO t VALUES (randomblob(%d));\n", n)
+		}
+		// Text whose multi-byte characters straddle overflow page boundaries.
+		fmt.Fprintf(&setup, "CREATE TABLE s(a TEXT);\n"+
+			"INSERT INTO s VALUES (replace(hex(zeroblob(%d)), '00', 'あい'));\n", 3*u)
+		cases = append(cases, selectCase{
+			name:   fmt.Sprintf("overflow page size %d reserved %d", cfg.pageSize, cfg.reserved),
+			setup:  setup.String(),
+			tables: []string{"t", "s"},
+		})
+	}
+	return cases
+}
+
+// blobLenForPayload returns the blob length n whose one-column record is
+// exactly p bytes long, or -1 if no such n exists.
+func blobLenForPayload(p int) int {
+	for n := p - 12; n <= p; n++ {
+		if n < 0 {
+			continue
+		}
+		st := uint64(2*n + 12)
+		hdr := 1
+		for v := st; ; v >>= 7 {
+			hdr++
+			if v < 0x80 {
+				break
+			}
+		}
+		if hdr+n == p {
+			return n
+		}
+	}
+	return -1
+}
+
 // TestSelectStar builds databases with sqlite3 and checks that
 // `SELECT * FROM table` returns exactly what sqlite3 returns: the same
 // column names, the same rows in the same order, and every value with the
 // same type and content (REALs bit for bit). It also checks that EXPLAIN
 // produces the same sequence of opcodes.
 func TestSelectStar(t *testing.T) {
-	cases := []struct {
-		name   string
-		setup  string
-		tables []string
-	}{
+	cases := []selectCase{
 		{
 			name: "integers",
 			setup: `CREATE TABLE t(a);
@@ -238,6 +364,8 @@ func TestSelectStar(t *testing.T) {
 			tables: []string{"sqlite_schema", "sqlite_master", "t", "s", "sqlite_sequence"},
 		},
 	}
+	cases = append(cases, multiPageCases()...)
+	cases = append(cases, overflowCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			db := sqlitecli.NewDB(t, c.setup)
@@ -280,10 +408,6 @@ func TestSelectStar(t *testing.T) {
 // where sqlite3 has one.
 func TestSelectErrors(t *testing.T) {
 	db := sqlitecli.NewDB(t, `CREATE TABLE t(a);
-		CREATE TABLE big(a);
-		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
-		INSERT INTO big SELECT i FROM n;
-		CREATE TABLE wide(a); INSERT INTO wide VALUES (zeroblob(5000));
 		CREATE TABLE nr(a PRIMARY KEY) WITHOUT ROWID;
 		CREATE TABLE def(a); INSERT INTO def VALUES (1);
 		ALTER TABLE def ADD COLUMN b DEFAULT 5;
@@ -292,8 +416,6 @@ func TestSelectErrors(t *testing.T) {
 		CREATE VIEW v AS SELECT * FROM t;`)
 	cases := []struct{ sql, want string }{
 		{"SELECT * FROM nope", "no such table: nope"},
-		{"SELECT * FROM big", "unsupported: table spans more than one page"},
-		{"SELECT * FROM wide", "unsupported: row with rowid 1 uses overflow pages"},
 		{"SELECT * FROM nr", "unsupported: WITHOUT ROWID table nr"},
 		{"SELECT a FROM t", "unsupported"},
 		{"SELECT * FROM def", "unsupported: DEFAULT value of column b"},
@@ -316,4 +438,88 @@ func TestSelectErrors(t *testing.T) {
 		err.Error() != "no such table: t" {
 		t.Errorf("empty database: err = %v, want no such table: t", err)
 	}
+}
+
+// TestCorruptLoop checks that a table whose interior page points back at
+// itself fails with an error instead of looping forever.
+func TestCorruptLoop(t *testing.T) {
+	db := sqlitecli.NewDB(t, `PRAGMA page_size = 512;
+		CREATE TABLE t(a, b);
+		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+		INSERT INTO t SELECT i, randomblob(30) FROM n;`)
+	root, err := strconv.Atoi(strings.TrimSpace(sqlitecli.Run(t, db,
+		"SELECT rootpage FROM sqlite_schema WHERE name = 't';")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The root is an interior table page; point its right-most child at itself.
+	page := b[(root-1)*512:]
+	if page[0] != 0x05 {
+		t.Fatalf("root page %d has type %#x, want an interior table page", root, page[0])
+	}
+	binary.BigEndian.PutUint32(page[8:], uint32(root))
+	if err := os.WriteFile(db, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = query(t, db, "SELECT * FROM t")
+	if err == nil || !strings.Contains(err.Error(), "database disk image is malformed") {
+		t.Errorf("err = %v, want database disk image is malformed", err)
+	}
+}
+
+// TestCorruptOverflowChain checks that an overflow chain that ends before the
+// payload does is reported as corruption.
+func TestCorruptOverflowChain(t *testing.T) {
+	db := sqlitecli.NewDB(t, `PRAGMA page_size = 512;
+		CREATE TABLE t(b);
+		INSERT INTO t VALUES (randomblob(2000));`)
+	root, err := strconv.Atoi(strings.TrimSpace(sqlitecli.Run(t, db,
+		"SELECT rootpage FROM sqlite_schema WHERE name = 't';")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := b[(root-1)*512 : root*512]
+	if page[0] != 0x0d {
+		t.Fatalf("root page %d has type %#x, want a table leaf", root, page[0])
+	}
+	// The single cell: payload size varint, rowid varint, local part, then
+	// the 4-byte number of the first overflow page. Zero it.
+	cell := page[binary.BigEndian.Uint16(page[8:]):]
+	p, n := sqliteVarint(cell)
+	_, m := sqliteVarint(cell[n:])
+	u := 512
+	mm := (u-12)*32/255 - 23
+	local := mm + (p-mm)%(u-4)
+	if local > u-35 {
+		local = mm
+	}
+	binary.BigEndian.PutUint32(cell[n+m+local:], 0)
+	if err := os.WriteFile(db, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = query(t, db, "SELECT * FROM t")
+	if err == nil || !strings.Contains(err.Error(), "database disk image is malformed: overflow chain ends") {
+		t.Errorf("err = %v, want database disk image is malformed: overflow chain ends ...", err)
+	}
+}
+
+// sqliteVarint decodes an SQLite varint (not Go's encoding/binary varint).
+func sqliteVarint(b []byte) (v, n int) {
+	for n < 8 {
+		c := b[n]
+		n++
+		v = v<<7 | int(c&0x7f)
+		if c&0x80 == 0 {
+			return v, n
+		}
+	}
+	return v<<8 | int(b[8]), 9
 }

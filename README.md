@@ -4,18 +4,51 @@
 A hand-written, pure Go implementation of SQLite, aiming for on-disk
 compatibility with the reference `sqlite3`.
 
-Work in progress: today the package can only read a database file into memory.
-This reader will be replaced by a pager / B-tree based implementation.
+Work in progress: today it can run `SELECT * FROM table` on ordinary rowid
+tables in a database file created by `sqlite3`, reading only. Views,
+`WITHOUT ROWID` tables and generated columns return an "unsupported" error.
 
 ## Usage
 
 ```go
-s, err := sqlite3utils.Load("/tmp/test.db")
-// first value of the second row in table "person"
-v := s.Tables["person"].Entries[1].Datas[0].Value
+db, err := sqlite3utils.Open("/tmp/test.db")
+if err != nil {
+	log.Fatal(err)
+}
+defer db.Close()
+
+st, err := db.Prepare("SELECT * FROM person")
+if err != nil {
+	log.Fatal(err)
+}
+defer st.Close()
+for {
+	ok, err := st.Step()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !ok {
+		break
+	}
+	switch v := st.Column(0); v.Type {
+	case sqlite3utils.Integer:
+		fmt.Println(v.Int)
+	case sqlite3utils.Real:
+		fmt.Println(v.Float)
+	case sqlite3utils.Text, sqlite3utils.Blob:
+		fmt.Printf("%q\n", v.Bytes)
+	default: // sqlite3utils.Null
+		fmt.Println("NULL")
+	}
+}
 ```
 
-See [_example/simple](_example/simple) for a runnable example.
+Or from the command line, printing rows like `sqlite3`'s `.mode quote`:
+
+```bash
+go run ./cmd/gosqlite /tmp/test.db "SELECT * FROM person"
+go run ./cmd/gosqlite /tmp/test.db "EXPLAIN SELECT * FROM person"
+```
 
 ## Development
 

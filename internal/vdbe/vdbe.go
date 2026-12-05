@@ -127,14 +127,18 @@ func (vm *VM) Step() (bool, error) {
 			vm.cursors[op.P1] = &cursor{bt: bt}
 		case OpRewind:
 			c := vm.cursors[op.P1]
-			c.bt.First()
+			if err := c.bt.First(); err != nil {
+				return false, err
+			}
 			c.invalidate()
 			if c.bt.Eof() {
 				vm.pc = op.P2
 			}
 		case OpNext:
 			c := vm.cursors[op.P1]
-			c.bt.Next()
+			if err := c.bt.Next(); err != nil {
+				return false, err
+			}
 			c.invalidate()
 			if !c.bt.Eof() {
 				vm.pc = op.P2
