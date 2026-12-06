@@ -79,6 +79,33 @@ func (f *frame) child(i int) (uint32, error) {
 	return binary.BigEndian.Uint32(f.page[off:]), nil
 }
 
+// key returns the integer key of cell i: the rowid on a leaf, or the largest
+// rowid of the left child on an interior page.
+func (f *frame) key(i int) (int64, error) {
+	off, err := f.cellOffset(i)
+	if err != nil {
+		return 0, err
+	}
+	b := f.page[off:]
+	if f.leaf {
+		_, n := record.Varint(b)
+		if n == 0 {
+			return 0, corruptf("page %d: bad cell", f.pgno)
+		}
+		b = b[n:]
+	} else {
+		if len(b) < 4 {
+			return 0, corruptf("page %d: cell %d out of page", f.pgno, i)
+		}
+		b = b[4:]
+	}
+	k, n := record.Varint(b)
+	if n == 0 {
+		return 0, corruptf("page %d: bad cell", f.pgno)
+	}
+	return int64(k), nil
+}
+
 // Cursor iterates over the rows of a table B-tree in rowid order.
 type Cursor struct {
 	p     *pager.Pager
@@ -191,6 +218,55 @@ func (c *Cursor) Next() error {
 	}
 	c.stack[len(c.stack)-1].idx++
 	return c.settle()
+}
+
+// SeekGE moves to the first row whose rowid is at least key, or to EOF.
+func (c *Cursor) SeekGE(key int64) error {
+	c.stack = c.stack[:0]
+	c.eof = false
+	pgno := c.root
+	for {
+		if len(c.stack) >= maxDepth {
+			return corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
+		}
+		f, err := c.load(pgno)
+		if err != nil {
+			return err
+		}
+		// Find the first cell whose key is >= key. On an interior page the
+		// cell's key is the largest rowid in its left child.
+		lo, hi := 0, f.nCells
+		for lo < hi {
+			mid := (lo + hi) / 2
+			k, err := f.key(mid)
+			if err != nil {
+				return err
+			}
+			if k < key {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		f.idx = lo
+		c.stack = append(c.stack, f)
+		if f.leaf {
+			return c.settle()
+		}
+		if pgno, err = f.child(lo); err != nil {
+			return err
+		}
+	}
+}
+
+// SeekRowid moves to the row with the given rowid and reports whether it
+// exists. When it does not, the cursor is left on the next row or at EOF.
+func (c *Cursor) SeekRowid(key int64) (bool, error) {
+	if err := c.SeekGE(key); err != nil || c.eof {
+		return false, err
+	}
+	r, err := c.Rowid()
+	return r == key, err
 }
 
 // Eof reports whether the cursor is past the last row.

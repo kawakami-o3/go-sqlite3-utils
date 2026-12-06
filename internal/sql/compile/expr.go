@@ -1,0 +1,321 @@
+package compile
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// Properties of expression trees, after sqlite3's expr.c. Each function
+// names the routine it follows.
+
+// opRegister is sqlite3's TK_REGISTER: an expression already computed into
+// register Cursor. Left is the original expression, which still supplies
+// the affinity and collation (sqlite3 keeps the old op in op2).
+const opRegister parse.Op = 1000
+
+// toRegister is sqlite3ExprToRegister.
+func toRegister(e *parse.Expr, reg int) {
+	p := skipCollate(e)
+	orig := *p
+	*p = parse.Expr{Op: opRegister, Left: &orig, Cursor: reg, Pos: orig.Pos, End: orig.End}
+}
+
+// skipCollate is sqlite3ExprSkipCollateAndLikely.
+func skipCollate(e *parse.Expr) *parse.Expr {
+	for e != nil && e.Op == parse.OpCollate {
+		e = e.Left
+	}
+	return e
+}
+
+// hasCollate reports sqlite3's EP_Collate: a COLLATE operator somewhere in
+// the tree (not looking into constants hung off by constant propagation).
+func hasCollate(e *parse.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Op == parse.OpCollate {
+		return true
+	}
+	if hasCollate(e.Left) || hasCollate(e.Right) {
+		return true
+	}
+	for _, x := range e.List {
+		if hasCollate(x) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasFunc reports sqlite3's EP_HasFunc.
+func hasFunc(e *parse.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Op == parse.OpFunction {
+		return true
+	}
+	if e.Op == parse.OpCollate {
+		// sqlite3ExprAddCollateToken does not propagate EP_HasFunc.
+		return false
+	}
+	if hasFunc(e.Left) || hasFunc(e.Right) {
+		return true
+	}
+	for _, x := range e.List {
+		if hasFunc(x) {
+			return true
+		}
+	}
+	return false
+}
+
+// exprConst is exprIsConst: notJoin selects sqlite3ExprIsConstantNotJoin
+// (eCode 2), where a column fixed by constant propagation is not constant;
+// otherwise sqlite3ExprIsConstant (eCode 1), where it is.
+func exprConst(e *parse.Expr, notJoin bool) bool {
+	if e == nil {
+		return true
+	}
+	switch e.Op {
+	case parse.OpColumn:
+		if e.Fixed != nil && !notJoin {
+			return exprConst(e.Fixed, notJoin)
+		}
+		return false
+	case parse.OpID, opRegister:
+		return false
+	}
+	if !exprConst(e.Left, notJoin) || !exprConst(e.Right, notJoin) {
+		return false
+	}
+	for _, x := range e.List {
+		if !exprConst(x, notJoin) {
+			return false
+		}
+	}
+	return true
+}
+
+// usesTable is sqlite3WhereExprUsage for the single table: whether e reads
+// a column (a fixed column reads only its constant).
+func usesTable(e *parse.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Op == parse.OpColumn {
+		return e.Fixed == nil
+	}
+	if usesTable(e.Left) || usesTable(e.Right) {
+		return true
+	}
+	for _, x := range e.List {
+		if usesTable(x) {
+			return true
+		}
+	}
+	return false
+}
+
+// canBeNull is sqlite3ExprCanBeNull.
+func canBeNull(e *parse.Expr, tab *schema.Table) bool {
+	for e.Op == parse.OpUPlus || e.Op == parse.OpUMinus || e.Op == opRegister {
+		e = e.Left
+	}
+	switch e.Op {
+	case parse.OpInteger, parse.OpString, parse.OpFloat, parse.OpBlob:
+		return false
+	case parse.OpColumn:
+		return e.ColIdx >= 0 && !tab.Columns[e.ColIdx].NotNull
+	}
+	return true
+}
+
+// affinity is sqlite3ExprAffinity.
+func affinity(e *parse.Expr) byte {
+	for {
+		switch e.Op {
+		case parse.OpColumn:
+			return e.Aff
+		case parse.OpCast:
+			return affinityType(e.Text)
+		case parse.OpCollate, opRegister:
+			e = e.Left
+			continue
+		}
+		return 0
+	}
+}
+
+// compareAffinity is sqlite3CompareAffinity.
+func compareAffinity(e *parse.Expr, aff2 byte) byte {
+	aff1 := affinity(e)
+	if aff1 > byte(vdbe.AffNone) && aff2 > byte(vdbe.AffNone) {
+		if aff1 >= byte(vdbe.AffNumeric) || aff2 >= byte(vdbe.AffNumeric) {
+			return byte(vdbe.AffNumeric)
+		}
+		return byte(vdbe.AffBlob)
+	}
+	if aff1 <= byte(vdbe.AffNone) {
+		aff1 = aff2
+	}
+	return aff1 | byte(vdbe.AffNone)
+}
+
+// collation is a collating sequence chosen for a comparison; name "" means
+// none (sqlite3ExprCollSeq returned NULL).
+type collation struct{ name string }
+
+func (k collation) isBinary() bool {
+	return k.name == "" || strings.EqualFold(k.name, "BINARY")
+}
+
+// collSeq is sqlite3ExprCollSeq.
+func (c *compiler) collSeq(e *parse.Expr) collation {
+	p := e
+	for p != nil {
+		switch p.Op {
+		case opRegister, parse.OpCast, parse.OpUPlus:
+			p = p.Left
+			continue
+		case parse.OpColumn:
+			if p.ColIdx >= 0 {
+				if p.Coll == "" {
+					return collation{"BINARY"}
+				}
+				return collation{p.Coll}
+			}
+			return collation{}
+		case parse.OpCollate:
+			if _, err := lookupCollation(p.Text); err != nil {
+				c.fail(err)
+				return collation{}
+			}
+			return collation{p.Text}
+		}
+		if !hasCollate(p) {
+			break
+		}
+		if hasCollate(p.Left) {
+			p = p.Left
+			continue
+		}
+		next := p.Right
+		for _, x := range p.List {
+			if hasCollate(x) {
+				next = x
+				break
+			}
+		}
+		p = next
+	}
+	return collation{}
+}
+
+// binaryCompareCollSeq is sqlite3BinaryCompareCollSeq.
+func (c *compiler) binaryCompareCollSeq(l, r *parse.Expr) collation {
+	switch {
+	case hasCollate(l):
+		return c.collSeq(l)
+	case r != nil && hasCollate(r):
+		return c.collSeq(r)
+	}
+	if k := c.collSeq(l); k.name != "" {
+		return k
+	}
+	if r == nil {
+		return collation{}
+	}
+	return c.collSeq(r)
+}
+
+func lookupCollation(name string) (vdbe.Collation, error) {
+	switch strings.ToUpper(name) {
+	case "BINARY":
+		return vdbe.Binary, nil
+	case "NOCASE":
+		return vdbe.NoCase, nil
+	case "RTRIM":
+		return vdbe.RTrim, nil
+	}
+	return nil, fmt.Errorf("no such collation sequence: %s", name)
+}
+
+// simplifiedAndOr is sqlite3ExprSimplifiedAndOr.
+func simplifiedAndOr(e *parse.Expr) *parse.Expr {
+	if e.Op != parse.OpAnd && e.Op != parse.OpOr {
+		return e
+	}
+	right := simplifiedAndOr(e.Right)
+	left := simplifiedAndOr(e.Left)
+	switch {
+	case left.AlwaysTrue() || right.AlwaysFalse():
+		if e.Op == parse.OpAnd {
+			return right
+		}
+		return left
+	case right.AlwaysTrue() || left.AlwaysFalse():
+		if e.Op == parse.OpAnd {
+			return left
+		}
+		return right
+	}
+	return e
+}
+
+// truthValue is sqlite3ExprTruthValue.
+func truthValue(e *parse.Expr) bool {
+	return skipCollate(e).Text == "true"
+}
+
+// exprEqual is sqlite3ExprCompare reporting equality, used to share
+// factored constants.
+func exprEqual(a, b *parse.Expr) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Op != b.Op || a.Not != b.Not || len(a.List) != len(b.List) {
+		return false
+	}
+	switch a.Op {
+	case parse.OpCollate, parse.OpFunction:
+		if !strings.EqualFold(a.Text, b.Text) {
+			return false
+		}
+	case parse.OpColumn:
+		if a.ColIdx != b.ColIdx || !exprEqual(a.Fixed, b.Fixed) {
+			return false
+		}
+	case parse.OpInteger:
+		if intText(a.Text) != intText(b.Text) {
+			return false
+		}
+	default:
+		if a.Text != b.Text {
+			return false
+		}
+	}
+	if !exprEqual(a.Left, b.Left) || !exprEqual(a.Right, b.Right) {
+		return false
+	}
+	for i := range a.List {
+		if !exprEqual(a.List[i], b.List[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// intText normalizes an integer literal that fits in 32 bits to its value
+// (sqlite3 compares those by EP_IntValue), and leaves others as written.
+func intText(s string) string {
+	if v, ok := parse.Int32Value(s); ok {
+		return fmt.Sprint(v)
+	}
+	return s
+}

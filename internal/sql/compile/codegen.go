@@ -1,0 +1,545 @@
+package compile
+
+import (
+	"encoding/hex"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// Expression code generation follows sqlite3's expr.c: the functions below
+// are sqlite3ExprCodeTarget, sqlite3ExprCodeTemp, sqlite3ExprCode,
+// sqlite3ExprCodeRunJustOnce, sqlite3ExprIfTrue / sqlite3ExprIfFalse and
+// their helpers, so that the same opcodes come out in the same order.
+
+// constExpr is one entry of sqlite3's pParse->pConstExpr: an expression
+// coded once after the main program, into reg.
+type constExpr struct {
+	e        *parse.Expr
+	reg      int
+	reusable bool
+}
+
+func (c *compiler) emit(op vdbe.Op) int {
+	c.ops = append(c.ops, op)
+	return len(c.ops) - 1
+}
+
+func (c *compiler) addr() int { return len(c.ops) }
+
+func (c *compiler) newReg() int {
+	c.nMem++
+	return c.nMem
+}
+
+// Labels are negative jump targets, patched when the program is done.
+func (c *compiler) newLabel() int {
+	c.labels = append(c.labels, -1)
+	return -len(c.labels)
+}
+
+func (c *compiler) resolveLabel(l int) { c.labels[-l-1] = c.addr() }
+
+// jumpHere is sqlite3VdbeJumpHere: P2 of the instruction at addr becomes
+// the next address.
+func (c *compiler) jumpHere(addr int) { c.ops[addr].P2 = c.addr() }
+
+func (c *compiler) fail(err error) {
+	if c.err == nil {
+		c.err = err
+	}
+}
+
+var compareOps = map[parse.Op]vdbe.Opcode{
+	parse.OpEq: vdbe.OpEq, parse.OpNe: vdbe.OpNe, parse.OpLt: vdbe.OpLt,
+	parse.OpLe: vdbe.OpLe, parse.OpGt: vdbe.OpGt, parse.OpGe: vdbe.OpGe,
+}
+
+// invertOp is the comparison that is true exactly when op is false.
+var invertOp = map[parse.Op]parse.Op{
+	parse.OpEq: parse.OpNe, parse.OpNe: parse.OpEq, parse.OpLt: parse.OpGe,
+	parse.OpGe: parse.OpLt, parse.OpGt: parse.OpLe, parse.OpLe: parse.OpGt,
+	parse.OpIsNull: parse.OpNotNull, parse.OpNotNull: parse.OpIsNull,
+}
+
+var arithOps = map[parse.Op]vdbe.Opcode{
+	parse.OpPlus: vdbe.OpAdd, parse.OpMinus: vdbe.OpSubtract, parse.OpStar: vdbe.OpMultiply,
+	parse.OpSlash: vdbe.OpDivide, parse.OpRem: vdbe.OpRemainder, parse.OpConcat: vdbe.OpConcat,
+	parse.OpBitAnd: vdbe.OpBitAnd, parse.OpBitOr: vdbe.OpBitOr,
+	parse.OpLShift: vdbe.OpShiftLeft, parse.OpRShift: vdbe.OpShiftRight,
+}
+
+// codeTarget is sqlite3ExprCodeTarget: code e, preferably into target,
+// and return the register holding the result.
+func (c *compiler) codeTarget(e *parse.Expr, target int) int {
+	for {
+		switch e.Op {
+		case parse.OpCollate, parse.OpUPlus:
+			e = e.Left
+			continue
+		}
+		break
+	}
+	switch e.Op {
+	case parse.OpColumn:
+		if e.Fixed != nil {
+			reg := c.codeTarget(e.Fixed, target)
+			if e.Aff > byte(vdbe.AffBlob) {
+				c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: reg, P2: 1, P4: string([]byte{e.Aff})})
+			}
+			return reg
+		}
+		c.codeColumn(e.ColIdx, target)
+	case parse.OpInteger:
+		c.codeInteger(e, false, target)
+	case parse.OpTrueFalse:
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: b2i(truthValue(e)), P2: target})
+	case parse.OpFloat:
+		c.codeReal(e.Text, false, target)
+	case parse.OpString:
+		c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: target, P4: e.Text})
+	case parse.OpBlob:
+		b, _ := hex.DecodeString(e.Text)
+		c.emit(vdbe.Op{Opcode: vdbe.OpBlob, P1: len(b), P2: target, P4: b})
+	case opRegister:
+		return e.Cursor
+	case parse.OpCast:
+		c.code(e.Left, target)
+		c.emit(vdbe.Op{Opcode: vdbe.OpCast, P1: target, P2: int(affinityType(e.Text))})
+	case parse.OpIs, parse.OpIsNot, parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
+		op, p5 := e.Op, 0
+		if op == parse.OpIs || op == parse.OpIsNot {
+			op, p5 = map[bool]parse.Op{true: parse.OpEq, false: parse.OpNe}[op == parse.OpIs], vdbe.NullEq
+		}
+		r1 := c.codeTemp(e.Left)
+		r2 := c.codeTemp(e.Right)
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: target})
+		c.codeCompare(e.Left, e.Right, op, r1, r2, c.addr()+2, p5, e.Has(parse.FlagCommuted))
+		if p5 == vdbe.NullEq {
+			c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: target})
+		} else {
+			c.emit(vdbe.Op{Opcode: vdbe.OpZeroOrNull, P1: r1, P2: target, P3: r2})
+		}
+	case parse.OpAnd, parse.OpOr:
+		return c.codeAndOr(e, target)
+	case parse.OpPlus, parse.OpMinus, parse.OpStar, parse.OpSlash, parse.OpRem, parse.OpConcat,
+		parse.OpBitAnd, parse.OpBitOr, parse.OpLShift, parse.OpRShift:
+		r1 := c.codeTemp(e.Left)
+		r2 := c.codeTemp(e.Right)
+		c.emit(vdbe.Op{Opcode: arithOps[e.Op], P1: r2, P2: r1, P3: target})
+	case parse.OpUMinus:
+		switch e.Left.Op {
+		case parse.OpInteger:
+			c.codeInteger(e.Left, true, target)
+		case parse.OpFloat:
+			c.codeReal(e.Left.Text, true, target)
+		default:
+			r1 := c.codeTemp(&parse.Expr{Op: parse.OpInteger, Text: "0"})
+			r2 := c.codeTemp(e.Left)
+			c.emit(vdbe.Op{Opcode: vdbe.OpSubtract, P1: r2, P2: r1, P3: target})
+		}
+	case parse.OpBitNot, parse.OpNot:
+		r1 := c.codeTemp(e.Left)
+		op := vdbe.OpNot
+		if e.Op == parse.OpBitNot {
+			op = vdbe.OpBitNot
+		}
+		c.emit(vdbe.Op{Opcode: op, P1: r1, P2: target})
+	case parse.OpTruth:
+		r1 := c.codeTemp(e.Left)
+		isTrue := truthValue(e.Right)
+		bNormal := !e.Not
+		c.emit(vdbe.Op{Opcode: vdbe.OpIsTrue, P1: r1, P2: target, P3: b2i(!isTrue), P4: b2i(isTrue != bNormal)})
+	case parse.OpIsNull, parse.OpNotNull:
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: target})
+		r1 := c.codeTemp(e.Left)
+		op := vdbe.OpIsNull
+		if e.Op == parse.OpNotNull {
+			op = vdbe.OpNotNull
+		}
+		a := c.emit(vdbe.Op{Opcode: op, P1: r1})
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: target})
+		c.jumpHere(a)
+	case parse.OpFunction:
+		if c.okConstFactor && exprConst(e, true) {
+			return c.runJustOnce(e, -1)
+		}
+		n := len(e.List)
+		r1 := c.nMem + 1
+		c.nMem += n
+		for i, a := range e.List {
+			if c.okConstFactor && exprConst(a, true) {
+				c.runJustOnce(a, r1+i)
+			} else if in := c.codeTarget(a, r1+i); in != r1+i {
+				c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: in, P2: r1 + i})
+			}
+		}
+		f := vdbe.Like
+		if strings.EqualFold(e.Text, "glob") {
+			f = vdbe.Glob
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpFunction, P2: r1, P3: target, P4: f, P5: uint16(n)})
+	case parse.OpBetween:
+		c.codeBetween(e, target, nil, 0)
+	case parse.OpCase:
+		c.codeCase(e, target)
+	default: // OpNull
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
+	}
+	return target
+}
+
+// codeColumn is sqlite3ExprCodeGetColumnOfTable.
+func (c *compiler) codeColumn(i, target int) {
+	if i < 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: 0, P2: target})
+		return
+	}
+	col := c.tab.Columns[i]
+	op := vdbe.Op{Opcode: vdbe.OpColumn, P1: 0, P2: i, P3: target, Comment: col.Name}
+	if col.HasDefault {
+		// sqlite3 puts the default value in P4, for rows that predate the
+		// column. Evaluating defaults is not implemented yet, so such rows
+		// fail instead of reading as NULL.
+		op.P4 = fmt.Errorf("unsupported: DEFAULT value of column %s for a row written before the column was added", col.Name)
+	}
+	c.emit(op)
+	if colAffinity(col.Affinity) == byte(vdbe.AffReal) {
+		c.emit(vdbe.Op{Opcode: vdbe.OpRealAffinity, P1: target})
+	}
+}
+
+// codeInteger is sqlite3's codeInteger.
+func (c *compiler) codeInteger(e *parse.Expr, neg bool, target int) {
+	if v, ok := parse.Int32Value(e.Text); ok {
+		if neg {
+			v = -v
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: int(v), P2: target})
+		return
+	}
+	value, rc := decOrHexToI64(e.Text)
+	if rc == 3 && !neg || rc == 2 || neg && value == math.MinInt64 {
+		if len(e.Text) > 1 && e.Text[0] == '0' && (e.Text[1] == 'x' || e.Text[1] == 'X') {
+			sign := ""
+			if neg {
+				sign = "-"
+			}
+			c.fail(fmt.Errorf("hex literal too big: %s%s", sign, e.Text))
+			return
+		}
+		c.codeReal(e.Text, neg, target)
+		return
+	}
+	if neg {
+		if rc == 3 {
+			value = math.MinInt64
+		} else {
+			value = -value
+		}
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpInt64, P2: target, P4: value})
+}
+
+// decOrHexToI64 is sqlite3DecOrHexToI64 for an integer literal: rc is 0
+// for a value that fits, 2 for overflow and 3 for 9223372036854775808.
+func decOrHexToI64(s string) (int64, int) {
+	if len(s) > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		h := strings.TrimLeft(s[2:], "0")
+		var u uint64
+		for i := 0; i < len(h); i++ {
+			d, _ := strconv.ParseUint(h[i:i+1], 16, 8)
+			u = u*16 + d
+		}
+		if len(h) > 16 {
+			return int64(u), 2
+		}
+		return int64(u), 0
+	}
+	u, err := strconv.ParseUint(s, 10, 64)
+	switch {
+	case err != nil || u > 1<<63:
+		return 0, 2
+	case u == 1<<63:
+		return math.MaxInt64, 3
+	}
+	return int64(u), 0
+}
+
+// codeReal is sqlite3's codeReal.
+func (c *compiler) codeReal(text string, neg bool, target int) {
+	v, _, _ := fp.AtoF([]byte(text))
+	if neg {
+		v = -v
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpReal, P2: target, P4: v})
+}
+
+// codeTemp is sqlite3ExprCodeTemp.
+func (c *compiler) codeTemp(e *parse.Expr) int {
+	e = skipCollate(e)
+	if c.okConstFactor && e.Op != opRegister && exprConst(e, true) {
+		return c.runJustOnce(e, -1)
+	}
+	return c.codeTarget(e, c.newReg())
+}
+
+// code is sqlite3ExprCode: the result always ends up in target.
+func (c *compiler) code(e *parse.Expr, target int) {
+	in := c.codeTarget(e, target)
+	if in != target {
+		op := vdbe.OpSCopy
+		if skipCollate(e).Op == opRegister {
+			op = vdbe.OpCopy
+		}
+		c.emit(vdbe.Op{Opcode: op, P1: in, P2: target})
+	}
+}
+
+// runJustOnce is sqlite3ExprCodeRunJustOnce. regDest < 0 asks for a new
+// register, and allows sharing it with an equal constant.
+func (c *compiler) runJustOnce(e *parse.Expr, regDest int) int {
+	if regDest < 0 {
+		for _, k := range c.consts {
+			if k.reusable && exprEqual(k.e, e) {
+				return k.reg
+			}
+		}
+	}
+	e = e.Copy()
+	if hasFunc(e) {
+		a := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+		c.okConstFactor = false
+		if regDest < 0 {
+			regDest = c.newReg()
+		}
+		c.code(e, regDest)
+		c.okConstFactor = true
+		c.jumpHere(a)
+		return regDest
+	}
+	k := constExpr{e: e, reusable: regDest < 0}
+	if regDest < 0 {
+		regDest = c.newReg()
+	}
+	k.reg = regDest
+	c.consts = append(c.consts, k)
+	return regDest
+}
+
+// codeAndOr is exprCodeTargetAndOr (no operand is a subquery).
+func (c *compiler) codeAndOr(e *parse.Expr, target int) int {
+	if alt := simplifiedAndOr(e); alt != e {
+		r1 := c.codeTarget(alt, target)
+		c.emit(vdbe.Op{Opcode: vdbe.OpAnd, P1: r1, P2: r1, P3: target})
+		return target
+	}
+	r1 := c.codeTarget(e.Left, target)
+	r2 := c.codeTemp(e.Right)
+	op := vdbe.OpAnd
+	if e.Op == parse.OpOr {
+		op = vdbe.OpOr
+	}
+	c.emit(vdbe.Op{Opcode: op, P1: r2, P2: r1, P3: target})
+	return target
+}
+
+// codeCompare is sqlite3's codeCompare: in1 holds the left operand, in2
+// the right one.
+func (c *compiler) codeCompare(l, r *parse.Expr, op parse.Op, in1, in2, dest, jumpIfNull int, commuted bool) {
+	var k collation
+	if commuted {
+		k = c.binaryCompareCollSeq(r, l)
+	} else {
+		k = c.binaryCompareCollSeq(l, r)
+	}
+	p5 := uint16(compareAffinity(l, affinity(r))) | uint16(jumpIfNull)
+	var coll vdbe.Collation
+	if k.name != "" {
+		var err error
+		if coll, err = lookupCollation(k.name); err != nil {
+			c.fail(err)
+		}
+	}
+	c.emit(vdbe.Op{Opcode: compareOps[op], P1: in2, P2: dest, P3: in1, P4: coll, P5: p5})
+}
+
+// codeBetween is exprCodeBetween: the left operand is computed once, and
+// "x>=lo AND x<=hi" is coded with jump (IfTrue / IfFalse) or as a value.
+func (c *compiler) codeBetween(e *parse.Expr, dest int, jump func(*parse.Expr, int, int), jumpIfNull int) {
+	del := e.Left.Copy()
+	and := &parse.Expr{Op: parse.OpAnd,
+		Left:  &parse.Expr{Op: parse.OpGe, Left: del, Right: e.List[0]},
+		Right: &parse.Expr{Op: parse.OpLe, Left: del, Right: e.List[1]},
+	}
+	toRegister(del, c.codeTemp(del))
+	if jump != nil {
+		jump(and, dest, jumpIfNull)
+	} else {
+		c.codeTarget(and, dest)
+	}
+}
+
+// codeCase is the TK_CASE case of sqlite3ExprCodeTarget.
+func (c *compiler) codeCase(e *parse.Expr, target int) {
+	end := c.newLabel()
+	var x *parse.Expr
+	if e.Left != nil {
+		x = e.Left.Copy()
+		toRegister(x, c.codeTemp(x))
+	}
+	n := len(e.List)
+	for i := 0; i+1 < n; i += 2 {
+		test := e.List[i]
+		if x != nil {
+			test = &parse.Expr{Op: parse.OpEq, Left: x, Right: e.List[i]}
+		}
+		next := c.newLabel()
+		c.ifFalse(test, next, vdbe.JumpIfNull)
+		c.code(e.List[i+1], target)
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: end})
+		c.resolveLabel(next)
+	}
+	if n%2 == 1 {
+		c.code(e.List[n-1], target)
+	} else {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
+	}
+	c.resolveLabel(end)
+}
+
+// ifTrue is sqlite3ExprIfTrue: jump to dest when e is true (and when it
+// is NULL if jumpIfNull is set).
+func (c *compiler) ifTrue(e *parse.Expr, dest, jumpIfNull int) {
+	switch e.Op {
+	case parse.OpAnd, parse.OpOr:
+		if alt := simplifiedAndOr(e); alt != e {
+			c.ifTrue(alt, dest, jumpIfNull)
+		} else if e.Op == parse.OpAnd {
+			d2 := c.newLabel()
+			c.ifFalse(e.Left, d2, jumpIfNull^vdbe.JumpIfNull)
+			c.ifTrue(e.Right, dest, jumpIfNull)
+			c.resolveLabel(d2)
+		} else {
+			c.ifTrue(e.Left, dest, jumpIfNull)
+			c.ifTrue(e.Right, dest, jumpIfNull)
+		}
+	case parse.OpNot:
+		c.ifFalse(e.Left, dest, jumpIfNull)
+	case parse.OpTruth:
+		isTrue := truthValue(e.Right)
+		j := 0
+		if e.Not {
+			j = vdbe.JumpIfNull
+		}
+		if isTrue != e.Not {
+			c.ifTrue(e.Left, dest, j)
+		} else {
+			c.ifFalse(e.Left, dest, j)
+		}
+	case parse.OpIs, parse.OpIsNot, parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
+		op := e.Op
+		switch op {
+		case parse.OpIs:
+			op, jumpIfNull = parse.OpEq, vdbe.NullEq
+		case parse.OpIsNot:
+			op, jumpIfNull = parse.OpNe, vdbe.NullEq
+		}
+		r1 := c.codeTemp(e.Left)
+		r2 := c.codeTemp(e.Right)
+		c.codeCompare(e.Left, e.Right, op, r1, r2, dest, jumpIfNull, e.Has(parse.FlagCommuted))
+	case parse.OpIsNull, parse.OpNotNull:
+		r1 := c.codeTemp(e.Left)
+		op := vdbe.OpIsNull
+		if e.Op == parse.OpNotNull {
+			op = vdbe.OpNotNull
+		}
+		c.emit(vdbe.Op{Opcode: op, P1: r1, P2: dest})
+	case parse.OpBetween:
+		c.codeBetween(e, dest, c.ifTrue, jumpIfNull)
+	default:
+		switch {
+		case e.AlwaysTrue():
+			c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: dest})
+		case e.AlwaysFalse():
+		default:
+			r1 := c.codeTemp(e)
+			c.emit(vdbe.Op{Opcode: vdbe.OpIf, P1: r1, P2: dest, P3: b2i(jumpIfNull != 0)})
+		}
+	}
+}
+
+// ifFalse is sqlite3ExprIfFalse: jump to dest when e is false (and when
+// it is NULL if jumpIfNull is set).
+func (c *compiler) ifFalse(e *parse.Expr, dest, jumpIfNull int) {
+	switch e.Op {
+	case parse.OpAnd, parse.OpOr:
+		if alt := simplifiedAndOr(e); alt != e {
+			c.ifFalse(alt, dest, jumpIfNull)
+		} else if e.Op == parse.OpAnd {
+			c.ifFalse(e.Left, dest, jumpIfNull)
+			c.ifFalse(e.Right, dest, jumpIfNull)
+		} else {
+			d2 := c.newLabel()
+			c.ifTrue(e.Left, d2, jumpIfNull^vdbe.JumpIfNull)
+			c.ifFalse(e.Right, dest, jumpIfNull)
+			c.resolveLabel(d2)
+		}
+	case parse.OpNot:
+		c.ifTrue(e.Left, dest, jumpIfNull)
+	case parse.OpTruth:
+		isTrue := truthValue(e.Right)
+		j := vdbe.JumpIfNull
+		if e.Not {
+			j = 0
+		}
+		if isTrue != e.Not {
+			c.ifFalse(e.Left, dest, j)
+		} else {
+			c.ifTrue(e.Left, dest, j)
+		}
+	case parse.OpIs, parse.OpIsNot, parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
+		var op parse.Op
+		switch e.Op {
+		case parse.OpIs:
+			op, jumpIfNull = parse.OpNe, vdbe.NullEq
+		case parse.OpIsNot:
+			op, jumpIfNull = parse.OpEq, vdbe.NullEq
+		default:
+			op = invertOp[e.Op]
+		}
+		r1 := c.codeTemp(e.Left)
+		r2 := c.codeTemp(e.Right)
+		c.codeCompare(e.Left, e.Right, op, r1, r2, dest, jumpIfNull, e.Has(parse.FlagCommuted))
+	case parse.OpIsNull, parse.OpNotNull:
+		r1 := c.codeTemp(e.Left)
+		op := vdbe.OpNotNull
+		if e.Op == parse.OpNotNull {
+			op = vdbe.OpIsNull
+		}
+		c.emit(vdbe.Op{Opcode: op, P1: r1, P2: dest})
+	case parse.OpBetween:
+		c.codeBetween(e, dest, c.ifFalse, jumpIfNull)
+	default:
+		switch {
+		case e.AlwaysFalse():
+			c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: dest})
+		case e.AlwaysTrue():
+		default:
+			r1 := c.codeTemp(e)
+			c.emit(vdbe.Op{Opcode: vdbe.OpIfNot, P1: r1, P2: dest, P3: b2i(jumpIfNull != 0)})
+		}
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

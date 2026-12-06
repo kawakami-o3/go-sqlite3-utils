@@ -13,8 +13,29 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Install sqlite3
-        run: sudo apt-get update && sudo apt-get install -y sqlite3
+      # Tests compare EXPLAIN opcode sequences, which change between sqlite
+      # versions, so the oracle is pinned to one release built from source.
+      - name: Cache sqlite3
+        id: cache-sqlite3
+        uses: actions/cache@v4
+        with:
+          path: ~/sqlite3
+          key: sqlite3-${{ runner.os }}-3540100
+      - name: Build sqlite3 3.54.1
+        if: steps.cache-sqlite3.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSLo sqlite.tar.gz https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz
+          echo "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e  sqlite.tar.gz" | sha256sum -c
+          tar xzf sqlite.tar.gz
+          cd sqlite-autoconf-3540100
+          ./configure --prefix="$HOME/sqlite3" --disable-shared
+          make -j"$(nproc)" sqlite3
+          mkdir -p "$HOME/sqlite3/bin"
+          cp sqlite3 "$HOME/sqlite3/bin/"
+      - name: Use sqlite3 3.54.1
+        run: |
+          echo "SQLITE3=$HOME/sqlite3/bin/sqlite3" >> "$GITHUB_ENV"
+          "$HOME/sqlite3/bin/sqlite3" --version
       - name: gofmt
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...

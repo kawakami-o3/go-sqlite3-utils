@@ -7,6 +7,7 @@ package vdbe
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
@@ -28,6 +29,47 @@ const (
 	OpColumn
 	OpRealAffinity
 	OpResultRow
+	OpInteger
+	OpInt64
+	OpReal
+	OpString8
+	OpBlob
+	OpNull
+	OpAdd
+	OpSubtract
+	OpMultiply
+	OpDivide
+	OpRemainder
+	OpConcat
+	OpBitAnd
+	OpBitOr
+	OpShiftLeft
+	OpShiftRight
+	OpBitNot
+	OpNot
+	OpAnd
+	OpOr
+	OpEq
+	OpNe
+	OpLt
+	OpLe
+	OpGt
+	OpGe
+	OpZeroOrNull
+	OpIsNull
+	OpNotNull
+	OpIsTrue
+	OpIf
+	OpIfNot
+	OpCast
+	OpFunction
+	OpSeekRowid
+	OpSeekGE
+	OpSeekGT
+	OpOnce
+	OpCopy
+	OpSCopy
+	OpAffinity
 )
 
 var opNames = [...]string{
@@ -42,6 +84,47 @@ var opNames = [...]string{
 	OpColumn:       "Column",
 	OpRealAffinity: "RealAffinity",
 	OpResultRow:    "ResultRow",
+	OpInteger:      "Integer",
+	OpInt64:        "Int64",
+	OpReal:         "Real",
+	OpString8:      "String8",
+	OpBlob:         "Blob",
+	OpNull:         "Null",
+	OpAdd:          "Add",
+	OpSubtract:     "Subtract",
+	OpMultiply:     "Multiply",
+	OpDivide:       "Divide",
+	OpRemainder:    "Remainder",
+	OpConcat:       "Concat",
+	OpBitAnd:       "BitAnd",
+	OpBitOr:        "BitOr",
+	OpShiftLeft:    "ShiftLeft",
+	OpShiftRight:   "ShiftRight",
+	OpBitNot:       "BitNot",
+	OpNot:          "Not",
+	OpAnd:          "And",
+	OpOr:           "Or",
+	OpEq:           "Eq",
+	OpNe:           "Ne",
+	OpLt:           "Lt",
+	OpLe:           "Le",
+	OpGt:           "Gt",
+	OpGe:           "Ge",
+	OpZeroOrNull:   "ZeroOrNull",
+	OpIsNull:       "IsNull",
+	OpNotNull:      "NotNull",
+	OpIsTrue:       "IsTrue",
+	OpIf:           "If",
+	OpIfNot:        "IfNot",
+	OpCast:         "Cast",
+	OpFunction:     "Function",
+	OpSeekRowid:    "SeekRowid",
+	OpSeekGE:       "SeekGE",
+	OpSeekGT:       "SeekGT",
+	OpOnce:         "Once",
+	OpCopy:         "Copy",
+	OpSCopy:        "SCopy",
+	OpAffinity:     "Affinity",
 }
 
 func (o Opcode) String() string {
@@ -51,8 +134,10 @@ func (o Opcode) String() string {
 	return fmt.Sprintf("Opcode(%d)", o)
 }
 
-// Op is one instruction. P4 is nil, an int, or (for Column) an error to
-// return when the record has no field for the column.
+// Op is one instruction. P4 depends on the opcode: an int, an int64 (Int64),
+// a float64 (Real), a string (String8), a []byte (Blob), a Collation
+// (comparisons), a *Func (Function), or for Column an error to return when
+// the record has no field for the column.
 type Op struct {
 	Opcode     Opcode
 	P1, P2, P3 int
@@ -87,6 +172,7 @@ type VM struct {
 	cursors []*cursor
 	result  []record.Value
 	done    bool
+	once    map[int]bool // addresses of OP_Once already passed
 }
 
 // New prepares prog to run against the database behind p.
@@ -178,6 +264,168 @@ func (vm *VM) Step() (bool, error) {
 			if r := &vm.regs[op.P1]; r.Type == record.Integer {
 				*r = record.RealValue(float64(r.Int))
 			}
+		case OpInteger:
+			vm.regs[op.P2] = intVal(int64(op.P1))
+		case OpInt64:
+			vm.regs[op.P2] = intVal(op.P4.(int64))
+		case OpReal:
+			vm.regs[op.P2] = realVal(op.P4.(float64))
+		case OpString8:
+			vm.regs[op.P2] = textVal([]byte(op.P4.(string)))
+		case OpBlob:
+			vm.regs[op.P2] = record.BlobValue(op.P4.([]byte))
+		case OpNull:
+			for r := op.P2; r <= max(op.P2, op.P3); r++ {
+				vm.regs[r] = null
+			}
+		case OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder:
+			vm.regs[op.P3] = arith(op.Opcode, vm.regs[op.P1], vm.regs[op.P2])
+		case OpConcat:
+			vm.regs[op.P3] = concat(vm.regs[op.P2], vm.regs[op.P1])
+		case OpBitAnd, OpBitOr, OpShiftLeft, OpShiftRight:
+			vm.regs[op.P3] = bitOp(op.Opcode, vm.regs[op.P1], vm.regs[op.P2])
+		case OpBitNot:
+			if v := vm.regs[op.P1]; v.Type == record.Null {
+				vm.regs[op.P2] = null
+			} else {
+				vm.regs[op.P2] = intVal(^IntValue(v))
+			}
+		case OpNot:
+			if v := vm.regs[op.P1]; v.Type == record.Null {
+				vm.regs[op.P2] = null
+			} else {
+				vm.regs[op.P2] = intVal(int64(1 - boolValue(v, 0)))
+			}
+		case OpAnd, OpOr:
+			v1, v2 := boolValue(vm.regs[op.P1], 2), boolValue(vm.regs[op.P2], 2)
+			var r int
+			if op.Opcode == OpAnd {
+				r = int([]byte{0, 0, 0, 0, 1, 2, 0, 2, 2}[v1*3+v2])
+			} else {
+				r = int([]byte{0, 1, 2, 1, 1, 1, 2, 1, 2}[v1*3+v2])
+			}
+			if r == 2 {
+				vm.regs[op.P3] = null
+			} else {
+				vm.regs[op.P3] = intVal(int64(r))
+			}
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+			coll, _ := op.P4.(Collation)
+			res, isNull := compareOp(vm.regs[op.P1], vm.regs[op.P3], op.P5, coll)
+			if isNull {
+				if op.P5&JumpIfNull != 0 {
+					vm.pc = op.P2
+				}
+				break
+			}
+			var jump bool
+			switch op.Opcode {
+			case OpEq:
+				jump = res == 0
+			case OpNe:
+				jump = res != 0
+			case OpLt:
+				jump = res < 0
+			case OpLe:
+				jump = res <= 0
+			case OpGt:
+				jump = res > 0
+			default:
+				jump = res >= 0
+			}
+			if jump {
+				vm.pc = op.P2
+			}
+		case OpZeroOrNull:
+			if vm.regs[op.P1].Type == record.Null || vm.regs[op.P3].Type == record.Null {
+				vm.regs[op.P2] = null
+			} else {
+				vm.regs[op.P2] = intVal(0)
+			}
+		case OpIsNull:
+			if vm.regs[op.P1].Type == record.Null {
+				vm.pc = op.P2
+			}
+		case OpNotNull:
+			if vm.regs[op.P1].Type != record.Null {
+				vm.pc = op.P2
+			}
+		case OpIsTrue:
+			x, _ := op.P4.(int)
+			vm.regs[op.P2] = intVal(int64(boolValue(vm.regs[op.P1], op.P3) ^ x))
+		case OpIf:
+			if boolValue(vm.regs[op.P1], op.P3) != 0 {
+				vm.pc = op.P2
+			}
+		case OpIfNot:
+			if boolValue(vm.regs[op.P1], 1-b2i(op.P3 != 0)) == 0 {
+				vm.pc = op.P2
+			}
+		case OpCast:
+			vm.regs[op.P1] = Cast(vm.regs[op.P1], Affinity(op.P2))
+		case OpFunction:
+			f := op.P4.(*Func)
+			v, err := f.Call(vm.regs[op.P2 : op.P2+int(op.P5)])
+			if err != nil {
+				return false, err
+			}
+			vm.regs[op.P3] = v
+		case OpSeekRowid:
+			c := vm.cursors[op.P1]
+			c.invalidate()
+			key, ok := seekRowidKey(vm.regs[op.P3])
+			if !ok {
+				vm.pc = op.P2
+				break
+			}
+			found, err := c.bt.SeekRowid(key)
+			if err != nil {
+				return false, err
+			}
+			if !found {
+				vm.pc = op.P2
+			}
+		case OpSeekGE, OpSeekGT:
+			c := vm.cursors[op.P1]
+			c.invalidate()
+			key, gt, ok := seekKey(vm.regs[op.P3], op.Opcode == OpSeekGT)
+			if !ok {
+				vm.pc = op.P2
+				break
+			}
+			if gt {
+				if key == math.MaxInt64 {
+					vm.pc = op.P2
+					break
+				}
+				key++
+			}
+			if err := c.bt.SeekGE(key); err != nil {
+				return false, err
+			}
+			if c.bt.Eof() {
+				vm.pc = op.P2
+			}
+		case OpOnce:
+			if vm.once == nil {
+				vm.once = map[int]bool{}
+			}
+			if addr := vm.pc - 1; vm.once[addr] {
+				vm.pc = op.P2
+			} else {
+				vm.once[addr] = true
+			}
+		case OpCopy:
+			for i := 0; i <= op.P3; i++ {
+				vm.regs[op.P2+i] = copyValue(vm.regs[op.P1+i])
+			}
+		case OpSCopy:
+			vm.regs[op.P2] = vm.regs[op.P1]
+		case OpAffinity:
+			aff := op.P4.(string)
+			for i := 0; i < op.P2; i++ {
+				vm.regs[op.P1+i] = ApplyAffinity(vm.regs[op.P1+i], Affinity(aff[i]))
+			}
 		case OpResultRow:
 			vm.result = vm.regs[op.P1 : op.P1+op.P2]
 			return true, nil
@@ -215,4 +463,65 @@ func Explain(prog *Program) [][]record.Value {
 		}
 	}
 	return rows
+}
+
+// copyValue returns v with its own copy of any bytes (OP_Copy makes a deep
+// copy, unlike OP_SCopy).
+func copyValue(v record.Value) record.Value {
+	if v.Bytes != nil {
+		v.Bytes = append([]byte(nil), v.Bytes...)
+	}
+	return v
+}
+
+// Func is a built-in SQL function called by OP_Function.
+type Func struct {
+	Name string
+	Call func(args []record.Value) (record.Value, error)
+}
+
+// seekRowidKey is the key conversion of OP_SeekRowid: ok is false when the
+// value cannot be a rowid, so no row matches.
+func seekRowidKey(v record.Value) (int64, bool) {
+	switch v.Type {
+	case record.Integer:
+		return v.Int, true
+	case record.Text:
+		v = applyNumericAffinity(v, true)
+	}
+	switch v.Type {
+	case record.Integer:
+		return v.Int, true
+	case record.Real:
+		if v.Float < -9223372036854775808.0 || v.Float > 9223372036854774784.0 {
+			return 0, false
+		}
+		if ix := realToI64(v.Float); float64(ix) == v.Float {
+			return ix, true
+		}
+	}
+	return 0, false
+}
+
+// seekKey is the key conversion of OP_SeekGE / OP_SeekGT on a table: a real
+// key is rounded to an integer and the comparison adjusted. ok is false when
+// no row can match (NULL or non-numeric text).
+func seekKey(v record.Value, gt bool) (key int64, isGT, ok bool) {
+	if v.Type == record.Text {
+		v = applyNumericAffinity(v, false)
+	}
+	key = IntValue(v)
+	switch v.Type {
+	case record.Integer:
+		return key, gt, true
+	case record.Real:
+		c := intFloatCompare(key, v.Float)
+		if c > 0 && gt {
+			gt = false
+		} else if c < 0 && !gt {
+			gt = true
+		}
+		return key, gt, true
+	}
+	return 0, false, false
 }

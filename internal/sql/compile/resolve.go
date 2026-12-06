@@ -1,0 +1,278 @@
+package compile
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// Name resolution follows sqlite3's resolve.c (resolveExprStep and
+// lookupName) for a SELECT with at most one table.
+
+// colAffinity maps a schema affinity to sqlite3's SQLITE_AFF_* code.
+func colAffinity(a schema.Affinity) byte {
+	switch a {
+	case schema.Text:
+		return byte(vdbe.AffText)
+	case schema.Numeric:
+		return byte(vdbe.AffNumeric)
+	case schema.Integer:
+		return byte(vdbe.AffInteger)
+	case schema.Real:
+		return byte(vdbe.AffReal)
+	}
+	return byte(vdbe.AffBlob)
+}
+
+// affinityType is sqlite3AffinityType: the affinity of a type name, as used
+// by CAST.
+func affinityType(typ string) byte {
+	var h uint32
+	aff := byte(vdbe.AffNumeric)
+	for i := 0; i < len(typ); i++ {
+		c := typ[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		h = h<<8 + uint32(c)
+		switch {
+		case h == 'c'<<24|'h'<<16|'a'<<8|'r', h == 'c'<<24|'l'<<16|'o'<<8|'b',
+			h == 't'<<24|'e'<<16|'x'<<8|'t':
+			aff = byte(vdbe.AffText)
+		case h == 'b'<<24|'l'<<16|'o'<<8|'b' && (aff == byte(vdbe.AffNumeric) || aff == byte(vdbe.AffReal)):
+			aff = byte(vdbe.AffBlob)
+		case (h == 'r'<<24|'e'<<16|'a'<<8|'l' || h == 'f'<<24|'l'<<16|'o'<<8|'a' ||
+			h == 'd'<<24|'o'<<16|'u'<<8|'b') && aff == byte(vdbe.AffNumeric):
+			aff = byte(vdbe.AffReal)
+		case h&0x00FFFFFF == 'i'<<16|'n'<<8|'t':
+			return byte(vdbe.AffInteger)
+		}
+	}
+	return aff
+}
+
+func isRowidName(name string) bool {
+	return strings.EqualFold(name, "rowid") || strings.EqualFold(name, "oid") ||
+		strings.EqualFold(name, "_rowid_")
+}
+
+// expandColumns replaces * and t.* by the table's columns and returns the
+// result column names (sqlite3GenerateColumnNames with short_column_names).
+func (c *compiler) expandColumns(cols []parse.ResultColumn) ([]parse.ResultColumn, error) {
+	var out []parse.ResultColumn
+	for _, rc := range cols {
+		if !rc.Star {
+			out = append(out, rc)
+			continue
+		}
+		if c.tab == nil {
+			return nil, fmt.Errorf("no tables specified")
+		}
+		if rc.Table != "" && !strings.EqualFold(rc.Table, c.tabName) {
+			return nil, fmt.Errorf("no such table: %s", rc.Table)
+		}
+		for i, col := range c.tab.Columns {
+			e := &parse.Expr{Op: parse.OpID, Column: col.Name}
+			c.bindColumn(e, i)
+			out = append(out, parse.ResultColumn{Expr: e})
+		}
+	}
+	return out, nil
+}
+
+// bindColumn turns e into a reference to column i of the table (the
+// INTEGER PRIMARY KEY column becomes the rowid, as in lookupName).
+func (c *compiler) bindColumn(e *parse.Expr, i int) {
+	e.Op = parse.OpColumn
+	e.Cursor = 0
+	if i == c.tab.RowidAlias {
+		i = -1
+	}
+	e.ColIdx = i
+	if i < 0 {
+		e.Aff = byte(vdbe.AffInteger)
+		e.Coll = ""
+		return
+	}
+	col := c.tab.Columns[i]
+	e.Aff = colAffinity(col.Affinity)
+	e.Coll = col.Collate
+}
+
+func (c *compiler) columnName(rc parse.ResultColumn) string {
+	if rc.Alias != "" {
+		return rc.Alias
+	}
+	if e := rc.Expr; e.Op == parse.OpColumn {
+		i := e.ColIdx
+		if i < 0 {
+			i = c.tab.RowidAlias
+		}
+		if i < 0 {
+			return "rowid"
+		}
+		return c.tab.Columns[i].Name
+	}
+	return rc.Span
+}
+
+// resolver walks one expression tree. inWhere enables the WHERE-only rules:
+// aliases of result columns and the NOT NULL strength reduction.
+type resolver struct {
+	c       *compiler
+	inWhere bool
+	results []parse.ResultColumn
+	last    error // the last error reported (sqlite3ErrorMsg overwrites)
+	unsup   error // an unsupported construct, which no later error replaces
+}
+
+// resolve is sqlite3ResolveExprNames for one expression.
+func (r *resolver) resolve(e *parse.Expr) error {
+	r.last, r.unsup = nil, nil
+	err := r.walk(e)
+	switch {
+	case r.unsup != nil:
+		return r.unsup
+	case err != nil:
+		return err
+	}
+	return r.last
+}
+
+// walk is sqlite3WalkExpr with resolveExprStep. A non-nil result is
+// WRC_Abort. Most nodes abort once any error has been reported, before
+// their operands are walked. The function and ISNULL / NOTNULL nodes walk
+// their operands themselves and return WRC_Prune, so an error inside them
+// does not stop the walk of their siblings, and a later error replaces its
+// message: SELECT like(zz) reports "no such column: zz", and
+// (i IS NULL) + id reports id. The arguments themselves stop at the first
+// error (glob(zz, 1, yy) reports zz).
+func (r *resolver) walk(e *parse.Expr) error {
+	if e == nil {
+		return nil
+	}
+	switch e.Op {
+	case parse.OpID:
+		if err := r.lookup(e); err != nil {
+			r.last = err
+			return err
+		}
+		return nil
+	case parse.OpIs, parse.OpIsNot:
+		right := skipCollate(e.Right)
+		if right.Op == parse.OpID || right.Op == parse.OpTrueFalse {
+			if err := r.walk(right); err != nil {
+				return err
+			}
+			if right.Op == parse.OpTrueFalse {
+				e.Not = e.Op == parse.OpIsNot
+				e.Op = parse.OpTruth
+				return r.walk(e.Left)
+			}
+		}
+	case parse.OpIsNull, parse.OpNotNull:
+		if r.walk(e.Left) != nil {
+			return nil
+		}
+		if r.inWhere && !canBeNull(e.Left, r.c.tab) {
+			v := "0"
+			if e.Op == parse.OpNotNull {
+				v = "1"
+			}
+			*e = parse.Expr{Op: parse.OpInteger, Text: v, Pos: e.Pos, End: e.End}
+		}
+		return nil
+	case parse.OpFunction:
+		n := len(e.List)
+		// sqlite3 names the function as it was written. A wrong number
+		// of arguments is reported, and the arguments are still walked.
+		switch strings.ToLower(e.Text) {
+		case "like":
+			if n != 2 && n != 3 {
+				r.last = fmt.Errorf("wrong number of arguments to function %s()", e.Text)
+			}
+		case "glob":
+			if n != 2 {
+				r.last = fmt.Errorf("wrong number of arguments to function %s()", e.Text)
+			}
+		default:
+			r.unsup = fmt.Errorf("unsupported: function %s", e.Text)
+			r.last = r.unsup
+			return r.last
+		}
+		// sqlite3WalkExprList stops at the first argument that aborts.
+		for _, x := range e.List {
+			if r.walk(x) != nil {
+				break
+			}
+		}
+		return nil
+	}
+	if r.last != nil {
+		return r.last
+	}
+	if err := r.walk(e.Left); err != nil {
+		return err
+	}
+	if err := r.walk(e.Right); err != nil {
+		return err
+	}
+	for _, x := range e.List {
+		if err := r.walk(x); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lookup is lookupName for one table.
+func (r *resolver) lookup(e *parse.Expr) error {
+	c := r.c
+	schemaOK := e.Schema == "" || strings.EqualFold(e.Schema, "main")
+	if c.tab != nil && schemaOK && (e.Table == "" || strings.EqualFold(e.Table, c.tabName)) {
+		for i, col := range c.tab.Columns {
+			if strings.EqualFold(col.Name, e.Column) {
+				c.bindColumn(e, i)
+				return nil
+			}
+		}
+		if isRowidName(e.Column) {
+			c.bindColumn(e, -1)
+			return nil
+		}
+	}
+	if e.Table == "" {
+		if r.inWhere {
+			for _, rc := range r.results {
+				if rc.Alias != "" && strings.EqualFold(rc.Alias, e.Column) {
+					pos, end := e.Pos, e.End
+					*e = *rc.Expr.Copy()
+					e.Pos, e.End = pos, end
+					return nil
+				}
+			}
+		}
+		if e.Flags&parse.FlagQuoted == 0 {
+			switch strings.ToLower(e.Column) {
+			case "true":
+				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "true", Flags: parse.FlagIsTrue, Pos: e.Pos, End: e.End}
+				return nil
+			case "false":
+				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
+				return nil
+			}
+		}
+	}
+	switch {
+	case e.Schema != "":
+		return fmt.Errorf("no such column: %s.%s.%s", e.Schema, e.Table, e.Column)
+	case e.Table != "":
+		return fmt.Errorf("no such column: %s.%s", e.Table, e.Column)
+	case e.Flags&parse.FlagDblQuoted != 0:
+		return fmt.Errorf("no such column: \"%s\" - should this be a string literal in single-quotes?", e.Column)
+	}
+	return fmt.Errorf("no such column: %s", e.Column)
+}
