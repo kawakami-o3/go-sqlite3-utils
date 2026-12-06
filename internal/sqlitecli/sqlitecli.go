@@ -29,19 +29,70 @@ func Bin(t testing.TB) string {
 	return p
 }
 
+// Pinned is the sqlite3 release the tests are written against. EXPLAIN
+// opcode sequences differ between releases, so tests compare them only when
+// the oracle is this version.
+const Pinned = "3.54.1"
+
+// Version returns the version of the sqlite3 binary, such as "3.54.1".
+func Version(t testing.TB) string {
+	t.Helper()
+	out, err := exec.Command(Bin(t), "--version").Output()
+	if err != nil {
+		t.Fatalf("sqlite3 --version: %v", err)
+	}
+	f := strings.Fields(string(out))
+	if len(f) == 0 {
+		t.Fatalf("sqlite3 --version: empty output")
+	}
+	return f[0]
+}
+
 // Run feeds sql to sqlite3 on the database at path and returns its stdout.
 // The test fails if sqlite3 exits with an error.
 func Run(t testing.TB, path, sql string) string {
 	t.Helper()
+	out, errOut, err := run(t, path, sql)
+	if err != nil {
+		t.Fatalf("sqlite3 %s: %v\nstderr: %s\nsql:\n%s", path, err, errOut, sql)
+	}
+	return out
+}
+
+// RunErr is like Run, but returns sqlite3's error message instead of failing
+// the test. The message is the text after "Parse error near line N: " or
+// "Error near line N: " on the first line of stderr, or "" if sqlite3
+// succeeded.
+func RunErr(t testing.TB, path, sql string) (stdout, errMsg string) {
+	t.Helper()
+	out, errOut, err := run(t, path, sql)
+	if err == nil {
+		return out, ""
+	}
+	line, _, _ := strings.Cut(errOut, "\n")
+	for _, prefix := range []string{"Parse error near line ", "Error near line ", "Runtime error near line "} {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			if _, msg, ok := strings.Cut(rest, ": "); ok {
+				return out, msg
+			}
+		}
+	}
+	if rest, ok := strings.CutPrefix(line, "Error: "); ok {
+		return out, rest
+	}
+	t.Fatalf("sqlite3 %s: %v: unrecognized stderr: %s\nsql:\n%s", path, err, errOut, sql)
+	return "", ""
+}
+
+func run(t testing.TB, path, sql string) (stdout, stderr string, err error) {
+	t.Helper()
 	cmd := exec.Command(Bin(t), "-bail", "-batch", path)
 	cmd.Stdin = strings.NewReader(sql)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("sqlite3 %s: %v\nstderr: %s\nsql:\n%s", path, err, stderr.String(), sql)
-	}
-	return stdout.String()
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	err = cmd.Run()
+	return out.String(), errOut.String(), err
 }
 
 // NewDB creates a database file in a fresh temporary directory by running sql,

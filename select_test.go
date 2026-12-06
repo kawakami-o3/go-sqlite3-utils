@@ -361,7 +361,9 @@ func TestSelectStar(t *testing.T) {
 				CREATE VIEW v AS SELECT * FROM t;
 				CREATE TABLE s(id INTEGER PRIMARY KEY AUTOINCREMENT, a);
 				INSERT INTO s(a) VALUES (1);`,
-			tables: []string{"sqlite_schema", "sqlite_master", "t", "s", "sqlite_sequence"},
+			// t is left out: its index holds every column, so a query on
+			// it is refused until indexes are implemented.
+			tables: []string{"sqlite_schema", "sqlite_master", "s", "sqlite_sequence"},
 		},
 	}
 	cases = append(cases, multiPageCases()...)
@@ -417,7 +419,6 @@ func TestSelectErrors(t *testing.T) {
 	cases := []struct{ sql, want string }{
 		{"SELECT * FROM nope", "no such table: nope"},
 		{"SELECT * FROM nr", "unsupported: WITHOUT ROWID table nr"},
-		{"SELECT a FROM t", "unsupported"},
 		{"SELECT * FROM def", "unsupported: DEFAULT value of column b"},
 		{"SELECT * FROM gv", "unsupported: generated column b in table gv"},
 		{"SELECT * FROM gs", "unsupported: generated column b in table gs"},

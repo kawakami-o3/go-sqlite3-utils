@@ -54,7 +54,15 @@ go run ./cmd/gosqlite /tmp/test.db "EXPLAIN SELECT * FROM person"
 
 Tests use the reference `sqlite3` command-line shell as an oracle. It is taken
 from `$SQLITE3` if set, otherwise from `PATH`; tests that need it are skipped
-when it is missing.
+when it is missing. The differential tests compare `EXPLAIN` opcode sequences
+and are pinned to sqlite 3.54.1; with any other version they are skipped. On
+macOS, Homebrew's sqlite can be used when it is at that version:
+
+```bash
+SQLITE3=/opt/homebrew/opt/sqlite/bin/sqlite3 go test ./...
+```
+
+Without a 3.54.1 shell, the pinned tests are skipped and the rest still run:
 
 ```bash
 go test ./...

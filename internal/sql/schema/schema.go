@@ -50,6 +50,8 @@ type Column struct {
 	// HasDefault is set for a column with a DEFAULT other than NULL. Rows
 	// written before the column was added by ALTER TABLE read as that default.
 	HasDefault bool
+	NotNull    bool   // has a NOT NULL constraint
+	Collate    string // declared collating sequence, or "" for BINARY
 }
 
 // Table is a table definition.
@@ -60,13 +62,33 @@ type Table struct {
 	// RowidAlias is the index of the INTEGER PRIMARY KEY column, which is
 	// stored as NULL in the record and reads as the rowid; -1 if none.
 	RowidAlias int
+	// Indexes are the table's indexes, including those sqlite3 creates for
+	// UNIQUE and PRIMARY KEY constraints.
+	Indexes []Index
 	// Unsupported, if set, is why this table cannot be read yet.
 	Unsupported error
+}
+
+// Index is an index on a table, described as far as needed to tell which
+// queries could use it.
+type Index struct {
+	Columns []string // indexed columns, in order
+	Opaque  bool     // on expressions, or partial
 }
 
 // Schema holds the tables of a database.
 type Schema struct {
 	tables map[string]*Table // keyed by lower-cased name
+}
+
+// Analyzed reports whether ANALYZE has left statistics tables
+// (sqlite_stat1 or sqlite_stat4), with which sqlite3's planner may choose
+// an index for a constraint on any of its columns (a skip-scan), not only
+// the first.
+func (s *Schema) Analyzed() bool {
+	_, ok1 := s.tables["sqlite_stat1"]
+	_, ok4 := s.tables["sqlite_stat4"]
+	return ok1 || ok4
 }
 
 // Table looks up a table by name, case-insensitively.
@@ -102,6 +124,7 @@ func Load(p *pager.Pager) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
+	var indexes []*parse.CreateIndex
 	for err = c.First(); err == nil && !c.Eof(); err = c.Next() {
 		payload, err := c.Payload()
 		if err != nil {
@@ -121,6 +144,19 @@ func Load(p *pager.Pager) (*Schema, error) {
 		case "view":
 			name := row[1].TextString()
 			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name)}
+		case "index":
+			// Automatic indexes (sql NULL) are taken from the table's
+			// constraints instead.
+			if row[4].Type == record.Null {
+				continue
+			}
+			ci, err := parse.ParseCreateIndex(row[4].TextString())
+			if err != nil {
+				ci = &parse.CreateIndex{Table: row[2].TextString(), Opaque: true}
+			}
+			ci.Table = row[2].TextString()
+			indexes = append(indexes, ci)
+			continue
 		default:
 			continue
 		}
@@ -128,6 +164,12 @@ func Load(p *pager.Pager) (*Schema, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Index rows may come before their table's row.
+	for _, ci := range indexes {
+		if t, ok := s.tables[strings.ToLower(ci.Table)]; ok {
+			t.Indexes = append(t.Indexes, Index{Columns: ci.Columns, Opaque: ci.Opaque})
+		}
 	}
 	return s, nil
 }
@@ -150,7 +192,7 @@ func tableFromRow(row []record.Value) *Table {
 			t.Unsupported = fmt.Errorf("unsupported: generated column %s in table %s", cd.Name, t.Name)
 			return t
 		}
-		t.Columns = append(t.Columns, Column{Name: cd.Name, Type: cd.Type, Affinity: AffinityOf(cd.Type), HasDefault: cd.HasDefault})
+		t.Columns = append(t.Columns, Column{Name: cd.Name, Type: cd.Type, Affinity: AffinityOf(cd.Type), HasDefault: cd.HasDefault, NotNull: cd.NotNull, Collate: cd.Collate})
 		// A column-constraint INTEGER PRIMARY KEY is an alias for the rowid,
 		// except INTEGER PRIMARY KEY DESC (a quirk kept for compatibility).
 		if cd.PrimaryKey && !cd.PKDesc && strings.EqualFold(cd.Type, "INTEGER") {
@@ -165,6 +207,19 @@ func tableFromRow(row []record.Value) *Table {
 				t.RowidAlias = i
 			}
 		}
+	}
+	// The automatic indexes of UNIQUE and of a PRIMARY KEY that is not the
+	// rowid. Duplicates do no harm here.
+	for i, cd := range ct.Columns {
+		if cd.Unique || cd.PrimaryKey && i != t.RowidAlias {
+			t.Indexes = append(t.Indexes, Index{Columns: []string{cd.Name}})
+		}
+	}
+	if len(ct.PrimaryKey) > 0 && !(len(ct.PrimaryKey) == 1 && t.RowidAlias >= 0) {
+		t.Indexes = append(t.Indexes, Index{Columns: ct.PrimaryKey})
+	}
+	for _, u := range ct.Unique {
+		t.Indexes = append(t.Indexes, Index{Columns: u})
 	}
 	return t
 }
