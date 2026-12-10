@@ -382,7 +382,7 @@ func (w *whereClause) orToIN(orWc *whereClause) bool {
 		k := w.c.compareCollSeq(e)
 		if first == nil {
 			first, coll = e, k
-		} else if !strings.EqualFold(k.name, coll.name) {
+		} else if !parse.EqualName(k.name, coll.name) {
 			return false
 		}
 	}
@@ -410,7 +410,7 @@ func (w *whereClause) likeTerms(i int) error {
 	if !ok || lo == "" {
 		return nil
 	}
-	noCase := strings.EqualFold(e.Text, "like")
+	noCase := parse.EqualName(e.Text, "like")
 	b1, b2 := []byte(lo), []byte(lo)
 	if noCase {
 		w.terms[i].like = true
@@ -479,7 +479,7 @@ func lower(c byte) byte {
 // prefix followed by one many-character wildcard (complete).
 func likePrefix(e *parse.Expr) (prefix string, complete, ok bool) {
 	var wc [4]byte
-	switch strings.ToLower(e.Text) {
+	switch parse.FoldName(e.Text) {
 	case "like":
 		wc = [4]byte{'%', '_', 0, 0}
 	case "glob":

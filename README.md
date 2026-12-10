@@ -4,9 +4,12 @@
 A hand-written, pure Go implementation of SQLite, aiming for on-disk
 compatibility with the reference `sqlite3`.
 
-Work in progress: today it can run `SELECT * FROM table` on ordinary rowid
-tables in a database file created by `sqlite3`, reading only. Views,
-`WITHOUT ROWID` tables and generated columns return an "unsupported" error.
+Work in progress: today it can run `SELECT` with expressions and `WHERE` on
+ordinary rowid tables, and write with `CREATE TABLE` and `INSERT` (rows
+that fit in a page). `Open` creates the file if it does not exist, and
+opens a file it cannot write read-only. What is not implemented yet (views,
+indexes, `WITHOUT ROWID` tables, page splits, journals, ...) returns an
+error starting with "unsupported:" and leaves the file unchanged.
 
 ## Usage
 
@@ -16,6 +19,10 @@ if err != nil {
 	log.Fatal(err)
 }
 defer db.Close()
+
+if err := db.Exec("CREATE TABLE person(name TEXT); INSERT INTO person VALUES('ann')"); err != nil {
+	log.Fatal(err)
+}
 
 st, err := db.Prepare("SELECT * FROM person")
 if err != nil {
@@ -54,15 +61,17 @@ go run ./cmd/gosqlite /tmp/test.db "EXPLAIN SELECT * FROM person"
 
 Tests use the reference `sqlite3` command-line shell as an oracle. It is taken
 from `$SQLITE3` if set, otherwise from `PATH`; tests that need it are skipped
-when it is missing. The differential tests compare `EXPLAIN` opcode sequences
-and are pinned to sqlite 3.54.1; with any other version they are skipped. On
-macOS, Homebrew's sqlite can be used when it is at that version:
+when it is missing. The differential tests compare `EXPLAIN` opcode sequences,
+which depend on the release and on some compile options, so they are pinned to
+sqlite 3.54.1 built with the default options; with any other build they are
+skipped. Distribution packages such as Homebrew's enable extra options, so build
+the reference shell from source (the script prints its path):
 
 ```bash
-SQLITE3=/opt/homebrew/opt/sqlite/bin/sqlite3 go test ./...
+SQLITE3=$(scripts/build-sqlite.sh) go test ./...
 ```
 
-Without a 3.54.1 shell, the pinned tests are skipped and the rest still run:
+Without that shell, the pinned tests are skipped and the rest still run:
 
 ```bash
 go test ./...

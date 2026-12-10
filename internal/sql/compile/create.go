@@ -1,0 +1,86 @@
+package compile
+
+import (
+	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// Header meta indexes for ReadCookie / SetCookie (BTREE_SCHEMA_VERSION ...).
+const (
+	metaSchemaVersion = 1
+	metaFileFormat    = 2
+	metaTextEncoding  = 5
+)
+
+// CreateTable compiles a CREATE TABLE the parser has checked: the first
+// half is sqlite3StartTable, the second sqlite3EndTable with its nested
+// UPDATE of sqlite_schema, coded as the default build of 3.54.1 codes it.
+func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, error) {
+	c := &compiler{}
+	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+	if ct.Exists {
+		// IF NOT EXISTS and the name is taken: sqlite3CodeVerifySchema
+		// and sqlite3ForceNotReadOnly.
+		c.emit(vdbe.Op{Opcode: vdbe.OpJournalMode, P2: c.newReg(), P3: -1})
+		c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
+		c.ops[initAddr].P2 = c.addr()
+		c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P3: int(sch.Cookie), P4: 0, P5: 1})
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
+		return c.program(1), nil
+	}
+	// sqlite3StartTable.
+	regRowid, regRoot, reg3 := c.newReg(), c.newReg(), c.newReg()
+	c.emit(vdbe.Op{Opcode: vdbe.OpReadCookie, P2: reg3, P3: metaFileFormat})
+	ifAddr := c.emit(vdbe.Op{Opcode: vdbe.OpIf, P1: reg3})
+	c.emit(vdbe.Op{Opcode: vdbe.OpSetCookie, P2: metaFileFormat, P3: 4})
+	c.emit(vdbe.Op{Opcode: vdbe.OpSetCookie, P2: metaTextEncoding, P3: 1})
+	c.jumpHere(ifAddr)
+	c.emit(vdbe.Op{Opcode: vdbe.OpCreateBtree, P2: regRoot, P3: 1})
+	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P2: 1, P4: 5})
+	c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P2: regRowid})
+	c.emit(vdbe.Op{Opcode: vdbe.OpBlob, P1: 6, P2: reg3, P4: []byte{6, 0, 0, 0, 0, 0}})
+	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P2: reg3, P3: regRowid, P5: 8})
+	c.emit(vdbe.Op{Opcode: vdbe.OpClose})
+	// sqlite3EndTable: UPDATE sqlite_schema SET type='table', name=...,
+	// tbl_name=..., rootpage=#root, sql=... WHERE rowid=#rowid.
+	c.emit(vdbe.Op{Opcode: vdbe.OpClose})
+	regRec, regKey := c.newReg(), c.newReg()
+	c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: regRec, P3: regKey})
+	c.emit(vdbe.Op{Opcode: vdbe.OpNoop, P1: 2, P3: regRec})
+	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: 1, P2: 1, P4: 5})
+	seek := c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: 1, P3: regRowid})
+	c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: 1, P2: regKey})
+	c.jumpHere(seek)
+	isNull := c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regKey})
+	base := c.nMem + 1
+	c.nMem += 5
+	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base, P4: "table"})
+	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 1, P4: ct.Name})
+	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 2, P4: ct.Name})
+	c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: regRoot, P2: base + 3})
+	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 4, P4: ct.SQL})
+	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: base, P2: 5, P3: regRec, P4: "BBBDB"})
+	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: 1, P2: regRec, P3: regKey})
+	c.jumpHere(isNull)
+	c.emit(vdbe.Op{Opcode: vdbe.OpSetCookie, P2: metaSchemaVersion, P3: int(sch.Cookie + 1)})
+	c.emit(vdbe.Op{Opcode: vdbe.OpParseSchema,
+		P4: "tbl_name='" + strings.ReplaceAll(ct.Name, "'", "''") + "' AND type!='trigger'"})
+	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
+	c.ops[initAddr].P2 = c.addr()
+	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P2: 1, P3: int(sch.Cookie), P4: 0, P5: 1})
+	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
+	return c.program(2), nil
+}
+
+// program finishes the compiled program: labels resolved.
+func (c *compiler) program(nCursors int) *vdbe.Program {
+	for i := range c.ops {
+		if p2 := c.ops[i].P2; p2 < 0 && isJump(c.ops[i].Opcode) {
+			c.ops[i].P2 = c.labels[-p2-1]
+		}
+	}
+	return &vdbe.Program{Ops: c.ops, NumRegs: c.nMem, NumCursors: nCursors}
+}

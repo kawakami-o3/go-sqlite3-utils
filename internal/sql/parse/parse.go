@@ -18,15 +18,6 @@ type Select struct {
 	Where   *Expr
 }
 
-// CreateTable is the part of `CREATE TABLE` needed to read a table.
-type CreateTable struct {
-	Name         string
-	Columns      []ColumnDef
-	PrimaryKey   []string   // columns of a table-constraint PRIMARY KEY
-	Unique       [][]string // columns of each table-constraint UNIQUE
-	WithoutRowid bool
-}
-
 // CreateIndex is the part of `CREATE INDEX` needed to tell which queries
 // could use the index.
 type CreateIndex struct {
@@ -37,22 +28,8 @@ type CreateIndex struct {
 	Opaque bool
 }
 
-// ColumnDef is one column definition.
-type ColumnDef struct {
-	Name       string
-	Type       string // declared type: its words joined by spaces, plus any (size) as written
-	PrimaryKey bool   // has a column-constraint PRIMARY KEY
-	PKDesc     bool   // that PRIMARY KEY is DESC
-	HasDefault bool   // has a DEFAULT other than DEFAULT NULL
-	Generated  bool   // is a generated column (GENERATED ALWAYS AS / AS)
-	NotNull    bool   // has a NOT NULL constraint
-	Collate    string // collating sequence of a COLLATE constraint, or ""
-	Unique     bool   // has a UNIQUE constraint
-}
-
-func (*Explain) stmt()     {}
-func (*Select) stmt()      {}
-func (*CreateTable) stmt() {}
+func (*Explain) stmt() {}
+func (*Select) stmt()  {}
 
 type parser struct {
 	sql  string
@@ -68,6 +45,11 @@ type parser struct {
 	heightErr error
 	heightPos int
 	synPos    int // the token of the last syntax error
+
+	// loading is set while reading the schema (see ParseCreateTable);
+	// cat, if set, answers the semantic checks of CREATE TABLE.
+	loading bool
+	cat     Catalog
 }
 
 func (p *parser) peek() Token { return p.toks[p.pos] }
@@ -187,6 +169,18 @@ const (
 )
 
 func (p *parser) parse() (Stmt, error) {
+	s, err := p.parseOne()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.end(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// parseOne parses [EXPLAIN] statement.
+func (p *parser) parseOne() (Stmt, error) {
 	var s Stmt
 	if p.acceptKeyword("EXPLAIN") {
 		if p.peek().Keyword("QUERY") {
@@ -204,9 +198,6 @@ func (p *parser) parse() (Stmt, error) {
 			return nil, err
 		}
 	}
-	if err := p.end(); err != nil {
-		return nil, err
-	}
 	return s, nil
 }
 
@@ -216,8 +207,13 @@ func (p *parser) statement() (Stmt, error) {
 		return p.selectStmt()
 	case t.Keyword("CREATE"):
 		return p.createTable()
+	case t.Keyword("INSERT") || t.Keyword("REPLACE"):
+		return p.insertStmt()
 	case t.Kind == EOF:
 		return nil, p.errorf("empty statement")
+	case t.Kind != Ident || keywords[UpperName(t.Text)] == 0:
+		// Only a keyword can start a statement.
+		return nil, p.syntaxError()
 	default:
 		return nil, fmt.Errorf("unsupported: statement starting with %s", t)
 	}
@@ -313,7 +309,7 @@ func (p *parser) resultColumn() (ResultColumn, error) {
 	}
 	// nm DOT STAR; CAST, RAISE and CURRENT_* have actions of their own
 	// where a result column starts, so they do not fall back to a name.
-	if p.isNm(p.pos) && !ownAction[strings.ToUpper(t.Text)] && p.pos+2 < len(p.toks) {
+	if p.isNm(p.pos) && !ownAction[UpperName(t.Text)] && p.pos+2 < len(p.toks) {
 		if n, s := p.toks[p.pos+1], p.toks[p.pos+2]; n.Kind == Punct && n.Text == "." && s.Kind == Punct && s.Text == "*" {
 			p.pos += 3
 			return ResultColumn{Star: true, Table: t.Text}, nil
@@ -338,232 +334,6 @@ func (p *parser) resultColumn() (ResultColumn, error) {
 		rc.Alias = n.Text
 	}
 	return rc, nil
-}
-
-// ParseCreateTable parses the `sql` column of a table row in sqlite_schema.
-func ParseCreateTable(sql string) (*CreateTable, error) {
-	p, err := newParser(sql)
-	if err != nil {
-		return nil, err
-	}
-	ct, err := p.createTable()
-	if err != nil {
-		return nil, err
-	}
-	if err := p.end(); err != nil {
-		return nil, err
-	}
-	return ct, nil
-}
-
-// columnConstraintStart lists the words that end a column's type name.
-var columnConstraintStart = map[string]bool{
-	"CONSTRAINT": true, "PRIMARY": true, "NOT": true, "NULL": true,
-	"UNIQUE": true, "CHECK": true, "DEFAULT": true, "COLLATE": true,
-	"REFERENCES": true, "GENERATED": true, "AS": true,
-}
-
-// tableConstraintStart lists the words that begin a table constraint.
-var tableConstraintStart = map[string]bool{
-	"CONSTRAINT": true, "PRIMARY": true, "UNIQUE": true, "CHECK": true, "FOREIGN": true,
-}
-
-func (p *parser) createTable() (*CreateTable, error) {
-	if err := p.expectKeyword("CREATE"); err != nil {
-		return nil, err
-	}
-	if !p.acceptKeyword("TEMP") {
-		p.acceptKeyword("TEMPORARY")
-	}
-	if p.peek().Keyword("VIRTUAL") {
-		return nil, fmt.Errorf("unsupported: virtual tables")
-	}
-	if err := p.expectKeyword("TABLE"); err != nil {
-		return nil, fmt.Errorf("unsupported: only CREATE TABLE is supported")
-	}
-	if p.acceptKeyword("IF") {
-		if err := p.expectKeyword("NOT"); err != nil {
-			return nil, err
-		}
-		if err := p.expectKeyword("EXISTS"); err != nil {
-			return nil, err
-		}
-	}
-	name, err := p.qualifiedName()
-	if err != nil {
-		return nil, err
-	}
-	ct := &CreateTable{Name: name}
-	if p.peek().Keyword("AS") {
-		return nil, fmt.Errorf("unsupported: CREATE TABLE ... AS SELECT")
-	}
-	if err := p.expectPunct("("); err != nil {
-		return nil, err
-	}
-	for {
-		t := p.peek()
-		if t.Kind == Ident && tableConstraintStart[strings.ToUpper(t.Text)] {
-			if err := p.tableConstraint(ct); err != nil {
-				return nil, err
-			}
-		} else {
-			col, err := p.columnDef()
-			if err != nil {
-				return nil, err
-			}
-			ct.Columns = append(ct.Columns, col)
-		}
-		if p.acceptPunct(")") {
-			break
-		}
-		if err := p.expectPunct(","); err != nil {
-			return nil, err
-		}
-	}
-	// Table options: WITHOUT ROWID, STRICT, separated by commas.
-	for {
-		if p.acceptKeyword("WITHOUT") {
-			if err := p.expectKeyword("ROWID"); err != nil {
-				return nil, err
-			}
-			ct.WithoutRowid = true
-		} else if !p.acceptKeyword("STRICT") {
-			break
-		}
-		if !p.acceptPunct(",") {
-			break
-		}
-	}
-	return ct, nil
-}
-
-func (p *parser) columnDef() (ColumnDef, error) {
-	name, err := p.name()
-	if err != nil {
-		return ColumnDef{}, err
-	}
-	col := ColumnDef{Name: name}
-	// Type name: words up to a constraint, optionally followed by (n) or (n, m).
-	var words []string
-	for {
-		t := p.peek()
-		if !(t.Kind == Ident || t.Kind == Quoted) || t.Kind == Ident && columnConstraintStart[strings.ToUpper(t.Text)] {
-			break
-		}
-		words = append(words, t.Text)
-		p.pos++
-	}
-	col.Type = strings.Join(words, " ")
-	if len(words) > 0 && p.peek().Kind == Punct && p.peek().Text == "(" {
-		start := p.peek().Pos
-		if err := p.skipParens(); err != nil {
-			return ColumnDef{}, err
-		}
-		col.Type += p.sql[start : p.toks[p.pos-1].Pos+1]
-	}
-	// Constraints: skip everything up to the next top-level , or ),
-	// noting PRIMARY KEY [ASC|DESC].
-	for {
-		t := p.peek()
-		switch {
-		case t.Kind == EOF:
-			return ColumnDef{}, p.errorf("unterminated column definition")
-		case t.Kind == Punct && (t.Text == "," || t.Text == ")"):
-			return col, nil
-		case t.Kind == Punct && t.Text == "(":
-			if err := p.skipParens(); err != nil {
-				return ColumnDef{}, err
-			}
-		case t.Keyword("PRIMARY"):
-			p.pos++
-			if err := p.expectKeyword("KEY"); err != nil {
-				return ColumnDef{}, err
-			}
-			col.PrimaryKey = true
-			if p.acceptKeyword("DESC") {
-				col.PKDesc = true
-			}
-		case t.Keyword("DEFAULT"):
-			p.pos++
-			if !p.acceptKeyword("NULL") {
-				col.HasDefault = true
-			}
-		case t.Keyword("GENERATED") || t.Keyword("AS"):
-			p.pos++
-			col.Generated = true
-		case t.Keyword("NOT") && p.toks[p.pos+1].Keyword("NULL"):
-			p.pos += 2
-			col.NotNull = true
-		case t.Keyword("COLLATE"):
-			p.pos++
-			n, err := p.name()
-			if err != nil {
-				return ColumnDef{}, err
-			}
-			col.Collate = n
-		case t.Keyword("UNIQUE"):
-			p.pos++
-			col.Unique = true
-		default:
-			p.pos++
-		}
-	}
-}
-
-func (p *parser) tableConstraint(ct *CreateTable) error {
-	if p.acceptKeyword("CONSTRAINT") {
-		if _, err := p.name(); err != nil {
-			return err
-		}
-	}
-	var cols *[]string
-	if p.acceptKeyword("PRIMARY") {
-		if err := p.expectKeyword("KEY"); err != nil {
-			return err
-		}
-		cols = &ct.PrimaryKey
-	} else if p.acceptKeyword("UNIQUE") {
-		ct.Unique = append(ct.Unique, nil)
-		cols = &ct.Unique[len(ct.Unique)-1]
-	}
-	if cols != nil {
-		if err := p.expectPunct("("); err != nil {
-			return err
-		}
-		for {
-			n, err := p.name()
-			if err != nil {
-				return err
-			}
-			*cols = append(*cols, n)
-			// Skip COLLATE x, ASC, DESC up to the next , or ).
-			for t := p.peek(); !(t.Kind == Punct && (t.Text == "," || t.Text == ")")) && t.Kind != EOF; t = p.peek() {
-				p.pos++
-			}
-			if p.acceptPunct(")") {
-				break
-			}
-			if err := p.expectPunct(","); err != nil {
-				return err
-			}
-		}
-	}
-	// Skip the rest of the constraint.
-	for {
-		t := p.peek()
-		switch {
-		case t.Kind == EOF:
-			return p.errorf("unterminated table constraint")
-		case t.Kind == Punct && (t.Text == "," || t.Text == ")"):
-			return nil
-		case t.Kind == Punct && t.Text == "(":
-			if err := p.skipParens(); err != nil {
-				return err
-			}
-		default:
-			p.pos++
-		}
-	}
 }
 
 // ParseCreateIndex parses a `CREATE INDEX` statement as stored in

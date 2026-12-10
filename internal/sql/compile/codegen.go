@@ -180,7 +180,7 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			}
 		}
 		f := vdbe.Like
-		if strings.EqualFold(e.Text, "glob") {
+		if parse.EqualName(e.Text, "glob") {
 			f = vdbe.Glob
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpFunction, P2: r1, P3: target, P4: f, P5: uint16(n)})

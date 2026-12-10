@@ -70,61 +70,97 @@ const (
 	OpCopy
 	OpSCopy
 	OpAffinity
+	OpOpenWrite
+	OpNewRowid
+	OpInsert
+	OpMakeRecord
+	OpSoftNull
+	OpMustBeInt
+	OpHaltIfNull
+	OpNotExists
+	OpInitCoroutine
+	OpYield
+	OpEndCoroutine
+	OpReadCookie
+	OpSetCookie
+	OpCreateBtree
+	OpClose
+	OpParseSchema
+	OpJournalMode
+	OpNoop
 )
 
 var opNames = [...]string{
-	OpInit:         "Init",
-	OpGoto:         "Goto",
-	OpHalt:         "Halt",
-	OpTransaction:  "Transaction",
-	OpOpenRead:     "OpenRead",
-	OpRewind:       "Rewind",
-	OpNext:         "Next",
-	OpRowid:        "Rowid",
-	OpColumn:       "Column",
-	OpRealAffinity: "RealAffinity",
-	OpResultRow:    "ResultRow",
-	OpInteger:      "Integer",
-	OpInt64:        "Int64",
-	OpReal:         "Real",
-	OpString8:      "String8",
-	OpBlob:         "Blob",
-	OpNull:         "Null",
-	OpAdd:          "Add",
-	OpSubtract:     "Subtract",
-	OpMultiply:     "Multiply",
-	OpDivide:       "Divide",
-	OpRemainder:    "Remainder",
-	OpConcat:       "Concat",
-	OpBitAnd:       "BitAnd",
-	OpBitOr:        "BitOr",
-	OpShiftLeft:    "ShiftLeft",
-	OpShiftRight:   "ShiftRight",
-	OpBitNot:       "BitNot",
-	OpNot:          "Not",
-	OpAnd:          "And",
-	OpOr:           "Or",
-	OpEq:           "Eq",
-	OpNe:           "Ne",
-	OpLt:           "Lt",
-	OpLe:           "Le",
-	OpGt:           "Gt",
-	OpGe:           "Ge",
-	OpZeroOrNull:   "ZeroOrNull",
-	OpIsNull:       "IsNull",
-	OpNotNull:      "NotNull",
-	OpIsTrue:       "IsTrue",
-	OpIf:           "If",
-	OpIfNot:        "IfNot",
-	OpCast:         "Cast",
-	OpFunction:     "Function",
-	OpSeekRowid:    "SeekRowid",
-	OpSeekGE:       "SeekGE",
-	OpSeekGT:       "SeekGT",
-	OpOnce:         "Once",
-	OpCopy:         "Copy",
-	OpSCopy:        "SCopy",
-	OpAffinity:     "Affinity",
+	OpInit:          "Init",
+	OpGoto:          "Goto",
+	OpHalt:          "Halt",
+	OpTransaction:   "Transaction",
+	OpOpenRead:      "OpenRead",
+	OpRewind:        "Rewind",
+	OpNext:          "Next",
+	OpRowid:         "Rowid",
+	OpColumn:        "Column",
+	OpRealAffinity:  "RealAffinity",
+	OpResultRow:     "ResultRow",
+	OpInteger:       "Integer",
+	OpInt64:         "Int64",
+	OpReal:          "Real",
+	OpString8:       "String8",
+	OpBlob:          "Blob",
+	OpNull:          "Null",
+	OpAdd:           "Add",
+	OpSubtract:      "Subtract",
+	OpMultiply:      "Multiply",
+	OpDivide:        "Divide",
+	OpRemainder:     "Remainder",
+	OpConcat:        "Concat",
+	OpBitAnd:        "BitAnd",
+	OpBitOr:         "BitOr",
+	OpShiftLeft:     "ShiftLeft",
+	OpShiftRight:    "ShiftRight",
+	OpBitNot:        "BitNot",
+	OpNot:           "Not",
+	OpAnd:           "And",
+	OpOr:            "Or",
+	OpEq:            "Eq",
+	OpNe:            "Ne",
+	OpLt:            "Lt",
+	OpLe:            "Le",
+	OpGt:            "Gt",
+	OpGe:            "Ge",
+	OpZeroOrNull:    "ZeroOrNull",
+	OpIsNull:        "IsNull",
+	OpNotNull:       "NotNull",
+	OpIsTrue:        "IsTrue",
+	OpIf:            "If",
+	OpIfNot:         "IfNot",
+	OpCast:          "Cast",
+	OpFunction:      "Function",
+	OpSeekRowid:     "SeekRowid",
+	OpSeekGE:        "SeekGE",
+	OpSeekGT:        "SeekGT",
+	OpOnce:          "Once",
+	OpCopy:          "Copy",
+	OpSCopy:         "SCopy",
+	OpAffinity:      "Affinity",
+	OpOpenWrite:     "OpenWrite",
+	OpNewRowid:      "NewRowid",
+	OpInsert:        "Insert",
+	OpMakeRecord:    "MakeRecord",
+	OpSoftNull:      "SoftNull",
+	OpMustBeInt:     "MustBeInt",
+	OpHaltIfNull:    "HaltIfNull",
+	OpNotExists:     "NotExists",
+	OpInitCoroutine: "InitCoroutine",
+	OpYield:         "Yield",
+	OpEndCoroutine:  "EndCoroutine",
+	OpReadCookie:    "ReadCookie",
+	OpSetCookie:     "SetCookie",
+	OpCreateBtree:   "CreateBtree",
+	OpClose:         "Close",
+	OpParseSchema:   "ParseSchema",
+	OpJournalMode:   "JournalMode",
+	OpNoop:          "Noop",
 }
 
 func (o Opcode) String() string {
@@ -173,6 +209,12 @@ type VM struct {
 	result  []record.Value
 	done    bool
 	once    map[int]bool // addresses of OP_Once already passed
+	// format4 is false once a cursor is opened for writing on a database
+	// whose schema format is below 4 (minWriteFileFormat).
+	format4 bool
+
+	// ParseSchema, if set, reloads the schema for OP_ParseSchema.
+	ParseSchema func() error
 }
 
 // New prepares prog to run against the database behind p.
@@ -182,14 +224,33 @@ func New(prog *Program, p *pager.Pager) *VM {
 		pager:   p,
 		regs:    make([]record.Value, prog.NumRegs+1),
 		cursors: make([]*cursor, prog.NumCursors),
+		format4: true,
 	}
 }
 
 // Row returns the current result row. It is valid until the next Step.
 func (vm *VM) Row() []record.Value { return vm.result }
 
-// Step runs until the next result row (true) or the end of the program (false).
+// Step runs until the next result row (true) or the end of the program
+// (false). An error ends the program and discards its changes.
 func (vm *VM) Step() (bool, error) {
+	row, err := vm.step()
+	if err != nil {
+		vm.done = true
+		vm.pager.Rollback()
+	}
+	return row, err
+}
+
+// Close ends the program, discarding its changes if it did not finish.
+func (vm *VM) Close() {
+	if !vm.done {
+		vm.done = true
+		vm.pager.Rollback()
+	}
+}
+
+func (vm *VM) step() (bool, error) {
 	if vm.done {
 		return false, nil
 	}
@@ -201,16 +262,35 @@ func (vm *VM) Step() (bool, error) {
 		case OpInit, OpGoto:
 			vm.pc = op.P2
 		case OpHalt:
+			if op.P1 != 0 {
+				return false, haltError(op)
+			}
 			vm.done = true
-			return false, nil
+			return false, vm.pager.Commit()
 		case OpTransaction:
-			// Read-only access to a file nobody else writes: nothing to do yet.
-		case OpOpenRead:
-			bt, err := btree.OpenTable(vm.pager, uint32(op.P2))
-			if err != nil {
+			if err := vm.pager.Refresh(); err != nil {
 				return false, err
 			}
-			vm.cursors[op.P1] = &cursor{bt: bt}
+			if op.P2 != 0 {
+				if err := vm.pager.BeginWrite(); err != nil {
+					return false, err
+				}
+			}
+			// P5: check the schema cookie against P3, the one the
+			// program was compiled with (SQLITE_SCHEMA).
+			if op.P5 != 0 {
+				cookie, err := vm.pager.SchemaCookie()
+				if err != nil {
+					return false, err
+				}
+				if int(cookie) != op.P3 {
+					return false, ErrSchema
+				}
+			}
+		case OpOpenRead:
+			if err := vm.openCursor(op); err != nil {
+				return false, err
+			}
 		case OpRewind:
 			c := vm.cursors[op.P1]
 			if err := c.bt.First(); err != nil {
@@ -430,6 +510,12 @@ func (vm *VM) Step() (bool, error) {
 			vm.result = vm.regs[op.P1 : op.P1+op.P2]
 			return true, nil
 		default:
+			if ok, err := vm.stepWrite(op); ok {
+				if err != nil {
+					return false, err
+				}
+				break
+			}
 			return false, fmt.Errorf("vdbe: unknown opcode %v at %d", op.Opcode, vm.pc-1)
 		}
 	}

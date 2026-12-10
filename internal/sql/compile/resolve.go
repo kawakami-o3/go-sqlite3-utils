@@ -2,7 +2,6 @@ package compile
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
@@ -55,8 +54,8 @@ func affinityType(typ string) byte {
 }
 
 func isRowidName(name string) bool {
-	return strings.EqualFold(name, "rowid") || strings.EqualFold(name, "oid") ||
-		strings.EqualFold(name, "_rowid_")
+	return parse.EqualName(name, "rowid") || parse.EqualName(name, "oid") ||
+		parse.EqualName(name, "_rowid_")
 }
 
 // expandColumns replaces * and t.* by the table's columns and returns the
@@ -71,7 +70,7 @@ func (c *compiler) expandColumns(cols []parse.ResultColumn) ([]parse.ResultColum
 		if c.tab == nil {
 			return nil, fmt.Errorf("no tables specified")
 		}
-		if rc.Table != "" && !strings.EqualFold(rc.Table, c.tabName) {
+		if rc.Table != "" && !parse.EqualName(rc.Table, c.tabName) {
 			return nil, fmt.Errorf("no such table: %s", rc.Table)
 		}
 		for i, col := range c.tab.Columns {
@@ -189,7 +188,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 		n := len(e.List)
 		// sqlite3 names the function as it was written. A wrong number
 		// of arguments is reported, and the arguments are still walked.
-		switch strings.ToLower(e.Text) {
+		switch parse.FoldName(e.Text) {
 		case "like":
 			if n != 2 && n != 3 {
 				r.last = fmt.Errorf("wrong number of arguments to function %s()", e.Text)
@@ -231,10 +230,10 @@ func (r *resolver) walk(e *parse.Expr) error {
 // lookup is lookupName for one table.
 func (r *resolver) lookup(e *parse.Expr) error {
 	c := r.c
-	schemaOK := e.Schema == "" || strings.EqualFold(e.Schema, "main")
-	if c.tab != nil && schemaOK && (e.Table == "" || strings.EqualFold(e.Table, c.tabName)) {
+	schemaOK := e.Schema == "" || parse.EqualName(e.Schema, "main")
+	if c.tab != nil && schemaOK && (e.Table == "" || parse.EqualName(e.Table, c.tabName)) {
 		for i, col := range c.tab.Columns {
-			if strings.EqualFold(col.Name, e.Column) {
+			if parse.EqualName(col.Name, e.Column) {
 				c.bindColumn(e, i)
 				return nil
 			}
@@ -247,7 +246,7 @@ func (r *resolver) lookup(e *parse.Expr) error {
 	if e.Table == "" {
 		if r.inWhere {
 			for _, rc := range r.results {
-				if rc.Alias != "" && strings.EqualFold(rc.Alias, e.Column) {
+				if rc.Alias != "" && parse.EqualName(rc.Alias, e.Column) {
 					pos, end := e.Pos, e.End
 					*e = *rc.Expr.Copy()
 					e.Pos, e.End = pos, end
@@ -256,7 +255,7 @@ func (r *resolver) lookup(e *parse.Expr) error {
 			}
 		}
 		if e.Flags&parse.FlagQuoted == 0 {
-			switch strings.ToLower(e.Column) {
+			switch parse.FoldName(e.Column) {
 			case "true":
 				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "true", Flags: parse.FlagIsTrue, Pos: e.Pos, End: e.End}
 				return nil

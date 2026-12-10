@@ -14,24 +14,17 @@ jobs:
         with:
           go-version-file: go.mod
       # Tests compare EXPLAIN opcode sequences, which change between sqlite
-      # versions, so the oracle is pinned to one release built from source.
+      # versions and builds, so the oracle is one release built from source
+      # with the default options.
       - name: Cache sqlite3
         id: cache-sqlite3
         uses: actions/cache@v4
         with:
           path: ~/sqlite3
-          key: sqlite3-${{ runner.os }}-3540100
+          key: sqlite3-${{ runner.os }}-${{ hashFiles('scripts/build-sqlite.sh') }}
       - name: Build sqlite3 3.54.1
         if: steps.cache-sqlite3.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSLo sqlite.tar.gz https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz
-          echo "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e  sqlite.tar.gz" | sha256sum -c
-          tar xzf sqlite.tar.gz
-          cd sqlite-autoconf-3540100
-          ./configure --prefix="$HOME/sqlite3" --disable-shared
-          make -j"$(nproc)" sqlite3
-          mkdir -p "$HOME/sqlite3/bin"
-          cp sqlite3 "$HOME/sqlite3/bin/"
+        run: scripts/build-sqlite.sh "$HOME/sqlite3"
       - name: Use sqlite3 3.54.1
         run: |
           echo "SQLITE3=$HOME/sqlite3/bin/sqlite3" >> "$GITHUB_ENV"

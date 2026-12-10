@@ -34,7 +34,7 @@ type Token struct {
 
 // Keyword reports whether t is the bare word kw (case-insensitive).
 func (t Token) Keyword(kw string) bool {
-	return t.Kind == Ident && strings.EqualFold(t.Text, kw)
+	return t.Kind == Ident && EqualName(t.Text, kw)
 }
 
 // Is reports whether t is the punctuation s.

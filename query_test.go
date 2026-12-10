@@ -15,16 +15,25 @@ import (
 var (
 	versionOnce sync.Once
 	cliVersion  string
+	cliOptions  string
 )
 
 // requirePinned skips the test unless the reference sqlite3 is the pinned
-// release: opcode sequences, and some values (text to REAL), differ
-// between releases.
+// release built with the default options: opcode sequences, and some
+// values (text to REAL), differ between releases and builds.
 func requirePinned(t *testing.T) {
 	t.Helper()
-	versionOnce.Do(func() { cliVersion = sqlitecli.Version(t) })
+	versionOnce.Do(func() {
+		cliVersion = sqlitecli.Version(t)
+		if cliVersion == sqlitecli.Pinned {
+			cliOptions = sqlitecli.OptionsDiff(t)
+		}
+	})
 	if cliVersion != sqlitecli.Pinned {
-		t.Skipf("sqlite3 is %s, the differential tests need %s (set $SQLITE3)", cliVersion, sqlitecli.Pinned)
+		t.Skipf("sqlite3 is %s, the differential tests need %s (set $SQLITE3; see scripts/build-sqlite.sh)", cliVersion, sqlitecli.Pinned)
+	}
+	if cliOptions != "" {
+		t.Skipf("sqlite3 is not the default build of %s (%s); build one with scripts/build-sqlite.sh", sqlitecli.Pinned, cliOptions)
 	}
 }
 

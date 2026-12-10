@@ -1,0 +1,210 @@
+package vdbe
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
+)
+
+// Halt P5 values for constraint errors (P5_ConstraintNotNull ...).
+const (
+	ConstraintNotNull = 1
+	ConstraintUnique  = 2
+)
+
+// Error codes in P1 of Halt and HaltIfNull.
+const (
+	ErrConstraint        = 19
+	ErrConstraintNotNull = 1299
+	ErrConstraintPK      = 1555
+)
+
+// Flags of OpenRead / OpenWrite P5.
+const P2IsReg = 0x10
+
+// ErrSchema is SQLITE_SCHEMA: the schema changed since the program was
+// compiled. The statement is compiled again and rerun.
+var ErrSchema = errors.New("database schema has changed")
+
+// haltError is the error of OP_Halt / OP_HaltIfNull with a non-zero P1,
+// worded as sqlite3VdbeHalt words it.
+func haltError(op *Op) error {
+	msg, _ := op.P4.(string)
+	if op.P5 != 0 {
+		kind := [...]string{"NOT NULL", "UNIQUE", "CHECK", "FOREIGN KEY"}[op.P5-1]
+		if msg != "" {
+			return fmt.Errorf("%s constraint failed: %s", kind, msg)
+		}
+		return fmt.Errorf("%s constraint failed", kind)
+	}
+	if msg == "" {
+		return errors.New("constraint failed")
+	}
+	return errors.New(msg)
+}
+
+// errMismatch is SQLITE_MISMATCH.
+var errMismatch = errors.New("datatype mismatch")
+
+// header returns the meta value at index i of the database header
+// (sqlite3BtreeGetMeta): offset 36 + 4*i of page 1.
+func (vm *VM) meta(i int) (uint32, error) {
+	if vm.pager.PageCount() == 0 {
+		return 0, nil
+	}
+	h, err := vm.pager.Page(1)
+	if err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint32(h[36+4*i:]), nil
+}
+
+// openCursor is OP_OpenRead and OP_OpenWrite.
+func (vm *VM) openCursor(op *Op) error {
+	root := op.P2
+	if op.P5&P2IsReg != 0 {
+		root = int(vm.regs[op.P2].Int)
+	}
+	bt, err := btree.OpenTable(vm.pager, uint32(root))
+	if err != nil {
+		return err
+	}
+	vm.cursors[op.P1] = &cursor{bt: bt}
+	if op.Opcode == OpOpenWrite {
+		// minWriteFileFormat: the schema format as the cursor opens.
+		f, err := vm.meta(2)
+		if err != nil {
+			return err
+		}
+		if f == 0 {
+			f = 1
+		}
+		if f < 4 {
+			vm.format4 = false
+		}
+	}
+	return nil
+}
+
+// makeRecord is OP_MakeRecord.
+func (vm *VM) makeRecord(op *Op) {
+	vals := make([]record.Value, op.P2)
+	aff, _ := op.P4.(string)
+	for i := range vals {
+		v := vm.regs[op.P1+i]
+		if i < len(aff) {
+			v = ApplyAffinity(v, Affinity(aff[i]))
+			// MEM_IntReal: an integer in a REAL column is stored as an
+			// integer, unless it needs 8 bytes.
+			if Affinity(aff[i]) == AffReal && v.Type == record.Integer {
+				if _, n := record.SerialType(v, false); n == 8 {
+					v = realVal(float64(v.Int))
+				}
+			}
+		}
+		vals[i] = v
+	}
+	vm.regs[op.P3] = record.BlobValue(record.Encode(vals, vm.format4))
+}
+
+// stepWrite runs the opcodes of writing statements. ok is false for an
+// opcode it does not handle.
+func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
+	switch op.Opcode {
+	case OpOpenWrite:
+		return true, vm.openCursor(op)
+	case OpNewRowid:
+		c := vm.cursors[op.P1]
+		last, _, err := c.bt.LastRowid()
+		if err != nil {
+			return true, err
+		}
+		c.invalidate()
+		if last == math.MaxInt64 {
+			return true, errors.New("unsupported: a new rowid when the largest is 9223372036854775807")
+		}
+		vm.regs[op.P2] = intVal(last + 1)
+	case OpInsert:
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		return true, c.bt.Insert(vm.regs[op.P3].Int, vm.regs[op.P2].Bytes)
+	case OpMakeRecord:
+		vm.makeRecord(op)
+	case OpSoftNull:
+		vm.regs[op.P1] = null
+	case OpMustBeInt:
+		v := vm.regs[op.P1]
+		if v.Type != record.Integer {
+			v = ApplyAffinity(v, AffNumeric)
+			if v.Type != record.Integer {
+				if op.P2 == 0 {
+					return true, errMismatch
+				}
+				vm.pc = op.P2
+				break
+			}
+			vm.regs[op.P1] = v
+		}
+	case OpHaltIfNull:
+		if vm.regs[op.P3].Type == record.Null {
+			return true, haltError(op)
+		}
+	case OpNotExists:
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		found, err := c.bt.SeekRowid(vm.regs[op.P3].Int)
+		if err != nil {
+			return true, err
+		}
+		if !found {
+			vm.pc = op.P2
+		}
+	case OpInitCoroutine:
+		vm.regs[op.P1] = intVal(int64(op.P3 - 1))
+		if op.P2 != 0 {
+			vm.pc = op.P2
+		}
+	case OpYield:
+		dest := int(vm.regs[op.P1].Int)
+		vm.regs[op.P1] = intVal(int64(vm.pc - 1))
+		vm.pc = dest + 1
+	case OpEndCoroutine:
+		caller := &vm.prog.Ops[vm.regs[op.P1].Int]
+		vm.pc = caller.P2
+		vm.regs[op.P1] = null
+	case OpReadCookie:
+		v, err := vm.meta(op.P3)
+		if err != nil {
+			return true, err
+		}
+		vm.regs[op.P2] = intVal(int64(v))
+	case OpSetCookie:
+		h, err := vm.pager.Writable(1)
+		if err != nil {
+			return true, err
+		}
+		binary.BigEndian.PutUint32(h[36+4*op.P2:], uint32(op.P3))
+	case OpCreateBtree:
+		root, err := btree.CreateTable(vm.pager)
+		if err != nil {
+			return true, err
+		}
+		vm.regs[op.P2] = intVal(int64(root))
+	case OpClose:
+		vm.cursors[op.P1] = nil
+	case OpParseSchema:
+		if vm.ParseSchema != nil {
+			return true, vm.ParseSchema()
+		}
+	case OpJournalMode:
+		vm.regs[op.P2] = textVal([]byte("delete"))
+	case OpNoop:
+	default:
+		return false, nil
+	}
+	return true, nil
+}

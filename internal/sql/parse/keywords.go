@@ -1,7 +1,5 @@
 package parse
 
-import "strings"
-
 // The keyword classes below come from sqlite3 3.54.1's keyword table
 // (zKWText / aKWCode) and its parser's fallback table (yyFallback), read
 // from sqlite3.c and listed here as generated, not chosen.
@@ -182,7 +180,7 @@ func (p *parser) class(i int) kwClass {
 	if t.Kind != Ident {
 		return notKeyword
 	}
-	c := keywords[strings.ToUpper(t.Text)]
+	c := keywords[UpperName(t.Text)]
 	if c != kwWindow {
 		return c
 	}
@@ -197,13 +195,13 @@ func (p *parser) class(i int) kwClass {
 		if n.Kind != Ident {
 			return isIDLike(n, notKeyword)
 		}
-		k := keywords[strings.ToUpper(n.Text)]
+		k := keywords[UpperName(n.Text)]
 		return k == notKeyword || k == kwFallback || k == kwJoin || k == kwWindow &&
-			!strings.EqualFold(n.Text, "FILTER")
+			!EqualName(n.Text, "FILTER")
 	}
 	prevRP := i > 0 && p.toks[i-1].Kind == Punct && p.toks[i-1].Text == ")"
 	lp := func(j int) bool { n := next(j); return n.Kind == Punct && n.Text == "(" }
-	switch strings.ToUpper(t.Text) {
+	switch UpperName(t.Text) {
 	case "WINDOW":
 		if idLike(i+1) && next(i+2).Keyword("AS") {
 			return kwReserved

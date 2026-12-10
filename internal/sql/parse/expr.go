@@ -348,7 +348,7 @@ func (p *parser) exprUntil(minPrec int, stopAnd bool) (*Expr, error) {
 
 func binaryOp(t Token) (Op, int) {
 	if t.Kind == Ident {
-		switch strings.ToUpper(t.Text) {
+		switch UpperName(t.Text) {
 		case "OR":
 			return OpOr, precOr
 		case "AND":
@@ -707,7 +707,7 @@ func (p *parser) primary() (*Expr, error) {
 		}
 		return p.columnRef()
 	case Ident:
-		kw := strings.ToUpper(t.Text)
+		kw := UpperName(t.Text)
 		lp := p.toks[p.pos+1].Is("(")
 		// Keywords with an action of their own where an expression starts.
 		switch kw {
@@ -725,7 +725,8 @@ func (p *parser) primary() (*Expr, error) {
 				p.pos++
 				return nil, p.syntaxError()
 			}
-			return nil, fmt.Errorf("unsupported: %s", kw)
+			// sqlite3 builds a call of the function of that name.
+			return p.leaf(&Expr{Op: OpFunction, Text: t.Text, Pos: t.Pos, End: t.End})
 		case "RAISE":
 			if lp {
 				return nil, fmt.Errorf("unsupported: RAISE")

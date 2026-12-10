@@ -32,11 +32,26 @@ func run(path, sql string) error {
 		return err
 	}
 	defer db.Close()
-	st, err := db.Prepare(sql)
-	if err != nil {
-		return err
+	// Every statement in turn, stopping at the first error.
+	for sql != "" {
+		st, tail, err := db.PrepareTail(sql)
+		if err != nil {
+			return err
+		}
+		sql = tail
+		if st == nil {
+			continue
+		}
+		err = printRows(st)
+		st.Close()
+		if err != nil {
+			return err
+		}
 	}
-	defer st.Close()
+	return nil
+}
+
+func printRows(st *sqlite.Stmt) error {
 	for {
 		ok, err := st.Step()
 		if err != nil {
