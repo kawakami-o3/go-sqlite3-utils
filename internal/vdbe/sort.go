@@ -1,0 +1,323 @@
+package vdbe
+
+import (
+	"math"
+	"sort"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
+)
+
+// Sort flags of a KeyInfo field (KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL).
+const (
+	OrderDesc    = 0x01
+	OrderBigNull = 0x02
+)
+
+// KeyInfo is the P4 of OP_SorterOpen and of an OP_OpenEphemeral that opens
+// an index: how the first NKey fields of a record compare. Colls and Flags
+// have an entry for each of them (a nil Collation compares as BINARY);
+// later fields compare as BINARY, ascending.
+type KeyInfo struct {
+	NKey  int
+	Colls []Collation
+	Flags []uint8
+}
+
+// recordCompare is sqlite3VdbeRecordCompareWithSkip: the first nField
+// fields of a (a record) against b, under ki. A NULL is the smallest value
+// unless the field has OrderBigNull; OrderDesc reverses the field. When
+// the fields compared are equal it returns defaultRC.
+func recordCompare(a, b []record.Value, ki *KeyInfo, nField, defaultRC int) int {
+	for i := 0; i < nField; i++ {
+		if i >= len(a) || i >= len(b) {
+			break
+		}
+		var coll Collation
+		var flags uint8
+		if i < ki.NKey {
+			coll, flags = ki.Colls[i], ki.Flags[i]
+		}
+		rc := Compare(a[i], b[i], coll)
+		if rc == 0 {
+			continue
+		}
+		if flags != 0 {
+			eitherNull := a[i].Type == record.Null || b[i].Type == record.Null
+			if flags&OrderBigNull == 0 || (flags&OrderDesc != 0) != eitherNull {
+				rc = -rc
+			}
+		}
+		return rc
+	}
+	return defaultRC
+}
+
+// entry is a record held by a sorter or an ephemeral index: its bytes and
+// its decoded fields.
+type entry struct {
+	raw  []byte
+	vals []record.Value
+}
+
+func newEntry(v record.Value) (entry, error) {
+	raw := append([]byte(nil), v.Bytes...)
+	vals, err := record.Decode(raw)
+	return entry{raw: raw, vals: vals}, err
+}
+
+// sorter is the VdbeSorter of OP_SorterOpen. sqlite3 merges sorted runs
+// (in memory, or spilled to temporary files that are not the database
+// file); its merges take the earlier record of two with equal keys, so the
+// order is a stable sort on the key fields.
+type sorter struct {
+	ki   *KeyInfo
+	recs []entry
+	idx  int
+}
+
+func (s *sorter) sort() {
+	sort.SliceStable(s.recs, func(i, j int) bool {
+		return recordCompare(s.recs[i].vals, s.recs[j].vals, s.ki, s.ki.NKey, 0) < 0
+	})
+	s.idx = 0
+}
+
+// index is the ephemeral index an OP_OpenEphemeral with a KeyInfo opens
+// (the ORDER BY ... LIMIT priority queue): records in key order. Like the
+// rowid set of ephemeral.go it lives apart from the database file.
+type index struct {
+	ki   *KeyInfo
+	recs []entry
+	idx  int // the current record; len(recs) at EOF
+}
+
+// insert is OP_IdxInsert: n fields compared as an index B-tree compares
+// them (sqlite3VdbeRecordCompare with default_rc 0).
+func (x *index) insert(e entry, n int) {
+	i := sort.Search(len(x.recs), func(i int) bool {
+		return recordCompare(x.recs[i].vals, e.vals, x.ki, n, 0) > 0
+	})
+	x.recs = append(x.recs, entry{})
+	copy(x.recs[i+1:], x.recs[i:])
+	x.recs[i] = e
+	x.idx = i
+}
+
+func (x *index) eof() bool { return x.idx >= len(x.recs) }
+
+// del is OP_Delete on the index: the current record goes, and the cursor
+// is left on the one after it.
+func (x *index) del() {
+	x.recs = append(x.recs[:x.idx], x.recs[x.idx+1:]...)
+}
+
+// decodeRow caches the fields of the row under c for OP_Column: the
+// current record of an index, the record in the register of a pseudo
+// cursor, or the B-tree row. An index at EOF has no row (nullRow): every
+// column is NULL.
+func (vm *VM) decodeRow(c *cursor) error {
+	switch {
+	case c.index != nil:
+		c.row = nil
+		if !c.index.eof() {
+			c.row = c.index.recs[c.index.idx].vals
+		}
+	case c.pseudo != 0:
+		row, err := record.Decode(vm.regs[c.pseudo].Bytes)
+		if err != nil {
+			return err
+		}
+		c.row = row
+	default:
+		payload, err := c.bt.Payload()
+		if err != nil {
+			return err
+		}
+		if c.row, err = record.Decode(payload); err != nil {
+			return err
+		}
+	}
+	c.decoded = true
+	return nil
+}
+
+// stepSort runs the opcodes of ORDER BY and LIMIT: the sorter, the pseudo
+// cursor, the ephemeral index, the LIMIT and OFFSET counters, and the
+// backward moves of a table cursor. It reports false for other opcodes.
+func (vm *VM) stepSort(op *Op) (bool, error) {
+	switch op.Opcode {
+	case OpSorterOpen:
+		vm.cursors[op.P1] = &cursor{sorter: &sorter{ki: op.P4.(*KeyInfo)}}
+	case OpSorterInsert:
+		e, err := newEntry(vm.regs[op.P2])
+		if err != nil {
+			return true, err
+		}
+		s := vm.cursors[op.P1].sorter
+		s.recs = append(s.recs, e)
+	case OpSorterSort:
+		s := vm.cursors[op.P1].sorter
+		s.sort()
+		if len(s.recs) == 0 {
+			vm.pc = op.P2
+		}
+	case OpSorterData:
+		s := vm.cursors[op.P1].sorter
+		vm.regs[op.P2] = record.BlobValue(s.recs[s.idx].raw)
+		vm.cursors[op.P3].invalidate()
+	case OpSorterNext:
+		s := vm.cursors[op.P1].sorter
+		if s.idx++; s.idx < len(s.recs) {
+			vm.pc = op.P2
+		}
+	case OpOpenPseudo:
+		vm.cursors[op.P1] = &cursor{pseudo: op.P2}
+	case OpIdxInsert:
+		e, err := newEntry(vm.regs[op.P2])
+		if err != nil {
+			return true, err
+		}
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		c.index.insert(e, op.P4.(int))
+	case OpIdxLE:
+		// The current record against the P4 registers from P3, equal
+		// prefixes counting as smaller (default_rc -1): jump when the
+		// record is at most the key.
+		x := vm.cursors[op.P1].index
+		n := op.P4.(int)
+		res := -recordCompare(x.recs[x.idx].vals, vm.regs[op.P3:op.P3+n], x.ki, n, -1)
+		if res > 0 {
+			vm.pc = op.P2
+		}
+	case OpLast:
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		empty := false
+		if c.index != nil {
+			c.index.idx = len(c.index.recs) - 1
+			if empty = len(c.index.recs) == 0; empty {
+				c.index.idx = 0
+			}
+		} else {
+			if err := c.bt.Last(); err != nil {
+				return true, err
+			}
+			empty = c.bt.Eof()
+		}
+		if empty && op.P2 > 0 {
+			vm.pc = op.P2
+		}
+	case OpPrev:
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		if err := c.bt.Prev(); err != nil {
+			return true, err
+		}
+		if !c.bt.Eof() {
+			vm.pc = op.P2
+		}
+	case OpSeekLT, OpSeekLE:
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		key, orEqual, how := seekKeyBack(vm.regs[op.P3], op.Opcode == OpSeekLE)
+		var err error
+		switch how {
+		case seekJump:
+			vm.pc = op.P2
+			return true, nil
+		case seekLast:
+			err = c.bt.Last()
+		default:
+			if orEqual {
+				err = c.bt.SeekLE(key)
+			} else {
+				err = c.bt.SeekLT(key)
+			}
+		}
+		if err != nil {
+			return true, err
+		}
+		if c.bt.Eof() {
+			vm.pc = op.P2
+		}
+	case OpSequence:
+		c := vm.cursors[op.P1]
+		vm.regs[op.P2] = intVal(c.seq)
+		c.seq++
+	case OpIfNotZero:
+		if r := &vm.regs[op.P1]; r.Int != 0 {
+			if r.Int > 0 {
+				r.Int--
+			}
+			vm.pc = op.P2
+		}
+	case OpOffsetLimit:
+		// P2 = LIMIT + max(OFFSET, 0), or -1 (no limit) when LIMIT is not
+		// positive or the sum overflows.
+		x, off := vm.regs[op.P1].Int, max(vm.regs[op.P3].Int, 0)
+		if x <= 0 || x > math.MaxInt64-off {
+			x = -1
+		} else {
+			x += off
+		}
+		vm.regs[op.P2] = intVal(x)
+	case OpIfPos:
+		if r := &vm.regs[op.P1]; r.Int > 0 {
+			r.Int -= int64(op.P3)
+			vm.pc = op.P2
+		}
+	case OpDecrJumpZero:
+		r := &vm.regs[op.P1]
+		if r.Int > math.MinInt64 {
+			r.Int--
+		}
+		if r.Int == 0 {
+			vm.pc = op.P2
+		}
+	case OpAddImm:
+		vm.regs[op.P1] = intVal(IntValue(vm.regs[op.P1]) + int64(op.P2))
+	case OpMove:
+		for i := 0; i < op.P3; i++ {
+			vm.regs[op.P2+i] = vm.regs[op.P1+i]
+			vm.regs[op.P1+i] = null
+		}
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+// How OP_SeekLT / OP_SeekLE goes on after converting its key.
+const (
+	seekKeyOK = iota
+	seekJump  // no row can match: jump to P2
+	seekLast  // every row matches (a key above all integers): the last row
+)
+
+// seekKeyBack converts the key of OP_SeekLT (orEqual false) or OP_SeekLE
+// as OP_SeekGE's body does for a table: numeric affinity for text; NULL
+// matches nothing; a value that stays non-numeric (text, blob) is larger
+// than every rowid; a real moves to the integer next to it, turning < into
+// <= or <= into < so that the same rows match.
+func seekKeyBack(v record.Value, orEqual bool) (key int64, le bool, how int) {
+	if v.Type == record.Text {
+		v = applyNumericAffinity(v, false)
+	}
+	key = IntValue(v)
+	switch v.Type {
+	case record.Integer:
+		return key, orEqual, seekKeyOK
+	case record.Real:
+		c := intFloatCompare(key, v.Float)
+		if c > 0 && orEqual {
+			orEqual = false
+		} else if c < 0 && !orEqual {
+			orEqual = true
+		}
+		return key, orEqual, seekKeyOK
+	case record.Null:
+		return 0, false, seekJump
+	}
+	return 0, false, seekLast
+}

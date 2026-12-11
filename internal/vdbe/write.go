@@ -219,12 +219,21 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// OPFLAG_SAVEPOSITION the next Next goes to the row after it.
 		c := vm.cursors[op.P1]
 		c.invalidate()
+		if c.index != nil {
+			c.index.del()
+			break
+		}
 		return true, c.bt.Delete(op.P5&FlagSavePosition != 0)
 	case OpClear:
 		// OP_Clear (103423). P3 > 0 would count the rows deleted.
 		return true, btree.ClearTable(vm.pager, uint32(op.P1))
 	case OpOpenEphemeral:
-		// OP_OpenEphemeral: here only a rowid table (P4 no KeyInfo).
+		// OP_OpenEphemeral: an index when P4 is a KeyInfo, else a rowid
+		// table.
+		if ki, ok := op.P4.(*KeyInfo); ok {
+			vm.cursors[op.P1] = &cursor{index: &index{ki: ki}}
+			break
+		}
 		vm.cursors[op.P1] = &cursor{eph: &ephemeral{}}
 	case OpNoop:
 	default:

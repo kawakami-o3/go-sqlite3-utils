@@ -46,6 +46,8 @@ type whereClause struct {
 	terms []term
 	top   bool
 	or    bool
+	// rev runs the loop backwards (revMask), to satisfy an ORDER BY.
+	rev bool
 }
 
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
@@ -325,6 +327,12 @@ func (w *whereClause) orTerm(i int) error {
 	}
 	indexable, chngToIN := true, true
 	n := len(orWc.terms)
+	// The terms of each alternative for whereNthSubterm: the alternative
+	// itself, or the terms of its AND clause (WO_AND).
+	subterms := make([][]term, n)
+	for k := 0; k < n; k++ {
+		subterms[k] = []term{orWc.terms[k]}
+	}
 	for k := 0; k < n && indexable; k++ {
 		ot := orWc.terms[k]
 		switch {
@@ -341,6 +349,7 @@ func (w *whereClause) orTerm(i int) error {
 			if err := andWc.analyzeAll(); err != nil {
 				return err
 			}
+			subterms[k] = andWc.terms
 			b := false
 			for _, at := range andWc.terms {
 				b = b || at.allowed && at.leftCol
@@ -353,11 +362,66 @@ func (w *whereClause) orTerm(i int) error {
 			}
 		}
 	}
+	// Case 2 for a two-way OR: whereCombineDisjuncts on each pair of
+	// subterms.
+	if indexable && n == 2 {
+		for _, one := range subterms[0] {
+			for _, two := range subterms[1] {
+				if err := w.combineDisjuncts(one, two); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if chngToIN && w.orToIN(orWc) {
 		w.terms[i].nChild++
 		w.addVirtual(i, true)
 	}
 	return nil
+}
+
+// disjunctOps are the operators whereCombineDisjuncts combines, with
+// their WO_* bits.
+var disjunctOps = map[parse.Op]int{parse.OpEq: 1, parse.OpLt: 2, parse.OpLe: 4, parse.OpGt: 8, parse.OpGe: 16}
+
+// combineDisjuncts is whereCombineDisjuncts: for subterms A op B and
+// A op' B of a two-way OR whose operators are compatible (x<y OR x=y,
+// x=y OR x=y), a virtual term A op'' B is added to w and analyzed.
+func (w *whereClause) combineDisjuncts(one, two term) error {
+	if one.e == nil || two.e == nil || !one.single || !two.single {
+		return nil // TERM_VNULL, or not one of WO_EQ ... WO_GE
+	}
+	m1, ok1 := disjunctOps[one.e.Op]
+	m2, ok2 := disjunctOps[two.e.Op]
+	if !ok1 || !ok2 {
+		return nil
+	}
+	const eq, lt, le, gt, ge = 1, 2, 4, 8, 16
+	eOp := m1 | m2
+	if eOp&(eq|lt|le) != eOp && eOp&(eq|gt|ge) != eOp {
+		return nil
+	}
+	a, b := one.e, two.e
+	if exprCompare(a.Left, b.Left) != 0 || exprCompare(a.Right, b.Right) != 0 {
+		return nil
+	}
+	if a.Flags&parse.FlagCommuted != b.Flags&parse.FlagCommuted {
+		return nil
+	}
+	if eOp&(eOp-1) != 0 {
+		if eOp&(lt|le) != 0 {
+			eOp = le
+		} else {
+			eOp = ge
+		}
+	}
+	ne := a.Copy()
+	for op, m := range disjunctOps {
+		if m == eOp {
+			ne.Op = op
+		}
+	}
+	return w.analyze(w.add(ne, -1))
 }
 
 // orToIN reports whether exprAnalyzeOrTerm turns the OR clause, whose

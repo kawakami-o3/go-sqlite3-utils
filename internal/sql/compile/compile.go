@@ -32,6 +32,11 @@ type compiler struct {
 	err           error
 	// selBase is the first result register of the last SELECT coded.
 	selBase int
+	// nTab is the number of cursors allocated (pParse->nTab).
+	nTab int
+	// unsupported is a refusal found while coding, returned once coding
+	// has found no error.
+	unsupported error
 }
 
 // Select compiles a SELECT. The layout follows sqlite3Select for a simple
@@ -55,7 +60,10 @@ func Select(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 	if err := c.finishCoding(initAddr); err != nil {
 		return nil, err
 	}
-	prog := c.program(1)
+	if c.unsupported != nil {
+		return nil, c.unsupported
+	}
+	prog := c.program(max(c.nTab, 1))
 	prog.Columns = names
 	return prog, nil
 }
@@ -103,8 +111,12 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		}
 	}
 
-	// Name resolution: the result columns first, then WHERE, which may
-	// refer to their aliases.
+	if c.tab != nil {
+		c.nTab = 1 // sqlite3SrcListAssignCursors
+	}
+
+	// Name resolution (resolveSelectStep): LIMIT and OFFSET, the result
+	// columns, WHERE, which may refer to their aliases, then ORDER BY.
 	cols, err := c.expandColumns(s.Columns)
 	if err != nil {
 		return nil, err
@@ -112,6 +124,9 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	// selectExpander: SQLITE_MAX_COLUMN, after * is expanded.
 	if len(cols) > maxColumns {
 		return nil, fmt.Errorf("too many columns in result set")
+	}
+	if err := c.resolveLimit(s.Limit); err != nil {
+		return nil, err
 	}
 	// sqlite3ResolveExprNames and sqlite3ResolveExprListNames check each
 	// expression's height first (it matters for a CAST, whose height the
@@ -135,14 +150,30 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 			return nil, err
 		}
 	}
-	if err := c.checkIndexes(cols, where); err != nil {
+	var terms []orderTerm
+	if len(s.OrderBy) > 0 {
+		if terms, err = c.resolveOrderBy(s.OrderBy, cols); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.checkIndexes(cols, where, terms); err != nil {
 		return nil, err
 	}
-	nColUsed := colUsed(cols, where)
+	nColUsed := colUsed(cols, where, terms)
 	if where != nil && where.Op == parse.OpAnd {
 		c.propagateConstants(where)
 	}
 
+	// Constant propagation, the sorter's KeyInfo, then WHERE analysis:
+	// each one's error replaces those before it (sqlite3ErrorMsg
+	// overwrites).
+	propErr := c.err
+	c.err = nil
+	var ki *vdbe.KeyInfo
+	var kiErr error
+	if terms != nil {
+		ki, kiErr = c.keyInfo(terms)
+	}
 	w := &whereClause{c: c, top: true}
 	if where != nil {
 		w.split(where)
@@ -153,38 +184,130 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	if c.err != nil {
 		return nil, c.err
 	}
+	if kiErr != nil {
+		return nil, kiErr
+	}
+	if propErr != nil {
+		return nil, propErr
+	}
 
+	// The sorting index (tag-select-0600), the LIMIT counters, and the
+	// sorter in place of the index without a LIMIT.
+	var sort *sortCtx
+	if terms != nil {
+		sort = &sortCtx{terms: terms, cursor: c.nTab}
+		c.nTab++
+		sort.addrIndex = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: sort.cursor,
+			P2: len(terms) + 1 + len(cols), P4: ki})
+	}
+	iEnd := c.newLabel()
+	iLimit, iOffset := 0, 0
+	if s.Limit != nil {
+		iLimit, iOffset = c.computeLimit(s.Limit, iEnd)
+	}
+	if sort != nil && iLimit == 0 {
+		c.ops[sort.addrIndex].Opcode = vdbe.OpSorterOpen
+		sort.useSorter = true
+	}
+
+	nOBSat, rev := 0, false
+	if sort != nil {
+		nOBSat, rev = c.satisfiesOrderBy(w, terms)
+		if nOBSat == len(terms) {
+			// sqlite3VdbeChangeToNoop keeps P1 to P3.
+			op := &c.ops[sort.addrIndex]
+			op.Opcode, op.P4 = vdbe.OpNoop, nil
+			sort = nil
+		}
+	}
+	w.rev = rev
 	l := c.whereBegin(w, onePassOff, nColUsed, 0)
 
-	// selectInnerLoop: the result columns into consecutive registers
-	// (sqlite3ExprCodeExprList with SQLITE_ECEL_DUP).
+	// selectInnerLoop.
+	if sort == nil {
+		c.codeOffset(iOffset, l.cont)
+	}
 	base := dest
+	nPrefixReg := 0
 	if base == 0 {
+		if sort != nil {
+			nPrefixReg = len(terms)
+			if !sort.useSorter {
+				nPrefixReg++
+			}
+			c.nMem += nPrefixReg
+		}
 		base = c.nMem + 1
 		c.nMem += len(cols)
 	}
-	var names []string
-	for i, rc := range cols {
-		names = append(names, c.columnName(rc))
-		if in := c.codeTarget(rc.Expr, base+i); in != base+i {
-			c.copyMerged(in, base+i)
+	// With a sort, a result column that an ORDER BY term copies is not
+	// loaded (SQLITE_ECEL_OMITREF): the sorter key holds it.
+	obCol := make([]int, len(cols))
+	if sort != nil {
+		for i, t := range terms {
+			if t.col > 0 {
+				obCol[t.col-1] = i + 1
+			}
 		}
 	}
-	if yield != 0 {
-		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
+	nData := 0
+	for _, k := range obCol {
+		if k == 0 {
+			nData++
+		}
+	}
+	var names []string
+	for _, rc := range cols {
+		names = append(names, c.columnName(rc))
+	}
+	loadRow := func() {
+		k := 0
+		for i, rc := range cols {
+			if obCol[i] > 0 {
+				continue
+			}
+			if in := c.codeTarget(rc.Expr, base+k); in != base+k {
+				c.copyMerged(in, base+k)
+			}
+			k++
+		}
+	}
+	if sort != nil && iLimit != 0 && nPrefixReg > 0 {
+		sort.deferred = loadRow
 	} else {
+		loadRow()
+	}
+	switch {
+	case sort != nil:
+		c.pushOntoSorter(sort, base, nData, nPrefixReg, iLimit, iOffset)
+	case yield != 0:
+		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
+	default:
 		c.emit(vdbe.Op{Opcode: vdbe.OpResultRow, P1: base, P2: len(cols)})
+	}
+	if sort == nil && iLimit != 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: iLimit, P2: l.brk})
 	}
 	c.selBase = base
 
 	c.whereEnd(l)
+	if sort != nil {
+		c.generateSortTail(sort, obCol, base, yield, iLimit, iOffset)
+	}
+	c.resolveLabel(iEnd)
+	if nOBSat > 0 && nOBSat < len(terms) {
+		// Block sorting (SequenceTest, Compare, ResetSorter, ...) is not
+		// implemented. The caller refuses the statement past the errors
+		// sqlite3 reports while coding it (an INSERT's value count too).
+		c.unsupported = fmt.Errorf("unsupported: ORDER BY partly satisfied by WHERE equalities")
+	}
 	return names, c.err
 }
 
 // colUsed is the P4 of OpenRead, from the table's colUsed mask (set as
 // names are resolved): one more than the highest column read, the rowid
 // not counting.
-func colUsed(cols []parse.ResultColumn, where *parse.Expr) int {
+func colUsed(cols []parse.ResultColumn, where *parse.Expr, terms []orderTerm) int {
 	n := 0
 	var walk func(e *parse.Expr)
 	walk = func(e *parse.Expr) {
@@ -204,6 +327,9 @@ func colUsed(cols []parse.ResultColumn, where *parse.Expr) int {
 		walk(rc.Expr)
 	}
 	walk(where)
+	for _, t := range terms {
+		walk(t.e)
+	}
 	return n
 }
 
@@ -214,7 +340,7 @@ func colUsed(cols []parse.ResultColumn, where *parse.Expr) int {
 // (a skip-scan over the columns before it). Index plans come with the index feature; until
 // then, refusing whenever an index could be chosen keeps every accepted
 // query on the table-scan plan sqlite3 also uses.
-func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr) error {
+func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr, terms []orderTerm) error {
 	if c.tab == nil || len(c.tab.Indexes) == 0 {
 		return nil
 	}
@@ -248,6 +374,15 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr) er
 		walk(rc.Expr, false)
 	}
 	walk(where, true)
+	// The ORDER BY columns: read (for a covering index), and a column of
+	// any index may let sqlite3 scan that index in order.
+	orderCols := map[string]bool{}
+	for _, t := range terms {
+		walk(t.e, false)
+		if x := skipCollate(t.e); x.Op == parse.OpColumn && x.ColIdx >= 0 {
+			orderCols[parse.FoldName(c.tab.Columns[x.ColIdx].Name)] = true
+		}
+	}
 	for _, ix := range c.tab.Indexes {
 		if ix.Opaque {
 			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or a partial index", c.tab.Name)
@@ -270,7 +405,11 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr) er
 		for _, n := range cols {
 			mentioned = mentioned || whereCols[parse.FoldName(n)]
 		}
-		if covering || mentioned {
+		ordered := false
+		for _, n := range ix.Columns {
+			ordered = ordered || orderCols[parse.FoldName(n)]
+		}
+		if covering || mentioned || ordered {
 			return fmt.Errorf("unsupported: query on table %s that could use one of its indexes", c.tab.Name)
 		}
 	}
@@ -282,7 +421,10 @@ func isJump(op vdbe.Opcode) bool {
 	case vdbe.OpGoto, vdbe.OpRewind, vdbe.OpNext, vdbe.OpEq, vdbe.OpNe, vdbe.OpLt,
 		vdbe.OpLe, vdbe.OpGt, vdbe.OpGe, vdbe.OpIsNull, vdbe.OpNotNull, vdbe.OpIf,
 		vdbe.OpIfNot, vdbe.OpSeekRowid, vdbe.OpSeekGE, vdbe.OpSeekGT, vdbe.OpOnce,
-		vdbe.OpYield, vdbe.OpInitCoroutine, vdbe.OpNotExists, vdbe.OpMustBeInt:
+		vdbe.OpYield, vdbe.OpInitCoroutine, vdbe.OpNotExists, vdbe.OpMustBeInt,
+		vdbe.OpSorterSort, vdbe.OpSorterNext, vdbe.OpSort, vdbe.OpLast, vdbe.OpPrev,
+		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
+		vdbe.OpSeekLT, vdbe.OpSeekLE:
 		return true
 	}
 	return false

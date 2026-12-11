@@ -76,7 +76,11 @@ func (p *parser) insertStmt() (Stmt, error) {
 			return nil, err
 		}
 	case t.Keyword("SELECT"):
+		// with insert_cmd INTO xfullname idlist_opt stay on the stack
+		// below the select.
+		p.stk += stkInsertSelect
 		s, err := p.selectStmt()
+		p.stk -= stkInsertSelect
 		if err != nil {
 			return nil, err
 		}

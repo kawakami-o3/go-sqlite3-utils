@@ -124,7 +124,7 @@ func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 	if chngRowid {
 		desire = onePassSingle
 	}
-	l := c.whereBegin(w, desire, colUsed(nil, where), nCol)
+	l := c.whereBegin(w, desire, colUsed(nil, where, nil), nCol)
 	c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: regOldRowid})
 	regRec := regRowSet
 	if l.onePass == onePassOff {

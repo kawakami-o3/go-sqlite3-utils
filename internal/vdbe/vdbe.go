@@ -92,6 +92,26 @@ const (
 	OpDelete
 	OpClear
 	OpOpenEphemeral
+	OpSorterOpen
+	OpSorterInsert
+	OpSorterSort
+	OpSorterData
+	OpSorterNext
+	OpOpenPseudo
+	OpIdxInsert
+	OpIdxLE
+	OpLast
+	OpPrev
+	OpSort
+	OpSequence
+	OpIfNotZero
+	OpOffsetLimit
+	OpIfPos
+	OpDecrJumpZero
+	OpAddImm
+	OpMove
+	OpSeekLT
+	OpSeekLE
 )
 
 var opNames = [...]string{
@@ -168,6 +188,26 @@ var opNames = [...]string{
 	OpDelete:        "Delete",
 	OpClear:         "Clear",
 	OpOpenEphemeral: "OpenEphemeral",
+	OpSorterOpen:    "SorterOpen",
+	OpSorterInsert:  "SorterInsert",
+	OpSorterSort:    "SorterSort",
+	OpSorterData:    "SorterData",
+	OpSorterNext:    "SorterNext",
+	OpOpenPseudo:    "OpenPseudo",
+	OpIdxInsert:     "IdxInsert",
+	OpIdxLE:         "IdxLE",
+	OpLast:          "Last",
+	OpPrev:          "Prev",
+	OpSort:          "Sort",
+	OpSequence:      "Sequence",
+	OpIfNotZero:     "IfNotZero",
+	OpOffsetLimit:   "OffsetLimit",
+	OpIfPos:         "IfPos",
+	OpDecrJumpZero:  "DecrJumpZero",
+	OpAddImm:        "AddImm",
+	OpMove:          "Move",
+	OpSeekLT:        "SeekLT",
+	OpSeekLE:        "SeekLE",
 }
 
 func (o Opcode) String() string {
@@ -199,8 +239,13 @@ type Program struct {
 
 // cursor is an open B-tree cursor with the decoded record of its row cached.
 type cursor struct {
-	bt      *btree.Cursor
-	eph     *ephemeral // set for OP_OpenEphemeral, in place of bt
+	bt     *btree.Cursor
+	eph    *ephemeral // set for OP_OpenEphemeral of a rowid table, in place of bt
+	index  *index     // set for OP_OpenEphemeral of an index
+	sorter *sorter    // set for OP_SorterOpen
+	// pseudo is the register holding the row of an OP_OpenPseudo cursor.
+	pseudo  int
+	seq     int64 // the counter of OP_Sequence
 	row     []record.Value
 	decoded bool
 }
@@ -313,8 +358,16 @@ func (vm *VM) step() (bool, error) {
 			if err := vm.openCursor(op); err != nil {
 				return false, err
 			}
-		case OpRewind:
+		case OpRewind, OpSort:
 			c := vm.cursors[op.P1]
+			if c.index != nil {
+				c.index.idx = 0
+				c.invalidate()
+				if c.index.eof() {
+					vm.pc = op.P2
+				}
+				break
+			}
 			if c.eph != nil {
 				if c.eph.first(); c.eph.eof() {
 					vm.pc = op.P2
@@ -330,6 +383,14 @@ func (vm *VM) step() (bool, error) {
 			}
 		case OpNext:
 			c := vm.cursors[op.P1]
+			if c.index != nil {
+				c.index.idx++
+				c.invalidate()
+				if !c.index.eof() {
+					vm.pc = op.P2
+				}
+				break
+			}
 			if c.eph != nil {
 				if c.eph.next(); !c.eph.eof() {
 					vm.pc = op.P2
@@ -356,14 +417,9 @@ func (vm *VM) step() (bool, error) {
 		case OpColumn:
 			c := vm.cursors[op.P1]
 			if !c.decoded {
-				payload, err := c.bt.Payload()
-				if err != nil {
+				if err := vm.decodeRow(c); err != nil {
 					return false, err
 				}
-				if c.row, err = record.Decode(payload); err != nil {
-					return false, err
-				}
-				c.decoded = true
 			}
 			// A record may have fewer fields than the table has columns
 			// (rows written before ALTER TABLE ADD COLUMN): the rest are NULL.
@@ -548,6 +604,12 @@ func (vm *VM) step() (bool, error) {
 			vm.result = vm.regs[op.P1 : op.P1+op.P2]
 			return true, nil
 		default:
+			if ok, err := vm.stepSort(op); ok {
+				if err != nil {
+					return false, err
+				}
+				break
+			}
 			if ok, err := vm.stepWrite(op); ok {
 				if err != nil {
 					return false, err
