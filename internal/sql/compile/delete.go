@@ -65,7 +65,7 @@ func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 		if c.err != nil {
 			return nil, c.err
 		}
-		l := c.whereBegin(w, vdbe.OpOpenWrite, len(t.Columns))
+		l := c.whereBegin(w, onePassMulti, 0, len(t.Columns))
 		iKey := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: l.cur, P2: iKey})
 		var p5 uint16

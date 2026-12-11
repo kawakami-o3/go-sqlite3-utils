@@ -91,6 +91,7 @@ const (
 	OpNoop
 	OpDelete
 	OpClear
+	OpOpenEphemeral
 )
 
 var opNames = [...]string{
@@ -166,6 +167,7 @@ var opNames = [...]string{
 	OpNoop:          "Noop",
 	OpDelete:        "Delete",
 	OpClear:         "Clear",
+	OpOpenEphemeral: "OpenEphemeral",
 }
 
 func (o Opcode) String() string {
@@ -198,6 +200,7 @@ type Program struct {
 // cursor is an open B-tree cursor with the decoded record of its row cached.
 type cursor struct {
 	bt      *btree.Cursor
+	eph     *ephemeral // set for OP_OpenEphemeral, in place of bt
 	row     []record.Value
 	decoded bool
 }
@@ -312,6 +315,12 @@ func (vm *VM) step() (bool, error) {
 			}
 		case OpRewind:
 			c := vm.cursors[op.P1]
+			if c.eph != nil {
+				if c.eph.first(); c.eph.eof() {
+					vm.pc = op.P2
+				}
+				break
+			}
 			if err := c.bt.First(); err != nil {
 				return false, err
 			}
@@ -321,6 +330,12 @@ func (vm *VM) step() (bool, error) {
 			}
 		case OpNext:
 			c := vm.cursors[op.P1]
+			if c.eph != nil {
+				if c.eph.next(); !c.eph.eof() {
+					vm.pc = op.P2
+				}
+				break
+			}
 			if err := c.bt.Next(); err != nil {
 				return false, err
 			}
@@ -329,6 +344,10 @@ func (vm *VM) step() (bool, error) {
 				vm.pc = op.P2
 			}
 		case OpRowid:
+			if c := vm.cursors[op.P1]; c.eph != nil {
+				vm.regs[op.P2] = record.IntValue(c.eph.rowid())
+				break
+			}
 			r, err := vm.cursors[op.P1].bt.Rowid()
 			if err != nil {
 				return false, err

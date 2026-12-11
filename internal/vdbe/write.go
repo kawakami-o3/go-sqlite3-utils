@@ -26,10 +26,12 @@ const (
 // Flags of OpenRead / OpenWrite P5.
 const P2IsReg = 0x10
 
-// Flags of Delete P2 / P5 (OPFLAG_NCHANGE, OPFLAG_SAVEPOSITION).
+// Flags of Delete and Insert P2 / P5 (OPFLAG_NCHANGE, OPFLAG_SAVEPOSITION,
+// OPFLAG_ISUPDATE).
 const (
 	FlagNChange      = 0x01
 	FlagSavePosition = 0x02
+	FlagIsUpdate     = 0x04 // OPFLAG_ISUPDATE, for the update hook
 )
 
 // ErrSchema is SQLITE_SCHEMA: the schema changed since the program was
@@ -136,6 +138,10 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		vm.regs[op.P2] = intVal(last + 1)
 	case OpInsert:
 		c := vm.cursors[op.P1]
+		if c.eph != nil {
+			c.eph.insert(vm.regs[op.P3].Int)
+			break
+		}
 		c.invalidate()
 		return true, c.bt.Insert(vm.regs[op.P3].Int, vm.regs[op.P2].Bytes)
 	case OpMakeRecord:
@@ -217,6 +223,9 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 	case OpClear:
 		// OP_Clear (103423). P3 > 0 would count the rows deleted.
 		return true, btree.ClearTable(vm.pager, uint32(op.P1))
+	case OpOpenEphemeral:
+		// OP_OpenEphemeral: here only a rowid table (P4 no KeyInfo).
+		vm.cursors[op.P1] = &cursor{eph: &ephemeral{}}
 	case OpNoop:
 	default:
 		return false, nil

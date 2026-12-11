@@ -26,10 +26,14 @@ type whereLoop struct {
 }
 
 // whereBegin codes the WHERE loop over c.tab (if any) after the terms of w
-// were analyzed: the terms that read no table, the table opened with
-// openOp (P4 nCol), the rowid lookup or range or full scan, and the other
-// terms. With OP_OpenWrite the loop is a one-pass loop.
-func (c *compiler) whereBegin(w *whereClause, openOp vdbe.Opcode, nCol int) *whereLoop {
+// were analyzed: the terms that read no table, the table opened, the rowid
+// lookup or range or full scan, and the other terms.
+//
+// desire is the one-pass loop asked for: onePassOff (none), onePassSingle
+// (WHERE_ONEPASS_DESIRED: only for a single-row lookup) or onePassMulti
+// (with WHERE_ONEPASS_MULTIROW: any loop). A one-pass loop opens the table
+// with OP_OpenWrite (P4 nColWrite), others with OP_OpenRead (P4 nColRead).
+func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *whereLoop {
 	const cur = 0
 	l := &whereLoop{cur: cur}
 	brk, cont := c.newLabel(), c.newLabel()
@@ -46,19 +50,24 @@ func (c *compiler) whereBegin(w *whereClause, openOp vdbe.Opcode, nCol int) *whe
 
 	loopOp, loopStart := vdbe.Opcode(0), 0
 	if c.tab != nil {
-		c.emit(vdbe.Op{Opcode: openOp, P1: cur, P2: int(c.tab.Root), P4: nCol, Comment: c.tab.Name})
-		if openOp == vdbe.OpOpenWrite {
+		eq := w.firstRowid(parse.OpEq, parse.OpIs)
+		switch {
+		case eq >= 0 && desire != onePassOff:
+			l.onePass = onePassSingle
+		case eq < 0 && desire == onePassMulti:
 			l.onePass = onePassMulti
 		}
-		if eq := w.firstRowid(parse.OpEq, parse.OpIs); eq >= 0 {
+		if l.onePass != onePassOff {
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(c.tab.Root), P4: nColWrite, Comment: c.tab.Name})
+		} else {
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColRead, Comment: c.tab.Name})
+		}
+		if eq >= 0 {
 			// codeEqualityTerm, then a single-row lookup.
 			reg := c.newReg()
 			r := c.codeTarget(w.terms[eq].e.Right, reg)
 			w.disable(eq)
 			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: r})
-			if l.onePass != onePassOff {
-				l.onePass = onePassSingle
-			}
 		} else {
 			btm, top := w.rowidRange()
 			if btm >= 0 {

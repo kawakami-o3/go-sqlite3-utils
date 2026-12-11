@@ -19,7 +19,10 @@ type CreateTable struct {
 	WithoutRowid        bool
 	Strict              bool
 	HasCheck            bool // has a CHECK constraint
-	Autoincrement       bool
+	// Conflict is set when a constraint has an ON CONFLICT clause other
+	// than ABORT, the default, which changes how writes resolve it.
+	Conflict      bool
+	Autoincrement bool
 	// SQL is the text sqlite3EndTable stores in sqlite_schema.
 	SQL string
 }
@@ -223,6 +226,7 @@ func (p *parser) createTable() (*CreateTable, error) {
 	if last != end {
 		ct.SQL = "CREATE TABLE " + p.sql[nameTok.Pos:last.End]
 	}
+	ct.Conflict = p.conflict
 	return ct, nil
 }
 
@@ -378,8 +382,12 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 		p.pos++
 		return false, p.defaultValue(st, col)
 	case t.Keyword("NULL"):
+		// ccons ::= NULL onconf has no action: the clause changes nothing.
 		p.pos++
-		return false, p.onconf(st)
+		saw := p.conflict
+		err := p.onconf(st)
+		p.conflict = saw
+		return false, err
 	case t.Keyword("NOT"):
 		p.pos++
 		if p.peek().Keyword("NULL") {
@@ -632,6 +640,9 @@ func (p *parser) onconfSyntax() error {
 	t := p.peek()
 	for _, kw := range []string{"ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"} {
 		if t.Keyword(kw) {
+			if kw != "ABORT" {
+				p.conflict = true
+			}
 			p.pos++
 			return nil
 		}

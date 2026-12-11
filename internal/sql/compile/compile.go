@@ -154,7 +154,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		return nil, c.err
 	}
 
-	l := c.whereBegin(w, vdbe.OpOpenRead, nColUsed)
+	l := c.whereBegin(w, onePassOff, nColUsed, 0)
 
 	// selectInnerLoop: the result columns into consecutive registers
 	// (sqlite3ExprCodeExprList with SQLITE_ECEL_DUP).
