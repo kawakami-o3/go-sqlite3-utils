@@ -5,6 +5,7 @@
 package schema
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 
@@ -28,7 +29,7 @@ const (
 // AffinityOf returns the affinity of a column with declared type typ,
 // by the rules of datatype3.html section 3.1 (applied in order).
 func AffinityOf(typ string) Affinity {
-	t := strings.ToUpper(typ)
+	t := parse.UpperName(typ)
 	switch {
 	case strings.Contains(t, "INT"):
 		return Integer
@@ -52,6 +53,10 @@ type Column struct {
 	HasDefault bool
 	NotNull    bool   // has a NOT NULL constraint
 	Collate    string // declared collating sequence, or "" for BINARY
+	// Default is the DEFAULT expression (nil for none). DefaultUnusable
+	// marks one the expression parser does not support.
+	Default         *parse.Expr
+	DefaultUnusable bool
 }
 
 // Table is a table definition.
@@ -67,6 +72,12 @@ type Table struct {
 	Indexes []Index
 	// Unsupported, if set, is why this table cannot be read yet.
 	Unsupported error
+
+	// What INSERT does not support yet: CHECK constraints,
+	// AUTOINCREMENT, STRICT, triggers on the table.
+	HasCheck, Autoincrement, Strict, HasTriggers bool
+	// IsView is set for a view.
+	IsView bool
 }
 
 // Index is an index on a table, described as far as needed to tell which
@@ -79,7 +90,15 @@ type Index struct {
 // Schema holds the tables of a database.
 type Schema struct {
 	tables map[string]*Table // keyed by lower-cased name
+	// objects maps the lower-cased name of every row of sqlite_schema to
+	// its type ("table", "view", "index", "trigger").
+	objects map[string]string
+	// Cookie is the schema cookie (header offset 40).
+	Cookie uint32
 }
+
+// ObjectType returns the type of the schema object called name, or "".
+func (s *Schema) ObjectType(name string) string { return s.objects[parse.FoldName(name)] }
 
 // Analyzed reports whether ANALYZE has left statistics tables
 // (sqlite_stat1 or sqlite_stat4), with which sqlite3's planner may choose
@@ -93,7 +112,7 @@ func (s *Schema) Analyzed() bool {
 
 // Table looks up a table by name, case-insensitively.
 func (s *Schema) Table(name string) (*Table, bool) {
-	t, ok := s.tables[strings.ToLower(name)]
+	t, ok := s.tables[parse.FoldName(name)]
 	return t, ok
 }
 
@@ -113,13 +132,19 @@ var schemaTable = Table{
 
 // Load reads the schema of the database behind p.
 func Load(p *pager.Pager) (*Schema, error) {
-	s := &Schema{tables: map[string]*Table{}}
+	s := &Schema{tables: map[string]*Table{}, objects: map[string]string{}}
 	st := schemaTable
 	s.tables["sqlite_schema"] = &st
 	s.tables["sqlite_master"] = &st
 	if p.PageCount() == 0 {
 		return s, nil
 	}
+	h, err := p.Page(1)
+	if err != nil {
+		return nil, err
+	}
+	s.Cookie = binary.BigEndian.Uint32(h[40:])
+	triggers := map[string]bool{}
 	c, err := btree.OpenTable(p, 1)
 	if err != nil {
 		return nil, err
@@ -138,12 +163,13 @@ func Load(p *pager.Pager) (*Schema, error) {
 			continue
 		}
 		var t *Table
+		s.objects[parse.FoldName(row[1].TextString())] = row[0].TextString()
 		switch row[0].TextString() {
 		case "table":
 			t = tableFromRow(row)
 		case "view":
 			name := row[1].TextString()
-			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name)}
+			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name), IsView: true}
 		case "index":
 			// Automatic indexes (sql NULL) are taken from the table's
 			// constraints instead.
@@ -157,17 +183,25 @@ func Load(p *pager.Pager) (*Schema, error) {
 			ci.Table = row[2].TextString()
 			indexes = append(indexes, ci)
 			continue
+		case "trigger":
+			triggers[parse.FoldName(row[2].TextString())] = true
+			continue
 		default:
 			continue
 		}
-		s.tables[strings.ToLower(t.Name)] = t
+		s.tables[parse.FoldName(t.Name)] = t
 	}
 	if err != nil {
 		return nil, err
 	}
+	for name := range triggers {
+		if t, ok := s.tables[name]; ok {
+			t.HasTriggers = true
+		}
+	}
 	// Index rows may come before their table's row.
 	for _, ci := range indexes {
-		if t, ok := s.tables[strings.ToLower(ci.Table)]; ok {
+		if t, ok := s.tables[parse.FoldName(ci.Table)]; ok {
 			t.Indexes = append(t.Indexes, Index{Columns: ci.Columns, Opaque: ci.Opaque})
 		}
 	}
@@ -181,21 +215,22 @@ func tableFromRow(row []record.Value) *Table {
 		t.Unsupported = fmt.Errorf("table %s: %w", t.Name, err)
 		return t
 	}
+	t.HasCheck, t.Autoincrement, t.Strict = ct.HasCheck, ct.Autoincrement, ct.Strict
+	// A table this package cannot read still gets its columns, so that
+	// INSERT reports an unknown column name before refusing it.
 	if ct.WithoutRowid {
 		t.Unsupported = fmt.Errorf("unsupported: WITHOUT ROWID table %s", t.Name)
-		return t
 	}
 	for i, cd := range ct.Columns {
-		if cd.Generated {
+		if cd.Generated && t.Unsupported == nil {
 			// Virtual generated columns are not stored in the record, so
 			// record fields no longer line up with columns.
 			t.Unsupported = fmt.Errorf("unsupported: generated column %s in table %s", cd.Name, t.Name)
-			return t
 		}
-		t.Columns = append(t.Columns, Column{Name: cd.Name, Type: cd.Type, Affinity: AffinityOf(cd.Type), HasDefault: cd.HasDefault, NotNull: cd.NotNull, Collate: cd.Collate})
+		t.Columns = append(t.Columns, Column{Name: cd.Name, Type: cd.Type, Affinity: AffinityOf(cd.Type), HasDefault: cd.HasDefault, NotNull: cd.NotNull, Collate: cd.Collate, Default: cd.Default, DefaultUnusable: cd.DefaultUnusable})
 		// A column-constraint INTEGER PRIMARY KEY is an alias for the rowid,
 		// except INTEGER PRIMARY KEY DESC (a quirk kept for compatibility).
-		if cd.PrimaryKey && !cd.PKDesc && strings.EqualFold(cd.Type, "INTEGER") {
+		if cd.PrimaryKey && !cd.PKDesc && parse.EqualName(cd.Type, "INTEGER") {
 			t.RowidAlias = i
 		}
 	}
@@ -203,7 +238,7 @@ func tableFromRow(row []record.Value) *Table {
 	// too, with or without DESC.
 	if len(ct.PrimaryKey) == 1 {
 		for i, col := range t.Columns {
-			if strings.EqualFold(col.Name, ct.PrimaryKey[0]) && strings.EqualFold(col.Type, "INTEGER") {
+			if parse.EqualName(col.Name, ct.PrimaryKey[0]) && parse.EqualName(col.Type, "INTEGER") {
 				t.RowidAlias = i
 			}
 		}

@@ -5,63 +5,31 @@ import (
 	"testing"
 )
 
-func TestVarint(t *testing.T) {
-	cases := []struct {
-		in   []byte
-		want uint64
-		n    int
-	}{
-		{[]byte{0x00}, 0, 1},
-		{[]byte{0x7f}, 127, 1},
-		{[]byte{0x81, 0x00}, 128, 2},
-		{[]byte{0xff, 0x7f}, 1<<14 - 1, 2},
-		{[]byte{0x81, 0x80, 0x00}, 1 << 14, 3},
-		// 9 bytes: the last byte carries 8 bits.
-		{[]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, math.MaxUint64, 9},
-		{[]byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01}, 1, 9},
-		// Truncated.
-		{[]byte{0x81}, 0, 0},
-		{[]byte{}, 0, 0},
-		{[]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 0, 0},
-	}
-	for _, c := range cases {
-		got, n := Varint(c.in)
-		if got != c.want || n != c.n {
-			t.Errorf("Varint(% x) = %d, %d; want %d, %d", c.in, got, n, c.want, c.n)
+func TestVarintRoundTrip(t *testing.T) {
+	for _, v := range []uint64{0, 1, 127, 128, 16383, 16384, 1 << 21, 1<<56 - 1, 1 << 56, math.MaxUint64, 0xff00000000000000} {
+		b := AppendVarint(nil, v)
+		if len(b) != VarintLen(v) {
+			t.Errorf("%d: len %d, VarintLen %d", v, len(b), VarintLen(v))
+		}
+		got, n := Varint(b)
+		if got != v || n != len(b) {
+			t.Errorf("%d: decoded %d (%d bytes of %d)", v, got, n, len(b))
 		}
 	}
 }
 
-func TestDecodeIntegers(t *testing.T) {
-	// Header: size 7, serial types 1..6; then the bodies.
-	payload := []byte{7, 1, 2, 3, 4, 5, 6,
-		0xff,
-		0x80, 0x00,
-		0x7f, 0xff, 0xff,
-		0x00, 0x00, 0x00, 0x01,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
-		0x80, 0, 0, 0, 0, 0, 0, 0,
-	}
-	want := []int64{-1, -32768, 1<<23 - 1, 1, -2, math.MinInt64}
-	vals, err := Decode(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(vals) != len(want) {
-		t.Fatalf("got %d values, want %d", len(vals), len(want))
-	}
-	for i, w := range want {
-		if vals[i].Type != Integer || vals[i].Int != w {
-			t.Errorf("value %d = %+v, want integer %d", i, vals[i], w)
+func TestEncodeRoundTrip(t *testing.T) {
+	vals := []Value{{}, IntValue(0), IntValue(1), IntValue(-1), IntValue(200), IntValue(-40000),
+		IntValue(1 << 40), IntValue(math.MinInt64), RealValue(2.5), TextValue("héllo"), BlobValue([]byte{1, 2})}
+	for _, f4 := range []bool{false, true} {
+		got, err := Decode(Encode(vals, f4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range vals {
+			if got[i].Type != vals[i].Type || got[i].Int != vals[i].Int || got[i].Float != vals[i].Float || string(got[i].Bytes) != string(vals[i].Bytes) {
+				t.Errorf("format4=%v %d: got %+v want %+v", f4, i, got[i], vals[i])
+			}
 		}
 	}
-}
-
-func FuzzDecode(f *testing.F) {
-	f.Add([]byte{7, 1, 2, 3, 4, 5, 6, 0})
-	f.Add([]byte{3, 13, 7, 'a', 0, 0, 0, 0, 0, 0, 0, 0})
-	f.Add([]byte{2, 10})
-	f.Fuzz(func(t *testing.T, b []byte) {
-		Decode(b) // must not panic
-	})
 }

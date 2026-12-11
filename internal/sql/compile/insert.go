@@ -1,0 +1,416 @@
+package compile
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// affinityChar is the SQLITE_AFF_* letter of a column affinity.
+var affinityChar = map[schema.Affinity]byte{
+	schema.Blob: 'A', schema.Text: 'B', schema.Numeric: 'C', schema.Integer: 'D', schema.Real: 'E',
+}
+
+// Insert compiles an INSERT, following sqlite3Insert,
+// sqlite3GenerateConstraintChecks and sqlite3CompleteInsertion for a table
+// with no indexes, triggers, CHECK constraints or AUTOINCREMENT.
+func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
+	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+
+	// A multi-row VALUES is coded as a co-routine while it is parsed
+	// (sqlite3MultiValues), before anything else.
+	var mv struct{ yield, result, fill int }
+	multi := len(ins.Values) > 1
+	// Otherwise sqlite3 makes it a UNION ALL, refused after the checks
+	// on the table.
+	unionAll := multi && !ins.ValuesCoroutine
+	if multi && !unionAll {
+		mv.yield = c.newReg()
+		mv.fill = c.addr() + 1
+		c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: mv.yield, P3: mv.fill})
+		mv.result = c.nMem + 3
+		c.nMem += 2 + len(ins.Values[0])
+		// The first row goes through selectInnerLoop (SQLITE_ECEL_DUP:
+		// Copy), the others through sqlite3ExprCodeExprList (SCopy).
+		for r, row := range ins.Values {
+			res := &resolver{c: c}
+			for i, e := range row {
+				if err := res.resolve(e); err != nil {
+					return nil, err
+				}
+				in := c.codeTarget(e, mv.result+i)
+				switch {
+				case in == mv.result+i:
+				case r > 0:
+					c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: in, P2: mv.result + i})
+				default:
+					c.copyMerged(in, mv.result+i)
+				}
+			}
+			c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: mv.yield})
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: mv.yield})
+		c.jumpHere(mv.fill - 1)
+	}
+
+	// sqlite3SrcListLookup.
+	tabName := ins.Table
+	if ins.Schema != "" {
+		tabName = ins.Schema + "." + ins.Table
+	}
+	// The temp schema holds no table but its own schema table (temp
+	// tables are not implemented), and it is searched first.
+	switch n := parse.FoldName(ins.Table); {
+	case ins.Schema == "" && (n == "sqlite_temp_master" || n == "sqlite_temp_schema"),
+		parse.EqualName(ins.Schema, "temp") && (n == "sqlite_temp_master" || n == "sqlite_temp_schema" || n == "sqlite_master" || n == "sqlite_schema"):
+		return nil, fmt.Errorf("table sqlite_temp_master may not be modified")
+	case parse.EqualName(ins.Schema, "temp"):
+		return nil, fmt.Errorf("no such table: %s", tabName)
+	}
+	t, ok := sch.Table(ins.Table)
+	if ins.Schema != "" && !parse.EqualName(ins.Schema, "main") {
+		ok = false
+	}
+	if !ok {
+		return nil, fmt.Errorf("no such table: %s", tabName)
+	}
+	// sqlite3IsReadOnly.
+	if t.Root == 1 {
+		return nil, fmt.Errorf("table sqlite_master may not be modified")
+	}
+	if t.IsView {
+		if t.HasTriggers {
+			return nil, fmt.Errorf("unsupported: INSERT into a view with triggers")
+		}
+		return nil, fmt.Errorf("cannot modify %s because it is a view", t.Name)
+	}
+	if sel := ins.Select; sel != nil && ins.Columns == nil && xferCandidate(sel, sch, t) {
+		return nil, fmt.Errorf("unsupported: INSERT INTO ... SELECT * (the transfer optimization)")
+	}
+	nCol := len(t.Columns)
+	regRowid := c.nMem + 1
+	c.nMem += nCol + 1
+	regData := regRowid + 1
+
+	// The column list.
+	ipkColumn := -1
+	inOrder := true
+	var colMap []int // per table column: 1 + its index in the list, or 0
+	if ins.Columns != nil {
+		colMap = make([]int, nCol)
+		for i, name := range ins.Columns {
+			j := columnIndex(t, name)
+			if j >= 0 {
+				if colMap[j] == 0 {
+					colMap[j] = i + 1
+				}
+				if i != j {
+					inOrder = false
+				}
+				if j == t.RowidAlias {
+					ipkColumn = i
+				}
+				continue
+			}
+			if isRowidName(name) {
+				ipkColumn = i
+				inOrder = false
+				continue
+			}
+			return nil, fmt.Errorf("table %s has no column named %s", tabName, name)
+		}
+	}
+	// A table this package cannot read (generated columns, WITHOUT ROWID),
+	// past the column names: sqlite3 counts values differently for it.
+	if t.Unsupported != nil {
+		return nil, t.Unsupported
+	}
+
+	// The source of the data.
+	var nColumn, regFromSelect, yield int
+	var list []*parse.Expr
+	cur := 0
+	switch {
+	case unionAll:
+		// sqlite3Select resolves the rows before the value counts.
+		nColumn = len(ins.Values[0])
+		for _, row := range ins.Values {
+			res := &resolver{c: c}
+			for _, e := range row {
+				if err := res.resolve(e); err != nil && !strings.HasPrefix(err.Error(), "unsupported:") {
+					return nil, err
+				}
+			}
+		}
+	case multi:
+		yield, regFromSelect = mv.yield, mv.result
+		nColumn = len(ins.Values[0])
+		if inOrder && nColumn == nCol {
+			regData = regFromSelect
+			regRowid = regData - 1
+		}
+	case ins.Select != nil:
+		yield = c.newReg()
+		addrTop := c.addr() + 1
+		c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: yield, P3: addrTop})
+		dest := 0
+		if inOrder {
+			dest = regData
+		}
+		names, err := c.selectBody(ins.Select, sch, yield, dest)
+		if err != nil {
+			return nil, err
+		}
+		regFromSelect = c.selBase
+		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: yield})
+		c.jumpHere(addrTop - 1)
+		nColumn = len(names)
+		if ins.Select.From != nil {
+			cur = 1
+		}
+	case len(ins.Values) == 1:
+		list = ins.Values[0]
+		nColumn = len(list)
+		res := &resolver{c: c}
+		for _, e := range list {
+			if e.Height > maxExprDepth {
+				return nil, errTooDeep
+			}
+			if err := res.resolve(e); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if ins.Columns == nil && nColumn > 0 {
+		ipkColumn = t.RowidAlias
+		if nColumn != nCol {
+			return nil, fmt.Errorf("table %s has %d columns but %d values were supplied", tabName, nCol, nColumn)
+		}
+	}
+	if ins.Columns != nil && nColumn != len(ins.Columns) {
+		return nil, fmt.Errorf("%d values for %d columns", nColumn, len(ins.Columns))
+	}
+
+	// What this package does not support yet, past the errors sqlite3
+	// reports first.
+	if ins.Select != nil && readsTable(ins.Select, t) {
+		return nil, fmt.Errorf("unsupported: INSERT ... SELECT reading the table it inserts into")
+	}
+	if unionAll {
+		for _, row := range ins.Values {
+			for _, e := range row {
+				if f := findFunc(e); f != "" {
+					return nil, fmt.Errorf("unsupported: function %s", f)
+				}
+			}
+		}
+		return nil, fmt.Errorf("unsupported: multi-row VALUES coded as a UNION ALL")
+	}
+	if err := insertUnsupported(t, ins, colMap, nColumn); err != nil {
+		return nil, err
+	}
+
+	// sqlite3OpenTableAndIndices.
+	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: nCol, Comment: t.Name})
+	regRec := c.newReg()
+
+	addrCont := 0
+	if yield != 0 {
+		addrCont = c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
+		if ipkColumn >= 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: regFromSelect + ipkColumn, P2: regRowid})
+		}
+	}
+	for i := 0; i < nCol; i++ {
+		reg := regData + i
+		if i == t.RowidAlias {
+			c.emit(vdbe.Op{Opcode: vdbe.OpSoftNull, P1: reg})
+			continue
+		}
+		k := i
+		if colMap != nil {
+			if colMap[i] == 0 {
+				c.codeDefault(&t.Columns[i], reg)
+				continue
+			}
+			k = colMap[i] - 1
+		} else if nColumn == 0 {
+			c.codeDefault(&t.Columns[i], reg)
+			continue
+		}
+		if yield != 0 {
+			if regFromSelect != regData {
+				c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: regFromSelect + k, P2: reg})
+			}
+		} else if y := c.codeTarget(list[k], reg); y != reg {
+			c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: y, P2: reg})
+		}
+	}
+
+	// The rowid.
+	if ipkColumn >= 0 {
+		appendRow := false
+		if yield == 0 {
+			if ipk := list[ipkColumn]; ipk.Op == parse.OpNull {
+				c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: regRowid})
+				appendRow = true
+			} else {
+				c.code(ipk, regRowid)
+			}
+		}
+		if !appendRow {
+			a := c.emit(vdbe.Op{Opcode: vdbe.OpNotNull, P1: regRowid})
+			c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: regRowid})
+			c.jumpHere(a)
+			c.emit(vdbe.Op{Opcode: vdbe.OpMustBeInt, P1: regRowid})
+		}
+	} else {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: regRowid})
+	}
+
+	// sqlite3GenerateConstraintChecks: NOT NULL, then the rowid.
+	for i, col := range t.Columns {
+		if !col.NotNull || i == t.RowidAlias {
+			continue
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpHaltIfNull, P1: vdbe.ErrConstraintNotNull, P2: 2, P3: regData + i,
+			P4: t.Name + "." + col.Name, P5: vdbe.ConstraintNotNull})
+	}
+	if ipkColumn >= 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNoop, Comment: "uniqueness check for ROWID"})
+		ok := c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: cur, P3: regRowid})
+		msg, code := t.Name+".rowid", 2579 // SQLITE_CONSTRAINT_ROWID
+		if t.RowidAlias >= 0 {
+			msg, code = t.Name+"."+t.Columns[t.RowidAlias].Name, vdbe.ErrConstraintPK
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpHalt, P1: code, P2: 2, P4: msg, P5: vdbe.ConstraintUnique})
+		c.jumpHere(ok)
+	}
+
+	// sqlite3CompleteInsertion.
+	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regData, P2: nCol, P3: regRec, P4: tableAffinity(t)})
+	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regRowid, P4: t.Name})
+	if yield != 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: addrCont})
+		c.jumpHere(addrCont)
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
+	c.ops[initAddr].P2 = c.addr()
+	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P2: 1, P3: int(sch.Cookie), P4: 0, P5: 1})
+	if err := c.finishCoding(initAddr); err != nil {
+		return nil, err
+	}
+	return c.program(cur + 1), nil
+}
+
+// codeDefault is sqlite3ExprCodeFactorable of a column's DEFAULT (NULL
+// when it has none).
+func (c *compiler) codeDefault(col *schema.Column, reg int) {
+	e := &parse.Expr{Op: parse.OpNull}
+	if col.Default != nil {
+		e = col.Default.Copy()
+		res := &resolver{c: c}
+		if err := res.resolve(e); err != nil {
+			c.fail(err)
+			return
+		}
+	}
+	if c.okConstFactor && exprConst(e, true) {
+		// sqlite3AddDefaultValue stores the expression under a TK_SPAN
+		// node without EP_HasFunc, so sqlite3ExprCodeRunJustOnce never
+		// takes its OP_Once path for a DEFAULT: the whole expression is
+		// coded with the factored constants.
+		c.consts = append(c.consts, constExpr{e: e, reg: reg})
+		return
+	}
+	c.code(e, reg)
+}
+
+// insertUnsupported refuses the INSERTs this package cannot do yet.
+func insertUnsupported(t *schema.Table, ins *parse.Insert, colMap []int, nColumn int) error {
+	switch {
+	case len(t.Indexes) > 0:
+		return fmt.Errorf("unsupported: INSERT into a table with indexes")
+	case t.HasTriggers:
+		return fmt.Errorf("unsupported: INSERT into a table with triggers")
+	case t.HasCheck:
+		return fmt.Errorf("unsupported: INSERT into a table with CHECK constraints")
+	case t.Strict:
+		return fmt.Errorf("unsupported: INSERT into a STRICT table")
+	case t.Autoincrement:
+		return fmt.Errorf("unsupported: INSERT into a table with AUTOINCREMENT")
+	}
+	for i := range t.Columns {
+		col := &t.Columns[i]
+		used := i != t.RowidAlias && (colMap != nil && colMap[i] == 0 || colMap == nil && nColumn == 0)
+		if !used {
+			continue
+		}
+		if col.DefaultUnusable {
+			return fmt.Errorf("unsupported: the DEFAULT of column %s", col.Name)
+		}
+		if f := findFunc(col.Default); f != "" {
+			return fmt.Errorf("unsupported: function %s", f)
+		}
+	}
+	return nil
+}
+
+// findFunc returns the name of a function other than like and glob called
+// in e, or "".
+func findFunc(e *parse.Expr) string {
+	if e == nil {
+		return ""
+	}
+	if e.Op == parse.OpFunction && !parse.EqualName(e.Text, "like") && !parse.EqualName(e.Text, "glob") {
+		return e.Text
+	}
+	for _, x := range append([]*parse.Expr{e.Left, e.Right}, e.List...) {
+		if f := findFunc(x); f != "" {
+			return f
+		}
+	}
+	return ""
+}
+
+// columnIndex is sqlite3ColumnIndex: the column called name, or -1.
+func columnIndex(t *schema.Table, name string) int {
+	for i, col := range t.Columns {
+		if parse.EqualName(col.Name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// tableAffinity is the affinity string of sqlite3TableAffinity: a letter
+// per column, trailing BLOB affinities dropped.
+func tableAffinity(t *schema.Table) string {
+	b := make([]byte, len(t.Columns))
+	for i, col := range t.Columns {
+		b[i] = affinityChar[col.Affinity]
+	}
+	return strings.TrimRight(string(b), "A")
+}
+
+// readsTable reports whether the SELECT reads table t.
+func readsTable(s *parse.Select, t *schema.Table) bool {
+	return s.From != nil && parse.EqualName(s.From.Name, t.Name) &&
+		(s.From.Schema == "" || parse.EqualName(s.From.Schema, "main"))
+}
+
+// xferCandidate reports whether sqlite3's xferOptimization may copy the
+// rows of the SELECT directly: SELECT * from one ordinary table with as
+// many columns as the target and no WHERE. The test is wider than
+// xferOptimization's, so as never to code an INSERT it would transfer.
+func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
+	if s.From == nil || s.Where != nil || len(s.Columns) != 1 || !s.Columns[0].Star || s.Columns[0].Table != "" {
+		return false
+	}
+	src, ok := sch.Table(s.From.Name)
+	return ok && !src.IsView && src.Unsupported == nil && len(src.Columns) == len(t.Columns)
+}

@@ -1,6 +1,8 @@
 package sqlite3utils
 
 import (
+	"errors"
+
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/compile"
@@ -31,7 +33,8 @@ type Conn struct {
 	schema *schema.Schema
 }
 
-// Open opens the database file at path for reading.
+// Open opens the database file at path, creating it if it does not exist.
+// A file that cannot be written is opened read-only.
 func Open(path string) (*Conn, error) {
 	p, err := pager.Open(path)
 	if err != nil {
@@ -48,40 +51,147 @@ func Open(path string) (*Conn, error) {
 // Close closes the database.
 func (c *Conn) Close() error { return c.pager.Close() }
 
-// Prepare compiles one SQL statement.
+// Prepare compiles the first SQL statement in sql.
 func (c *Conn) Prepare(sql string) (*Stmt, error) {
-	st, err := parse.Parse(sql)
+	s, _, err := c.PrepareTail(sql)
 	if err != nil {
 		return nil, err
 	}
+	if s == nil {
+		return &Stmt{}, nil
+	}
+	return s, nil
+}
+
+// PrepareTail compiles the first SQL statement in sql and returns the text
+// after it. The statement is nil when sql holds no statement before the
+// tail (only spaces, comments or a ";").
+func (c *Conn) PrepareTail(sql string) (*Stmt, string, error) {
+	// As sqlite3 checks the schema cookie when it prepares: a schema
+	// another connection changed is read again first.
+	if err := c.checkSchema(); err != nil {
+		return nil, "", err
+	}
+	st, tail, err := parse.ParseNext(sql, c.schema)
+	if err != nil || st == nil {
+		return nil, tail, err
+	}
+	s := &Stmt{conn: c, sql: sql[:len(sql)-len(tail)]}
+	if err := s.compile(st); err != nil {
+		return nil, tail, err
+	}
+	return s, tail, nil
+}
+
+// checkSchema reads the schema again if its cookie changed.
+func (c *Conn) checkSchema() error {
+	if c.pager.InWrite() {
+		return nil
+	}
+	if err := c.pager.Refresh(); err != nil {
+		return err
+	}
+	cookie, err := c.pager.SchemaCookie()
+	if err != nil {
+		return err
+	}
+	if cookie != c.schema.Cookie {
+		return c.reloadSchema()
+	}
+	return nil
+}
+
+// compile makes the program of a parsed statement.
+func (s *Stmt) compile(st parse.Stmt) error {
+	c := s.conn
 	explain := false
 	if e, ok := st.(*parse.Explain); ok {
 		explain, st = true, e.Stmt
 	}
 	var prog *vdbe.Program
-	switch s := st.(type) {
+	var err error
+	switch x := st.(type) {
 	case *parse.Select:
-		prog, err = compile.Select(s, c.schema)
+		prog, err = compile.Select(x, c.schema)
+	case *parse.CreateTable:
+		prog, err = compile.CreateTable(x, c.schema)
+	case *parse.Insert:
+		prog, err = compile.Insert(x, c.schema)
 	default:
-		return nil, errUnsupported(st)
+		return errors.New("unsupported statement")
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if explain {
-		return &Stmt{columns: vdbe.ExplainColumns, rows: vdbe.Explain(prog)}, nil
+		s.columns, s.rows, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), nil
+		return nil
 	}
-	return &Stmt{columns: prog.Columns, vm: vdbe.New(prog, c.pager)}, nil
+	vm := vdbe.New(prog, c.pager)
+	vm.ParseSchema = c.reloadSchema
+	s.columns, s.vm = prog.Columns, vm
+	return nil
 }
 
-type unsupportedError struct{ stmt parse.Stmt }
+// reprepare is sqlite3Reprepare: after SQLITE_SCHEMA, the statement is
+// compiled again against the schema as it now is.
+func (s *Stmt) reprepare() error {
+	s.vm.Close()
+	if err := s.conn.reloadSchema(); err != nil {
+		return err
+	}
+	st, _, err := parse.ParseNext(s.sql, s.conn.schema)
+	if err != nil {
+		return err
+	}
+	return s.compile(st)
+}
 
-func (e unsupportedError) Error() string { return "unsupported statement" }
+// reloadSchema reads the schema again (OP_ParseSchema).
+func (c *Conn) reloadSchema() error {
+	s, err := schema.Load(c.pager)
+	if err != nil {
+		return err
+	}
+	c.schema = s
+	return nil
+}
 
-func errUnsupported(s parse.Stmt) error { return unsupportedError{s} }
+// Exec runs every statement in sql in turn, discarding result rows. It
+// stops at the first error, as sqlite3_exec does; the statements before it
+// keep their effect.
+func (c *Conn) Exec(sql string) error {
+	for sql != "" {
+		s, tail, err := c.PrepareTail(sql)
+		if err != nil {
+			return err
+		}
+		sql = tail
+		if s == nil {
+			continue
+		}
+		for {
+			ok, err := s.Step()
+			if err != nil {
+				s.Close()
+				return err
+			}
+			if !ok {
+				break
+			}
+		}
+		s.Close()
+	}
+	return nil
+}
 
 // Stmt is a prepared statement.
 type Stmt struct {
+	conn *Conn
+	// err is the error of a failed recompilation, returned by every Step
+	// after it, as sqlite3 fails the same way each time it retries.
+	err     error
+	sql     string // the text of the statement, to compile it again
 	columns []string
 	vm      *vdbe.VM
 	// For EXPLAIN: the rows to return, and the current one.
@@ -92,6 +202,9 @@ type Stmt struct {
 // Step advances to the next result row. It returns false when there are no
 // more rows.
 func (s *Stmt) Step() (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
 	if s.vm == nil {
 		if len(s.rows) == 0 {
 			s.cur = nil
@@ -101,6 +214,17 @@ func (s *Stmt) Step() (bool, error) {
 		return true, nil
 	}
 	ok, err := s.vm.Step()
+	// SQLITE_MAX_SCHEMA_RETRY.
+	for retry := 0; errors.Is(err, vdbe.ErrSchema) && retry < 50; retry++ {
+		if err = s.reprepare(); err != nil {
+			s.err = err
+			return false, err
+		}
+		if s.vm == nil {
+			return s.Step()
+		}
+		ok, err = s.vm.Step()
+	}
 	if ok {
 		s.cur = s.vm.Row()
 	} else {
@@ -119,5 +243,11 @@ func (s *Stmt) ColumnName(i int) string { return s.columns[i] }
 // only until the next call to Step.
 func (s *Stmt) Column(i int) Value { return s.cur[i] }
 
-// Close releases the statement.
-func (s *Stmt) Close() error { return nil }
+// Close releases the statement. A statement that has not run to its end
+// has its changes discarded.
+func (s *Stmt) Close() error {
+	if s.vm != nil {
+		s.vm.Close()
+	}
+	return nil
+}

@@ -222,6 +222,15 @@ func (c *Cursor) Next() error {
 
 // SeekGE moves to the first row whose rowid is at least key, or to EOF.
 func (c *Cursor) SeekGE(key int64) error {
+	if err := c.moveTo(key); err != nil {
+		return err
+	}
+	return c.settle()
+}
+
+// moveTo descends to the leaf where key is or would be, leaving the leaf's
+// idx on the first cell whose rowid is at least key (possibly nCells).
+func (c *Cursor) moveTo(key int64) error {
 	c.stack = c.stack[:0]
 	c.eof = false
 	pgno := c.root
@@ -251,7 +260,7 @@ func (c *Cursor) SeekGE(key int64) error {
 		f.idx = lo
 		c.stack = append(c.stack, f)
 		if f.leaf {
-			return c.settle()
+			return nil
 		}
 		if pgno, err = f.child(lo); err != nil {
 			return err

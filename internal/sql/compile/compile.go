@@ -4,7 +4,6 @@ package compile
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
@@ -31,6 +30,8 @@ type compiler struct {
 	consts        []constExpr
 	okConstFactor bool
 	err           error
+	// selBase is the first result register of the last SELECT coded.
+	selBase int
 }
 
 // Select compiles a SELECT. The layout follows sqlite3Select for a simple
@@ -41,15 +42,49 @@ type compiler struct {
 //	→ [factored constants] → Goto 1
 func Select(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+	names, err := c.selectBody(s, sch, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
+	c.ops[initAddr].P2 = c.addr()
+	if c.tab != nil {
+		c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P3: int(sch.Cookie), P4: 0, P5: 1})
+	}
+	if err := c.finishCoding(initAddr); err != nil {
+		return nil, err
+	}
+	prog := c.program(1)
+	prog.Columns = names
+	return prog, nil
+}
+
+// finishCoding is the end of sqlite3FinishCoding: the factored constants,
+// then the jump back to the start.
+func (c *compiler) finishCoding(initAddr int) error {
+	c.okConstFactor = false
+	for _, k := range c.consts {
+		c.code(k.e, k.reg)
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
+	return c.err
+}
+
+// selectBody codes a SELECT from after Init to the end of its loop and
+// returns the result column names. With yield 0 each row is a ResultRow;
+// otherwise it goes to the co-routine whose return address is in register
+// yield (SRT_Coroutine), in the registers from dest (allocated if 0).
+func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest int) ([]string, error) {
 	if f := s.From; f != nil {
 		// The temp schema exists in every connection, holding no tables
 		// until one is created; it is not implemented.
-		switch n := strings.ToLower(f.Name); {
+		switch n := parse.FoldName(f.Name); {
 		case n == "sqlite_temp_master" || n == "sqlite_temp_schema",
-			strings.EqualFold(f.Schema, "temp") && (n == "sqlite_master" || n == "sqlite_schema"):
+			parse.EqualName(f.Schema, "temp") && (n == "sqlite_master" || n == "sqlite_schema"):
 			return nil, fmt.Errorf("unsupported: the temp schema")
 		}
-		if f.Schema != "" && !strings.EqualFold(f.Schema, "main") {
+		if f.Schema != "" && !parse.EqualName(f.Schema, "main") {
 			return nil, fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
 		}
 		t, ok := sch.Table(f.Name)
@@ -120,7 +155,6 @@ func Select(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 	}
 
 	const cur = 0
-	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 	brk, cont := c.newLabel(), c.newLabel()
 
 	// The False-WHERE-Term-Bypass: terms that read no table are tested once.
@@ -188,52 +222,31 @@ func Select(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 
 	// selectInnerLoop: the result columns into consecutive registers
 	// (sqlite3ExprCodeExprList with SQLITE_ECEL_DUP).
-	base := c.nMem + 1
-	c.nMem += len(cols)
-	prog := &vdbe.Program{NumCursors: 1}
+	base := dest
+	if base == 0 {
+		base = c.nMem + 1
+		c.nMem += len(cols)
+	}
+	var names []string
 	for i, rc := range cols {
-		prog.Columns = append(prog.Columns, c.columnName(rc))
+		names = append(names, c.columnName(rc))
 		if in := c.codeTarget(rc.Expr, base+i); in != base+i {
-			last := &c.ops[len(c.ops)-1]
-			if last.Opcode == vdbe.OpCopy && last.P1+last.P3+1 == in && last.P2+last.P3+1 == base+i {
-				last.P3++
-			} else {
-				c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: in, P2: base + i})
-			}
+			c.copyMerged(in, base+i)
 		}
 	}
-	c.emit(vdbe.Op{Opcode: vdbe.OpResultRow, P1: base, P2: len(cols)})
+	if yield != 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
+	} else {
+		c.emit(vdbe.Op{Opcode: vdbe.OpResultRow, P1: base, P2: len(cols)})
+	}
+	c.selBase = base
 
 	c.resolveLabel(cont)
 	if loopOp != 0 {
 		c.emit(vdbe.Op{Opcode: loopOp, P1: cur, P2: loopStart, P5: 1})
 	}
 	c.resolveLabel(brk)
-	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
-	if c.tab != nil {
-		c.ops[initAddr].P2 = c.addr()
-		c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P3: 1, P4: 0, P5: 1})
-	} else {
-		c.ops[initAddr].P2 = c.addr()
-	}
-	// sqlite3FinishCoding: the factored constants.
-	c.okConstFactor = false
-	for _, k := range c.consts {
-		c.code(k.e, k.reg)
-	}
-	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
-	if c.err != nil {
-		return nil, c.err
-	}
-
-	for i := range c.ops {
-		if p2 := c.ops[i].P2; p2 < 0 && isJump(c.ops[i].Opcode) {
-			c.ops[i].P2 = c.labels[-p2-1]
-		}
-	}
-	prog.Ops = c.ops
-	prog.NumRegs = c.nMem
-	return prog, nil
+	return names, c.err
 }
 
 // colUsed is the P4 of OpenRead, from the table's colUsed mask (set as
@@ -281,7 +294,7 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr) er
 			return
 		}
 		if e.Op == parse.OpColumn && e.ColIdx >= 0 {
-			n := strings.ToLower(c.tab.Columns[e.ColIdx].Name)
+			n := parse.FoldName(c.tab.Columns[e.ColIdx].Name)
 			used[n] = true
 			if inWhere {
 				whereCols[n] = true
@@ -291,7 +304,7 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr) er
 			// The rowid is the INTEGER PRIMARY KEY column, which an index
 			// may name. Without statistics sqlite3 prefers the rowid plan
 			// to such an index; with them it may not.
-			whereCols[strings.ToLower(c.tab.Columns[c.tab.RowidAlias].Name)] = true
+			whereCols[parse.FoldName(c.tab.Columns[c.tab.RowidAlias].Name)] = true
 		}
 		walk(e.Left, inWhere)
 		walk(e.Right, inWhere)
@@ -309,7 +322,7 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr) er
 		}
 		in := map[string]bool{}
 		for _, n := range ix.Columns {
-			in[strings.ToLower(n)] = true
+			in[parse.FoldName(n)] = true
 		}
 		covering := true
 		for n := range used {
@@ -323,7 +336,7 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr) er
 		}
 		mentioned := false
 		for _, n := range cols {
-			mentioned = mentioned || whereCols[strings.ToLower(n)]
+			mentioned = mentioned || whereCols[parse.FoldName(n)]
 		}
 		if covering || mentioned {
 			return fmt.Errorf("unsupported: query on table %s that could use one of its indexes", c.tab.Name)
@@ -336,8 +349,21 @@ func isJump(op vdbe.Opcode) bool {
 	switch op {
 	case vdbe.OpGoto, vdbe.OpRewind, vdbe.OpNext, vdbe.OpEq, vdbe.OpNe, vdbe.OpLt,
 		vdbe.OpLe, vdbe.OpGt, vdbe.OpGe, vdbe.OpIsNull, vdbe.OpNotNull, vdbe.OpIf,
-		vdbe.OpIfNot, vdbe.OpSeekRowid, vdbe.OpSeekGE, vdbe.OpSeekGT, vdbe.OpOnce:
+		vdbe.OpIfNot, vdbe.OpSeekRowid, vdbe.OpSeekGE, vdbe.OpSeekGT, vdbe.OpOnce,
+		vdbe.OpYield, vdbe.OpInitCoroutine, vdbe.OpNotExists, vdbe.OpMustBeInt:
 		return true
 	}
 	return false
+}
+
+// copyMerged emits Copy in → to, extending the previous Copy when it
+// copies the registers just before (sqlite3ExprCodeExprList with
+// SQLITE_ECEL_DUP).
+func (c *compiler) copyMerged(in, to int) {
+	last := &c.ops[len(c.ops)-1]
+	if last.Opcode == vdbe.OpCopy && last.P1+last.P3+1 == in && last.P2+last.P3+1 == to {
+		last.P3++
+		return
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: in, P2: to})
 }

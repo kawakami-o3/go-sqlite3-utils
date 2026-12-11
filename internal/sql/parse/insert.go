@@ -1,0 +1,230 @@
+package parse
+
+import (
+	"errors"
+	"strings"
+)
+
+// Insert is `INSERT INTO [schema.]table [(columns)] source`.
+type Insert struct {
+	Schema  string   // the schema as written, or ""
+	Table   string   // the table name
+	Columns []string // the column list, or nil
+	// The source: VALUES rows, a SELECT, or DEFAULT VALUES (all nil).
+	Values [][]*Expr
+	Select *Select
+	// ValuesCoroutine is set when sqlite3MultiValues would code a
+	// multi-row VALUES as a co-routine while parsing (every row constant,
+	// the first one without affinity); otherwise it builds a compound
+	// SELECT.
+	ValuesCoroutine bool
+}
+
+func (*Insert) stmt() {}
+
+// errValuesTerms is sqlite3SelectWrongNumTermsError for VALUES.
+var errValuesTerms = errors.New("all VALUES must have the same number of terms")
+
+// insertStmt parses an INSERT statement.
+func (p *parser) insertStmt() (Stmt, error) {
+	if p.peek().Keyword("REPLACE") {
+		return nil, unsupportedf("REPLACE")
+	}
+	p.pos++ // INSERT
+	if p.peek().Keyword("OR") {
+		return nil, unsupportedf("INSERT OR")
+	}
+	if !p.acceptKeyword("INTO") {
+		return nil, p.syntaxError()
+	}
+	if !p.isNm(p.pos) {
+		return nil, p.syntaxError()
+	}
+	ins := &Insert{Table: p.next().Text}
+	if p.acceptPunct(".") {
+		if !p.isNm(p.pos) {
+			return nil, p.syntaxError()
+		}
+		ins.Schema, ins.Table = ins.Table, p.next().Text
+	}
+	if p.peek().Keyword("AS") {
+		return nil, unsupportedf("INSERT with an alias")
+	}
+	if p.peek().Is("(") {
+		p.pos++
+		for {
+			if !p.isNm(p.pos) {
+				return nil, p.syntaxError()
+			}
+			ins.Columns = append(ins.Columns, p.next().Text)
+			if p.acceptPunct(")") {
+				break
+			}
+			if !p.acceptPunct(",") {
+				return nil, p.syntaxError()
+			}
+		}
+	}
+	switch t := p.peek(); {
+	case t.Keyword("DEFAULT"):
+		p.pos++
+		if !p.acceptKeyword("VALUES") {
+			return nil, p.syntaxError()
+		}
+	case t.Keyword("VALUES"):
+		if err := p.values(ins); err != nil {
+			return nil, err
+		}
+	case t.Keyword("SELECT"):
+		s, err := p.selectStmt()
+		if err != nil {
+			return nil, err
+		}
+		ins.Select = s.(*Select)
+	case t.Keyword("WITH"):
+		return nil, unsupportedf("WITH")
+	default:
+		return nil, p.syntaxError()
+	}
+	if t := p.peek(); t.Keyword("ON") || t.Keyword("RETURNING") {
+		return nil, unsupportedf("%s", strings.ToUpper(t.Text))
+	}
+	return ins, nil
+}
+
+// values parses VALUES (exprs), ... and, for a multi-row list, makes the
+// term-count check of sqlite3MultiValues as each row is read.
+func (p *parser) values(ins *Insert) error {
+	p.pos++ // VALUES
+	ins.ValuesCoroutine = true
+	for {
+		if !p.acceptPunct("(") {
+			return p.syntaxError()
+		}
+		var row []*Expr
+		for {
+			e, err := p.sub(8, func() (*Expr, error) { return p.expr(precOr) })
+			if err != nil {
+				return err
+			}
+			row = append(row, e)
+			if p.acceptPunct(")") {
+				break
+			}
+			if !p.acceptPunct(",") {
+				return p.syntaxError()
+			}
+		}
+		if n := len(ins.Values); n > 0 && ins.ValuesCoroutine {
+			if !parseConstant(row) || n == 1 && !noAffinity(ins.Values[0]) {
+				ins.ValuesCoroutine = false
+			} else if len(row) != len(ins.Values[0]) {
+				return errValuesTerms
+			}
+		}
+		ins.Values = append(ins.Values, row)
+		if !p.acceptPunct(",") {
+			return nil
+		}
+	}
+}
+
+// parseConstant is sqlite3ExprListIsConstant before name resolution: no
+// names but TRUE and FALSE, and no function calls.
+func parseConstant(row []*Expr) bool {
+	var ok func(e *Expr) bool
+	ok = func(e *Expr) bool {
+		if e == nil {
+			return true
+		}
+		switch e.Op {
+		case OpID:
+			return constantOrFunction(e)
+		case OpFunction:
+			// exprNodeIsConstantFunction: a function with
+			// SQLITE_FUNC_CONSTANT and that number of arguments. Of
+			// those, only like and glob are supported; the others are
+			// refused either way.
+			switch n := len(e.List); FoldName(e.Text) {
+			case "like":
+				if n != 2 && n != 3 {
+					return false
+				}
+			case "glob":
+				if n != 2 {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		if !ok(e.Left) || !ok(e.Right) {
+			return false
+		}
+		for _, x := range e.List {
+			if !ok(x) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, e := range row {
+		if !ok(e) {
+			return false
+		}
+	}
+	return true
+}
+
+// noAffinity is exprListIsNoAffinity for a constant row: no CAST at the
+// top of an expression (or under COLLATE).
+func noAffinity(row []*Expr) bool {
+	if !parseConstant(row) {
+		return false
+	}
+	for _, e := range row {
+		for e.Op == OpCollate {
+			e = e.Left
+		}
+		if e.Op == OpCast {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseNext parses the first statement of sql and returns it with the
+// text after it (sqlite3_prepare's tail). A statement that is only ";"
+// returns a nil Stmt. cat, if not nil, answers the semantic checks of
+// CREATE TABLE.
+func ParseNext(sql string, cat Catalog) (Stmt, string, error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return nil, "", err
+	}
+	p.cat = cat
+	switch t := p.peek(); {
+	case t.Kind == EOF:
+		return nil, "", nil
+	case t.Is(";"):
+		return nil, sql[t.End:], nil
+	}
+	s, err := p.parseOne()
+	if err == nil {
+		if t := p.peek(); t.Kind != EOF && !t.Is(";") {
+			err = p.syntaxError()
+		}
+	}
+	if p.heightErr != nil {
+		if err == nil || !(isSyntaxError(err) && p.synPos == p.heightPos) {
+			return nil, "", p.heightErr
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if t := p.peek(); t.Is(";") {
+		return s, sql[t.End:], nil
+	}
+	return s, "", nil
+}

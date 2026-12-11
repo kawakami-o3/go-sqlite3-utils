@@ -2,7 +2,6 @@ package compile
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
@@ -172,7 +171,7 @@ func compareAffinity(e *parse.Expr, aff2 byte) byte {
 type collation struct{ name string }
 
 func (k collation) isBinary() bool {
-	return k.name == "" || strings.EqualFold(k.name, "BINARY")
+	return k.name == "" || parse.EqualName(k.name, "BINARY")
 }
 
 // collSeq is sqlite3ExprCollSeq.
@@ -235,7 +234,7 @@ func (c *compiler) binaryCompareCollSeq(l, r *parse.Expr) collation {
 }
 
 func lookupCollation(name string) (vdbe.Collation, error) {
-	switch strings.ToUpper(name) {
+	switch parse.UpperName(name) {
 	case "BINARY":
 		return vdbe.Binary, nil
 	case "NOCASE":
@@ -284,7 +283,7 @@ func exprEqual(a, b *parse.Expr) bool {
 	}
 	switch a.Op {
 	case parse.OpCollate, parse.OpFunction:
-		if !strings.EqualFold(a.Text, b.Text) {
+		if !parse.EqualName(a.Text, b.Text) {
 			return false
 		}
 	case parse.OpColumn:

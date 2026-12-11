@@ -1,7 +1,8 @@
-// Package pager reads a database file page by page.
+// Package pager reads and writes a database file page by page.
 //
-// For now it reads pages straight from the file with no cache, and only
-// supports reading.
+// Pages are read straight from the file with no cache. A write transaction
+// keeps the changed pages in memory and writes them at commit; there is no
+// journal and no locking yet.
 //
 // See https://www.sqlite.org/fileformat2.html#the_database_header.
 package pager
@@ -25,23 +26,38 @@ var ErrNotADatabase = errors.New("file is not a database")
 // Pager gives access to the pages of one database file.
 type Pager struct {
 	f          *os.File
+	path       string
+	readOnly   bool
 	pageSize   int
 	usableSize int
 	nPages     uint32
+
+	// The write transaction: whether one is open, the changed and new
+	// pages, and the page count to go back to on rollback.
+	writing bool
+	dirty   map[uint32][]byte
+	saved   uint32
 }
 
-// Open opens the database file at path for reading and checks its header.
-// An empty file is a valid database with no pages.
+// Open opens the database file at path and checks its header. The file is
+// opened for reading and writing, and created if missing (as sqlite3
+// does); if it cannot be written it is opened read-only, and writes fail
+// with ErrReadOnly. An empty file is a valid database with no pages.
 func Open(path string) (*Pager, error) {
-	f, err := os.Open(path)
+	readOnly := false
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
-		return nil, err
+		if f, err = os.Open(path); err != nil {
+			return nil, err
+		}
+		readOnly = true
 	}
 	p, err := newPager(f)
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
+	p.path, p.readOnly = path, readOnly
 	return p, nil
 }
 
@@ -80,15 +96,16 @@ func newPager(f *os.File) (*Pager, error) {
 	if enc := binary.BigEndian.Uint32(h[56:60]); enc != 0 && enc != 1 {
 		return nil, fmt.Errorf("unsupported: text encoding %d (only UTF-8 is supported)", enc)
 	}
-	return &Pager{
-		f:          f,
-		pageSize:   pageSize,
-		usableSize: usable,
-		// The header's page count is only valid together with the
-		// version-valid-for number; the file size is always right for a
-		// file we only read.
-		nPages: uint32(st.Size() / int64(pageSize)),
-	}, nil
+	// lockBtree: the header's page count, when the version-valid-for
+	// number says it is current; otherwise the file size.
+	nPages := uint32(st.Size() / int64(pageSize))
+	if n := binary.BigEndian.Uint32(h[28:32]); n != 0 && string(h[24:28]) == string(h[92:96]) {
+		if n > nPages {
+			return nil, errors.New("database disk image is malformed")
+		}
+		nPages = n
+	}
+	return &Pager{f: f, pageSize: pageSize, usableSize: usable, nPages: nPages}, nil
 }
 
 // PageSize returns the page size in bytes.
@@ -102,9 +119,14 @@ func (p *Pager) UsableSize() int { return p.usableSize }
 func (p *Pager) PageCount() uint32 { return p.nPages }
 
 // Page reads page pgno (1-based). Page 1 includes the 100-byte file header.
+// In a write transaction a changed page is returned as changed; the caller
+// must not modify it (see Writable).
 func (p *Pager) Page(pgno uint32) ([]byte, error) {
 	if pgno < 1 || pgno > p.nPages {
 		return nil, fmt.Errorf("pager: page %d out of range (1..%d)", pgno, p.nPages)
+	}
+	if d, ok := p.dirty[pgno]; ok {
+		return d, nil
 	}
 	buf := make([]byte, p.pageSize)
 	if _, err := p.f.ReadAt(buf, int64(pgno-1)*int64(p.pageSize)); err != nil {
@@ -115,3 +137,32 @@ func (p *Pager) Page(pgno uint32) ([]byte, error) {
 
 // Close closes the file.
 func (p *Pager) Close() error { return p.f.Close() }
+
+// Refresh reads the header again at the start of a transaction, as
+// sqlite3 does when it takes its shared lock: another connection may have
+// changed the file since the last one. It does nothing inside a write
+// transaction.
+func (p *Pager) Refresh() error {
+	if p.writing {
+		return nil
+	}
+	np, err := newPager(p.f)
+	if err != nil {
+		return err
+	}
+	p.pageSize, p.usableSize, p.nPages = np.pageSize, np.usableSize, np.nPages
+	return nil
+}
+
+// SchemaCookie returns the schema cookie (header offset 40), 0 for an
+// empty file.
+func (p *Pager) SchemaCookie() (uint32, error) {
+	if p.nPages == 0 {
+		return 0, nil
+	}
+	h, err := p.Page(1)
+	if err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint32(h[40:]), nil
+}
