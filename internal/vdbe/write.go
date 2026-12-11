@@ -26,6 +26,12 @@ const (
 // Flags of OpenRead / OpenWrite P5.
 const P2IsReg = 0x10
 
+// Flags of Delete P2 / P5 (OPFLAG_NCHANGE, OPFLAG_SAVEPOSITION).
+const (
+	FlagNChange      = 0x01
+	FlagSavePosition = 0x02
+)
+
 // ErrSchema is SQLITE_SCHEMA: the schema changed since the program was
 // compiled. The statement is compiled again and rerun.
 var ErrSchema = errors.New("database schema has changed")
@@ -202,6 +208,15 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		}
 	case OpJournalMode:
 		vm.regs[op.P2] = textVal([]byte("delete"))
+	case OpDelete:
+		// OP_Delete (102328): the row under the cursor; with
+		// OPFLAG_SAVEPOSITION the next Next goes to the row after it.
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		return true, c.bt.Delete(op.P5&FlagSavePosition != 0)
+	case OpClear:
+		// OP_Clear (103423). P3 > 0 would count the rows deleted.
+		return true, btree.ClearTable(vm.pager, uint32(op.P1))
 	case OpNoop:
 	default:
 		return false, nil

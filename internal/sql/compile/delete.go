@@ -1,0 +1,85 @@
+package compile
+
+import (
+	"fmt"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// Delete compiles a DELETE on a rowid table without indexes or triggers,
+// following sqlite3DeleteFrom (133514) and sqlite3GenerateRowDelete
+// (133971):
+//
+//	Init → Clear (no WHERE)
+//	Init → Null → [WHERE loop opened with OpenWrite, one-pass]
+//	→ Rowid → Delete → [Next] → Halt → Transaction → [constants] → Goto 1
+func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
+	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+
+	t, err := writeTable(d.Table.Schema, d.Table.Name, sch, "DELETE from")
+	if err != nil {
+		return nil, err
+	}
+	if t.Unsupported != nil {
+		return nil, t.Unsupported
+	}
+	c.tab, c.tabName = t, t.Name
+	if d.Table.Alias != "" {
+		c.tabName = d.Table.Alias
+	}
+	// sqlite3ResolveExprNames without NC_Where: IS NULL on a NOT NULL
+	// column is not folded, and there are no result columns to name.
+	where := d.Where
+	if where != nil {
+		if where.Height > maxExprDepth {
+			return nil, errTooDeep
+		}
+		if err := (&resolver{c: c}).resolve(where); err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case len(t.Indexes) > 0:
+		return nil, fmt.Errorf("unsupported: DELETE from a table with indexes")
+	case t.HasTriggers:
+		return nil, fmt.Errorf("unsupported: DELETE from a table with triggers")
+	}
+
+	if where == nil {
+		// The truncate optimization.
+		c.emit(vdbe.Op{Opcode: vdbe.OpClear, P1: int(t.Root), P3: -1, P4: t.Name})
+	} else {
+		iRowSet := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: iRowSet})
+		// WHERE_ONEPASS_DESIRED | WHERE_ONEPASS_MULTIROW: the loop opens
+		// the table for writing. Constants are not propagated (that is
+		// select.c's).
+		w := &whereClause{c: c, top: true}
+		w.split(where)
+		if err := w.analyzeAll(); err != nil {
+			return nil, err
+		}
+		if c.err != nil {
+			return nil, c.err
+		}
+		l := c.whereBegin(w, vdbe.OpOpenWrite, len(t.Columns))
+		iKey := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: l.cur, P2: iKey})
+		var p5 uint16
+		if l.onePass == onePassMulti {
+			p5 = vdbe.FlagSavePosition
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: l.cur, P2: vdbe.FlagNChange, P4: t.Name, P5: p5})
+		c.whereEnd(l)
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
+	c.ops[initAddr].P2 = c.addr()
+	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P2: 1, P3: int(sch.Cookie), P4: 0, P5: 1})
+	if err := c.finishCoding(initAddr); err != nil {
+		return nil, err
+	}
+	return c.program(1), nil
+}

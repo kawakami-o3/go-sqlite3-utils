@@ -120,6 +120,8 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		prog, err = compile.CreateTable(x, c.schema)
 	case *parse.Insert:
 		prog, err = compile.Insert(x, c.schema)
+	case *parse.Delete:
+		prog, err = compile.Delete(x, c.schema)
 	default:
 		return errors.New("unsupported statement")
 	}
