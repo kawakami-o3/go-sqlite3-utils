@@ -32,9 +32,12 @@ func (*Explain) stmt() {}
 func (*Select) stmt()  {}
 
 type parser struct {
-	sql  string
-	toks []Token
-	pos  int
+	sql string
+	// conflict is set by onconfSyntax for a clause other than ON CONFLICT
+	// ABORT.
+	conflict bool
+	toks     []Token
+	pos      int
 
 	// stk counts the entries sqlite3's LALR parser would hold on its stack
 	// below the construct being parsed (see need).
@@ -211,6 +214,8 @@ func (p *parser) statement() (Stmt, error) {
 		return p.insertStmt()
 	case t.Keyword("DELETE"):
 		return p.deleteStmt()
+	case t.Keyword("UPDATE"):
+		return p.updateStmt()
 	case t.Kind == EOF:
 		return nil, p.errorf("empty statement")
 	case t.Kind != Ident || keywords[UpperName(t.Text)] == 0:

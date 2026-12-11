@@ -22,34 +22,11 @@ func (p *parser) deleteStmt() (Stmt, error) {
 	if !p.acceptKeyword("FROM") {
 		return nil, p.syntaxError()
 	}
-	if !p.isNm(p.pos) {
-		return nil, p.syntaxError()
+	ref, err := p.xfullname()
+	if err != nil {
+		return nil, err
 	}
-	d := &Delete{Table: TableRef{Name: p.next().Text}}
-	if p.acceptPunct(".") {
-		if !p.isNm(p.pos) {
-			return nil, p.syntaxError()
-		}
-		d.Table.Schema, d.Table.Name = d.Table.Name, p.next().Text
-	}
-	if p.acceptKeyword("AS") {
-		if !p.isNm(p.pos) {
-			return nil, p.syntaxError()
-		}
-		d.Table.Alias = p.next().Text
-	}
-	if p.peek().Keyword("NOT") {
-		// NOT INDEXED: the grammar expects INDEXED after NOT, so anything
-		// else is a syntax error at that token.
-		p.pos++
-		if !p.peek().Keyword("INDEXED") {
-			return nil, p.syntaxError()
-		}
-		return nil, unsupportedf("INDEXED BY")
-	}
-	if p.peek().Keyword("INDEXED") {
-		return nil, unsupportedf("INDEXED BY")
-	}
+	d := &Delete{Table: ref}
 	if p.acceptKeyword("WHERE") {
 		p.stk += stkDeleteWhere
 		w, err := p.expr(precOr)
@@ -63,4 +40,39 @@ func (p *parser) deleteStmt() (Stmt, error) {
 		return nil, unsupportedf("%s", strings.ToUpper(t.Text))
 	}
 	return d, nil
+}
+
+// xfullname parses `nm[.nm] [AS nm]` and then indexed_opt, which is
+// refused. An alias needs AS.
+func (p *parser) xfullname() (TableRef, error) {
+	var ref TableRef
+	if !p.isNm(p.pos) {
+		return ref, p.syntaxError()
+	}
+	ref.Name = p.next().Text
+	if p.acceptPunct(".") {
+		if !p.isNm(p.pos) {
+			return ref, p.syntaxError()
+		}
+		ref.Schema, ref.Name = ref.Name, p.next().Text
+	}
+	if p.acceptKeyword("AS") {
+		if !p.isNm(p.pos) {
+			return ref, p.syntaxError()
+		}
+		ref.Alias = p.next().Text
+	}
+	if p.peek().Keyword("NOT") {
+		// NOT INDEXED: the grammar expects INDEXED after NOT, so anything
+		// else is a syntax error at that token.
+		p.pos++
+		if !p.peek().Keyword("INDEXED") {
+			return ref, p.syntaxError()
+		}
+		return ref, unsupportedf("INDEXED BY")
+	}
+	if p.peek().Keyword("INDEXED") {
+		return ref, unsupportedf("INDEXED BY")
+	}
+	return ref, nil
 }

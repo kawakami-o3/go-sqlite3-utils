@@ -1,0 +1,228 @@
+package compile
+
+import (
+	"fmt"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// SQLITE_NOTNULL: the P5 of the Eq that skips the rowid check when the
+// rowid does not change (SQLITE_NULLEQ | SQLITE_JUMPIFNULL).
+const cmpNotNull = 0x90
+
+// Update compiles an UPDATE on a rowid table without indexes or triggers,
+// following sqlite3Update (update.c 296) with
+// sqlite3GenerateConstraintChecks and sqlite3CompleteInsertion:
+//
+//	one pass:  Init → Null → Noop → [WHERE loop opened with OpenWrite]
+//	           → Rowid → IsNull → [new row] → [checks] → MakeRecord
+//	           → Insert → [Next] → Halt → Transaction → [constants] → Goto 1
+//	two pass:  Init → Null → OpenEphemeral → [WHERE loop opened with
+//	           OpenRead] → Rowid → Insert(ephemeral) → Next → OpenWrite
+//	           → Rewind(ephemeral) → Rowid → NotExists → [new rowid, new row,
+//	           checks] → MakeRecord → NotExists → Delete → Insert → Next …
+func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
+	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+
+	t, err := writeTable(u.Table.Schema, u.Table.Name, sch, "UPDATE")
+	if err != nil {
+		return nil, err
+	}
+	if t.Unsupported != nil {
+		return nil, t.Unsupported
+	}
+	c.tab, c.tabName = t, t.Name
+	if u.Table.Alias != "" {
+		c.tabName = u.Table.Alias
+	}
+	nCol := len(t.Columns)
+
+	// Each SET expression is resolved, then its column looked up. The
+	// name context is NC_UUpsert without NC_Where, as for the WHERE.
+	xref := make([]int, nCol) // aXRef: the SET item of each column, or -1
+	for i := range xref {
+		xref[i] = -1
+	}
+	chngRowid := false
+	var rowidExpr *parse.Expr
+	for i, s := range u.Set {
+		if s.Expr.Height > maxExprDepth {
+			return nil, errTooDeep
+		}
+		if err := (&resolver{c: c}).resolve(s.Expr); err != nil {
+			return nil, err
+		}
+		j := columnIndex(t, s.Column)
+		switch {
+		case j >= 0:
+			// The last SET of a column wins.
+			xref[j] = i
+			if j == t.RowidAlias {
+				chngRowid, rowidExpr = true, s.Expr
+			}
+		case isRowidName(s.Column):
+			chngRowid, rowidExpr = true, s.Expr
+		default:
+			return nil, fmt.Errorf("no such column: %s", s.Column)
+		}
+	}
+	where := u.Where
+	if where != nil {
+		if where.Height > maxExprDepth {
+			return nil, errTooDeep
+		}
+		if err := (&resolver{c: c}).resolve(where); err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case len(t.Indexes) > 0:
+		return nil, fmt.Errorf("unsupported: UPDATE of a table with indexes")
+	case t.HasTriggers:
+		return nil, fmt.Errorf("unsupported: UPDATE of a table with triggers")
+	case t.HasCheck:
+		return nil, fmt.Errorf("unsupported: UPDATE of a table with CHECK constraints")
+	case t.Strict:
+		return nil, fmt.Errorf("unsupported: UPDATE of a STRICT table")
+	case t.Conflict:
+		return nil, fmt.Errorf("unsupported: UPDATE of a table with ON CONFLICT clauses")
+	}
+
+	// Registers: the record (also the RowSet), the old rowid, the new one
+	// when the rowid changes, then the new row.
+	const cur, iEph = 0, 1
+	regRowSet := c.newReg()
+	regOldRowid := c.newReg()
+	regNewRowid := regOldRowid
+	if chngRowid {
+		regNewRowid = c.newReg()
+	}
+	regNew := c.nMem + 1
+	c.nMem += nCol
+
+	labelBreak := c.newLabel()
+	labelContinue := labelBreak
+	c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: regRowSet, P3: regOldRowid})
+	addrOpen := c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: iEph, P3: regRowSet})
+
+	w := &whereClause{c: c, top: true}
+	if where != nil {
+		w.split(where)
+		if err := w.analyzeAll(); err != nil {
+			return nil, err
+		}
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	// WHERE_ONEPASS_DESIRED, with WHERE_ONEPASS_MULTIROW unless the rowid
+	// changes.
+	desire := onePassMulti
+	if chngRowid {
+		desire = onePassSingle
+	}
+	l := c.whereBegin(w, desire, colUsed(nil, where), nCol)
+	c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: regOldRowid})
+	regRec := regRowSet
+	if l.onePass == onePassOff {
+		regRec = c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: iEph, P2: regRowSet, P3: regOldRowid})
+	} else {
+		// sqlite3VdbeChangeToNoop keeps the operands.
+		c.ops[addrOpen].Opcode = vdbe.OpNoop
+	}
+	if l.onePass != onePassMulti {
+		c.whereEnd(l)
+	}
+
+	// sqlite3OpenTableAndIndices (the one-pass loop has the table open),
+	// then the top of the update loop.
+	addrTop := 0
+	if l.onePass != onePassOff {
+		if l.onePass == onePassMulti {
+			labelContinue = c.newLabel()
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regOldRowid, P2: labelBreak})
+	} else {
+		c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: nCol, Comment: t.Name})
+		c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: iEph, P2: labelBreak})
+		labelContinue = c.newLabel()
+		addrTop = c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: iEph, P2: regOldRowid})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: cur, P2: labelContinue, P3: regOldRowid})
+	}
+
+	if chngRowid {
+		c.code(rowidExpr, regNewRowid)
+		c.emit(vdbe.Op{Opcode: vdbe.OpMustBeInt, P1: regNewRowid})
+	}
+	// The new row: NULL for the INTEGER PRIMARY KEY, the SET expression,
+	// or the column as it is.
+	for i := 0; i < nCol; i++ {
+		k := regNew + i
+		switch {
+		case i == t.RowidAlias:
+			c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: k})
+		case xref[i] >= 0:
+			c.code(u.Set[xref[i]].Expr, k)
+		default:
+			c.codeColumn(i, k)
+		}
+	}
+
+	// sqlite3GenerateConstraintChecks: NOT NULL on the columns that change,
+	// then the new rowid, then the record.
+	for i, col := range t.Columns {
+		if !col.NotNull || i == t.RowidAlias || xref[i] < 0 {
+			continue
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpHaltIfNull, P1: vdbe.ErrConstraintNotNull, P2: 2, P3: regNew + i,
+			P4: t.Name + "." + col.Name, P5: vdbe.ConstraintNotNull})
+	}
+	if chngRowid {
+		ok := c.newLabel()
+		c.emit(vdbe.Op{Opcode: vdbe.OpEq, P1: regNewRowid, P2: ok, P3: regOldRowid, P5: cmpNotNull})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNoop, Comment: "uniqueness check for ROWID"})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: cur, P2: ok, P3: regNewRowid})
+		msg, code := t.Name+".rowid", 2579 // SQLITE_CONSTRAINT_ROWID
+		if t.RowidAlias >= 0 {
+			msg, code = t.Name+"."+t.Columns[t.RowidAlias].Name, vdbe.ErrConstraintPK
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpHalt, P1: code, P2: 2, P4: msg, P5: vdbe.ConstraintUnique})
+		c.resolveLabel(ok)
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regNew, P2: nCol, P3: regRec, P4: tableAffinity(t)})
+
+	// The check moved the cursor: seek the old row again and delete it.
+	if chngRowid {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: cur, P2: labelContinue, P3: regOldRowid})
+		c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: cur})
+	}
+	// sqlite3CompleteInsertion.
+	p5 := uint16(vdbe.FlagNChange | vdbe.FlagIsUpdate)
+	if l.onePass == onePassMulti {
+		p5 |= vdbe.FlagSavePosition
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regNewRowid, P4: t.Name, P5: p5})
+
+	switch l.onePass {
+	case onePassSingle:
+	case onePassMulti:
+		c.resolveLabel(labelContinue)
+		c.whereEnd(l)
+	default:
+		c.resolveLabel(labelContinue)
+		c.emit(vdbe.Op{Opcode: vdbe.OpNext, P1: iEph, P2: addrTop})
+	}
+	c.resolveLabel(labelBreak)
+
+	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
+	c.ops[initAddr].P2 = c.addr()
+	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P2: 1, P3: int(sch.Cookie), P4: 0, P5: 1})
+	if err := c.finishCoding(initAddr); err != nil {
+		return nil, err
+	}
+	return c.program(iEph + 1), nil
+}

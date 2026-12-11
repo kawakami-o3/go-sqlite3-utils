@@ -318,6 +318,8 @@ func insertUnsupported(t *schema.Table, ins *parse.Insert, colMap []int, nColumn
 		return fmt.Errorf("unsupported: INSERT into a table with CHECK constraints")
 	case t.Strict:
 		return fmt.Errorf("unsupported: INSERT into a STRICT table")
+	case t.Conflict:
+		return fmt.Errorf("unsupported: INSERT into a table with ON CONFLICT clauses")
 	case t.Autoincrement:
 		return fmt.Errorf("unsupported: INSERT into a table with AUTOINCREMENT")
 	}

@@ -76,6 +76,10 @@ type Table struct {
 	// What INSERT does not support yet: CHECK constraints,
 	// AUTOINCREMENT, STRICT, triggers on the table.
 	HasCheck, Autoincrement, Strict, HasTriggers bool
+	// Conflict marks an ON CONFLICT clause other than ABORT on a column
+	// or table constraint (NOT NULL ON CONFLICT IGNORE skips the row, an
+	// INTEGER PRIMARY KEY ON CONFLICT REPLACE overwrites the other row).
+	Conflict bool
 	// IsView is set for a view.
 	IsView bool
 }
@@ -215,7 +219,7 @@ func tableFromRow(row []record.Value) *Table {
 		t.Unsupported = fmt.Errorf("table %s: %w", t.Name, err)
 		return t
 	}
-	t.HasCheck, t.Autoincrement, t.Strict = ct.HasCheck, ct.Autoincrement, ct.Strict
+	t.HasCheck, t.Autoincrement, t.Strict, t.Conflict = ct.HasCheck, ct.Autoincrement, ct.Strict, ct.Conflict
 	// A table this package cannot read still gets its columns, so that
 	// INSERT reports an unknown column name before refusing it.
 	if ct.WithoutRowid {

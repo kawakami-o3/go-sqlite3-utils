@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -271,6 +272,7 @@ type cellInfo struct {
 	nPayload uint32
 	nLocal   int
 	nSize    int
+	payload  int // offset of the payload in the cell (pPayload)
 }
 
 // parseCell is btreeParseCellPtr, for a table leaf cell.
@@ -295,7 +297,7 @@ func (pg *memPage) parseCell(c []byte) cellInfo {
 	}
 	nKey, n := record.Varint(key[:])
 	i += n
-	info := cellInfo{nKey: int64(nKey), nPayload: uint32(nPayload)}
+	info := cellInfo{nKey: int64(nKey), nPayload: uint32(nPayload), payload: i}
 	if nPayload <= uint64(pg.maxLocal) {
 		info.nLocal = int(nPayload)
 		info.nSize = int(nPayload) + i
@@ -863,13 +865,33 @@ func CreateTable(p *pager.Pager) (uint32, error) {
 }
 
 // Insert writes the row (rowid, payload) into the table, replacing a row
-// with the same rowid (sqlite3BtreeInsert on a table, 82168). The cursor
-// is left on the new row.
+// with the same rowid: the table branch of sqlite3BtreeInsert (9441). The
+// cursor is left on the row, so that Next goes to the one after it (with
+// or without OPFLAG_SAVEPOSITION, as a balance makes sqlite3 seek the
+// rowid again).
 func (c *Cursor) Insert(rowid int64, payload []byte) error {
-	if err := c.moveTo(rowid); err != nil {
+	b := newBt(c.p)
+	onRow := false
+	if c.onRow(rowid) {
+		// BTCF_ValidNKey with the same key: the cursor is on the row to
+		// overwrite. A payload of the same size is written in place.
+		leaf := &c.stack[len(c.stack)-1]
+		pg, err := b.getAndInitPage(leaf.pgno)
+		if err != nil {
+			return err
+		}
+		if leaf.idx >= pg.nCell {
+			return corruptf("page %d", pg.pgno)
+		}
+		off := pg.findCell(leaf.idx)
+		info := pg.parseCell(pg.data[off:])
+		if info.nPayload == uint32(len(payload)) {
+			return b.overwriteCell(pg, off, info, payload)
+		}
+		onRow = true
+	} else if err := c.moveTo(rowid); err != nil {
 		return err
 	}
-	b := newBt(c.p)
 	pages := make([]*memPage, len(c.stack))
 	idxs := make([]int, len(c.stack))
 	for i := range c.stack {
@@ -881,41 +903,48 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 	}
 	leaf := &c.stack[len(c.stack)-1]
 	pg := pages[len(pages)-1]
+	idx := leaf.idx
+	loc := !onRow // a new row, not the one under the cursor
+	if !onRow && idx < pg.nCell {
+		k, err := leaf.key(idx)
+		if err != nil {
+			return err
+		}
+		loc = k != rowid
+	}
 	if pg.nFree < 0 {
 		if err := pg.computeFreeSpace(); err != nil {
 			return err
 		}
 	}
+	// The new cell, with its overflow pages, before the old cell's
+	// overflow pages are freed.
 	cell, err := b.fillInCell(pg, rowid, payload)
 	if err != nil {
 		return err
 	}
-	idx := leaf.idx
-	if idx < pg.nCell {
-		k, err := leaf.key(idx)
+	if !loc {
+		if idx >= pg.nCell {
+			return corruptf("page %d", pg.pgno)
+		}
+		if err := pg.write(); err != nil {
+			return err
+		}
+		oldCell := pg.findCell(idx)
+		info, err := b.clearCell(pg, oldCell)
 		if err != nil {
 			return err
 		}
-		if k == rowid {
-			if err := pg.write(); err != nil {
-				return err
+		if info.nSize == len(cell) && uint32(info.nLocal) == info.nPayload {
+			// The same cell size: the new cell over the old one.
+			if oldCell < pg.hdrOffset+10 || oldCell+len(cell) > b.pageSize {
+				return corruptf("page %d", pg.pgno)
 			}
-			oldCell := pg.findCell(idx)
-			info := pg.parseCell(pg.data[oldCell:])
-			if uint32(info.nLocal) != info.nPayload {
-				// BTREE_CLEAR_CELL would free the old overflow pages.
-				return errors.New("unsupported: replacing a row with overflow pages")
-			}
-			if info.nSize == len(cell) {
-				if oldCell < pg.hdrOffset+10 || oldCell+len(cell) > b.pageSize {
-					return corruptf("page %d", pg.pgno)
-				}
-				copy(pg.data[oldCell:], cell)
-				return c.reseek(rowid)
-			}
-			if err := pg.dropCell(idx, info.nSize); err != nil {
-				return err
-			}
+			copy(pg.data[oldCell:], cell)
+			return c.reseek(rowid)
+		}
+		if err := pg.dropCell(idx, info.nSize); err != nil {
+			return err
 		}
 	}
 	if err := pg.insertCell(idx, cell, 0); err != nil {
@@ -927,6 +956,77 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 		}
 	}
 	return c.reseek(rowid)
+}
+
+// onRow reports whether the cursor is on the row with this rowid
+// (CURSOR_VALID with BTCF_ValidNKey). The VDBE reads the rowid of the row
+// it rewrites (OP_Rowid) before OP_Insert, which sets BTCF_ValidNKey.
+func (c *Cursor) onRow(rowid int64) bool {
+	if c.eof || c.requireSeek || c.skipNext || len(c.stack) == 0 {
+		return false
+	}
+	leaf := &c.stack[len(c.stack)-1]
+	if !leaf.leaf || leaf.idx >= leaf.nCells {
+		return false
+	}
+	k, err := leaf.key(leaf.idx)
+	return err == nil && k == rowid
+}
+
+// overwriteCell is btreeOverwriteCell (9391): the payload of the cell at
+// off is replaced by one of the same size, the local part and then each
+// overflow page, writing only the pages whose content changes.
+func (b *bt) overwriteCell(pg *memPage, off int, info cellInfo, payload []byte) error {
+	p := off + info.payload
+	if p+info.nLocal > b.pageSize || p < pg.cellOffset {
+		return corruptf("page %d", pg.pgno)
+	}
+	if err := overwriteContent(pg, pg.data[p:p+info.nLocal], payload[:info.nLocal]); err != nil {
+		return err
+	}
+	if info.nLocal == len(payload) {
+		return nil
+	}
+	// btreeOverwriteOverflowCell.
+	iOffset := info.nLocal
+	ovflPgno := get4(pg.data[p+iOffset:])
+	ovflPageSize := b.usable - 4
+	for iOffset < len(payload) {
+		if ovflPgno < 2 || ovflPgno > b.p.PageCount() {
+			return corruptf("overflow page %d", ovflPgno)
+		}
+		// The check that the page is not in use elsewhere
+		// (sqlite3PagerPageRefcount, isInit) is not made: pages are not
+		// counted.
+		ovfl, err := b.getPage(ovflPgno)
+		if err != nil {
+			return err
+		}
+		n := ovflPageSize
+		if iOffset+n < len(payload) {
+			ovflPgno = get4(ovfl.data)
+		} else {
+			n = len(payload) - iOffset
+		}
+		if err := overwriteContent(ovfl, ovfl.data[4:4+n], payload[iOffset:iOffset+n]); err != nil {
+			return err
+		}
+		iOffset += n
+	}
+	return nil
+}
+
+// overwriteContent is btreeOverwriteContent (9296): dest becomes src, and
+// the page is made writable only if they differ.
+func overwriteContent(pg *memPage, dest, src []byte) error {
+	if bytes.Equal(dest, src) {
+		return nil
+	}
+	if err := pg.write(); err != nil {
+		return err
+	}
+	copy(dest, src)
+	return nil
 }
 
 // reseek reloads the cursor's pages after a change and moves it to rowid.
