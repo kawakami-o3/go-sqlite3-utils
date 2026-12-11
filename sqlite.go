@@ -31,6 +31,9 @@ const (
 type Conn struct {
 	pager  *pager.Pager
 	schema *schema.Schema
+	// active is the statements running, as sqlite3 counts them in
+	// db->nVdbeRead, or more (see Stmt.Step).
+	active map[*Stmt]bool
 }
 
 // Open opens the database file at path, creating it if it does not exist.
@@ -124,11 +127,13 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return err
 	}
 	if explain {
+		s.explain = true
 		s.columns, s.rows, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), nil
 		return nil
 	}
 	vm := vdbe.New(prog, c.pager)
 	vm.ParseSchema = c.reloadSchema
+	vm.BeforeWrite = s.checkWrite
 	s.columns, s.vm = prog.Columns, vm
 	return nil
 }
@@ -188,9 +193,13 @@ func (c *Conn) Exec(sql string) error {
 // Stmt is a prepared statement.
 type Stmt struct {
 	conn *Conn
-	// err is the error of a failed recompilation, returned by every Step
-	// after it, as sqlite3 fails the same way each time it retries.
-	err     error
+	// explain is whether the statement is EXPLAIN; finished, whether its
+	// last Step returned false or an error.
+	explain  bool
+	finished bool
+	// closed is whether Close was called; a closed statement is not
+	// counted as running again.
+	closed  bool
 	sql     string // the text of the statement, to compile it again
 	columns []string
 	vm      *vdbe.VM
@@ -201,10 +210,53 @@ type Stmt struct {
 
 // Step advances to the next result row. It returns false when there are no
 // more rows.
+//
+// A statement is running, for the refusal in checkWrite, from its first
+// Step until Close, as sqlite3 counts it in db->nVdbeRead from its first
+// sqlite3_step, except that one other than EXPLAIN stops running when it
+// finishes (sqlite3VdbeHalt; sqlite3VdbeList returns its last row without
+// halting). sqlite3 resets a finished statement stepped again and runs it
+// again, which this package does not: that Step is refused, and the
+// statement counts as running until Close.
 func (s *Stmt) Step() (bool, error) {
-	if s.err != nil {
-		return false, s.err
+	if s.conn == nil {
+		return false, nil // an empty statement
 	}
+	if !s.closed {
+		if s.conn.active == nil {
+			s.conn.active = map[*Stmt]bool{}
+		}
+		s.conn.active[s] = true
+	}
+	if s.finished {
+		return false, errors.New("unsupported: stepping a statement again after it finished (sqlite3 resets it and runs it again)")
+	}
+	ok, err := s.step()
+	if !ok || err != nil {
+		s.finished = true
+		if !s.explain {
+			delete(s.conn.active, s)
+		}
+	}
+	return ok, err
+}
+
+// checkWrite refuses to begin writing while another statement on the
+// connection is running: sqlite3 then opens a statement journal for a
+// statement that may fail partway (OP_Transaction with db->nVdbeRead>1),
+// under which pages put on the freelist are written
+// (sqlite3PagerDontWrite does nothing) and a failure rolls back only the
+// statement. This package has no statement journal.
+func (s *Stmt) checkWrite() error {
+	for o := range s.conn.active {
+		if o != s {
+			return errors.New("unsupported: writing while another statement on the connection is running")
+		}
+	}
+	return nil
+}
+
+func (s *Stmt) step() (bool, error) {
 	if s.vm == nil {
 		if len(s.rows) == 0 {
 			s.cur = nil
@@ -217,11 +269,10 @@ func (s *Stmt) Step() (bool, error) {
 	// SQLITE_MAX_SCHEMA_RETRY.
 	for retry := 0; errors.Is(err, vdbe.ErrSchema) && retry < 50; retry++ {
 		if err = s.reprepare(); err != nil {
-			s.err = err
 			return false, err
 		}
 		if s.vm == nil {
-			return s.Step()
+			return s.step()
 		}
 		ok, err = s.vm.Step()
 	}
@@ -246,6 +297,10 @@ func (s *Stmt) Column(i int) Value { return s.cur[i] }
 // Close releases the statement. A statement that has not run to its end
 // has its changes discarded.
 func (s *Stmt) Close() error {
+	if s.conn != nil {
+		delete(s.conn.active, s)
+		s.closed = true
+	}
 	if s.vm != nil {
 		s.vm.Close()
 	}

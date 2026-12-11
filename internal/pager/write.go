@@ -18,7 +18,16 @@ const versionNumber = 3054001
 
 // pendingByte is the offset of the byte sqlite3 uses for locking
 // (PENDING_BYTE); the page holding it is never used.
-const pendingByte = 0x40000000
+var pendingByte = 0x40000000
+
+// SetPendingByteForTest changes PENDING_BYTE, as
+// sqlite3_test_control(SQLITE_TESTCTRL_PENDING_BYTE) does, and returns a
+// function that restores it. Only tests may call it.
+func SetPendingByteForTest(v int) (restore func()) {
+	old := pendingByte
+	pendingByte = v
+	return func() { pendingByte = old }
+}
 
 // defaultPageSize is the page size of a new database (SQLITE_DEFAULT_PAGE_SIZE).
 const defaultPageSize = 4096
@@ -41,8 +50,28 @@ func (p *Pager) BeginWrite() error {
 			return fmt.Errorf("unsupported: writing while %s%s exists", p.path, suffix)
 		}
 	}
+	// sqlite3 counts the file's pages rounding up (pagerPagecount), and
+	// grows and truncates the file by that count; this package counts them
+	// rounding down. Writing such a file is refused, before an empty
+	// database would be made over a file whose header counts no pages.
+	st, err := p.f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() > 0 && p.pageSize > 0 && st.Size()%int64(p.pageSize) != 0 {
+		return fmt.Errorf("unsupported: writing a file whose size, %d bytes, is not a multiple of the page size %d", st.Size(), p.pageSize)
+	}
+	p.origPages = 0
+	if p.pageSize > 0 {
+		p.origPages = uint32(st.Size() / int64(p.pageSize))
+	}
+	p.unjournaled = false
 	p.saved = p.nPages
 	p.dirty = map[uint32][]byte{}
+	p.cache = map[uint32][]byte{}
+	p.dontWrite = map[uint32]bool{}
+	p.marked = false
+	p.hasContent = map[uint32]bool{}
 	p.writing = true
 	if p.nPages == 0 {
 		p.pageSize, p.usableSize = defaultPageSize, defaultPageSize
@@ -91,36 +120,152 @@ func (p *Pager) Writable(pgno uint32) ([]byte, error) {
 		return nil, errors.New("pager: no write transaction")
 	}
 	if d, ok := p.dirty[pgno]; ok {
+		delete(p.dontWrite, pgno)
 		return d, nil
 	}
+	// Page returns the cached buffer, so that a page read before it is
+	// made writable is changed in place, as in sqlite3's page cache.
 	d, err := p.Page(pgno)
 	if err != nil {
 		return nil, err
 	}
+	delete(p.cache, pgno)
 	p.dirty[pgno] = d
+	if err := p.checkSpill(); err != nil {
+		return nil, err
+	}
 	return d, nil
 }
 
-// Allocate appends a zeroed page to the database and returns its number.
-func (p *Pager) Allocate() (uint32, error) {
+// Allocate appends a page to the database, skipping the PENDING_BYTE
+// page, and returns its number and its zeroed, writable buffer
+// (allocateBtreePage when the freelist is empty: nPage++, and
+// btreeGetUnusedPage with PAGER_GET_NOCONTENT). The caller writes the new
+// page count to the header (offset 28).
+func (p *Pager) Allocate() (uint32, []byte, error) {
 	if !p.writing {
-		return 0, errors.New("pager: no write transaction")
-	}
-	// sqlite3 takes a page off the freelist before growing the file.
-	h, err := p.Writable(1)
-	if err != nil {
-		return 0, err
-	}
-	if binary.BigEndian.Uint32(h[36:]) != 0 {
-		return 0, errors.New("unsupported: allocating with pages on the freelist")
+		return 0, nil, errors.New("pager: no write transaction")
 	}
 	pgno := p.nPages + 1
-	if pgno == uint32(pendingByte/p.pageSize)+1 {
-		return 0, errors.New("unsupported: allocating past the PENDING_BYTE page")
+	if pgno == p.PendingPage() {
+		pgno++
 	}
 	p.nPages = pgno
-	p.dirty[pgno] = make([]byte, p.pageSize)
-	return pgno, nil
+	d, err := p.WritableNoContent(pgno)
+	return pgno, d, err
+}
+
+// PendingPage returns the number of the page holding the PENDING_BYTE,
+// which is never used (PENDING_BYTE_PAGE).
+func (p *Pager) PendingPage() uint32 { return uint32(pendingByte/p.pageSize) + 1 }
+
+// WritableNoContent returns page pgno for writing with every byte zero,
+// without reading it (sqlite3PagerGet with PAGER_GET_NOCONTENT, which
+// zeroes the page even when it is cached, then sqlite3PagerWrite).
+func (p *Pager) WritableNoContent(pgno uint32) ([]byte, error) {
+	if !p.writing {
+		return nil, errors.New("pager: no write transaction")
+	}
+	if pgno < 1 || pgno > p.nPages {
+		return nil, fmt.Errorf("pager: page %d out of range (1..%d)", pgno, p.nPages)
+	}
+	d, ok := p.dirty[pgno]
+	if !ok {
+		if d, ok = p.cache[pgno]; ok {
+			delete(p.cache, pgno)
+		} else {
+			d = make([]byte, p.pageSize)
+		}
+		if pgno <= p.origPages {
+			p.unjournaled = true
+		}
+		p.dirty[pgno] = d
+		if err := p.checkSpill(); err != nil {
+			return nil, err
+		}
+	}
+	delete(p.dontWrite, pgno)
+	clear(d)
+	return d, nil
+}
+
+// DontWrite keeps a changed page from being written at commit
+// (sqlite3PagerDontWrite, for a page put on the freelist as a leaf). It
+// does nothing to a page that has not been changed. Making the page
+// writable again clears the mark.
+//
+// sqlite3 writes changed pages out early when its page cache fills
+// (pagerStress). A marked page it spills is made clean without being
+// written, and may then be evicted and read back from the file; a page
+// spilled before it is marked is written. Either way the bytes can differ
+// from a transaction without a spill, and this package does not model the
+// page cache: a transaction that marks a page and changes as many pages as
+// sqlite3 may spill at is refused (checkSpill).
+func (p *Pager) DontWrite(pgno uint32) error {
+	if _, ok := p.dirty[pgno]; !ok {
+		return nil
+	}
+	p.dontWrite[pgno] = true
+	p.marked = true
+	return p.checkSpill()
+}
+
+// RollbackMayDiffer reports whether rolling back the transaction may leave
+// sqlite3's file different from before, so that the statement's own
+// error should not be reported as if sqlite3 failed the same way. sqlite3
+// does not journal a page up to the original page count taken without its
+// content (PAGER_GET_NOCONTENT sets its pInJournal bit), so one written
+// out early by a cache spill stays changed after rollback.
+func (p *Pager) RollbackMayDiffer() bool {
+	return p.writing && p.unjournaled && len(p.dirty) >= p.spillSafePages()
+}
+
+// checkSpill refuses a transaction that has marked a page with DontWrite
+// once it changes spillSafePages pages. It is checked when a page is marked
+// and each time a page is first changed.
+func (p *Pager) checkSpill() error {
+	if p.marked && len(p.dirty) >= p.spillSafePages() {
+		return errors.New("unsupported: freeing a changed page in a transaction that changes more pages than sqlite3's page cache may hold")
+	}
+	return nil
+}
+
+// spillSafePages is a number of changed pages below which sqlite3 cannot
+// have spilled any. sqlite3 spills only when pcache1 refuses a new page
+// (sqlite3PcacheFetchStress after pcache1FetchStage2), which it does when
+// the pages in use reach 90% of nMax; nMax is 2000 KiB divided by the page
+// size plus the per-page overhead, which is under 1000 bytes
+// (numberOfCachePages with SQLITE_DEFAULT_CACHE_SIZE -2000). Pages in use
+// are the changed pages and the unchanged pages the cursors hold: the
+// paths of at most two cursors (a statement reads one table and writes
+// another), page 1 and one sibling, taken here as 12 pages, which covers
+// trees five levels deep. Another statement running on the connection
+// would hold more; writing then is refused (Stmt.checkWrite).
+func (p *Pager) spillSafePages() int {
+	nMax := 2000 * 1024 / (p.pageSize + 1024)
+	return nMax*9/10 - 12
+}
+
+// SetHasContent records that page pgno was freed in this transaction, so
+// its content must be read if it is reused (btreeSetHasContent).
+func (p *Pager) SetHasContent(pgno uint32) { p.hasContent[pgno] = true }
+
+// HasContent reports whether page pgno was freed in this transaction
+// (btreeGetHasContent).
+func (p *Pager) HasContent(pgno uint32) bool { return p.hasContent[pgno] }
+
+// Swap exchanges the buffers of two changed pages, keeping the marks with
+// the page numbers: the three sqlite3PagerRekey calls of balance_nonroot.
+// Their temporary number is the PENDING_BYTE page, which is never cached,
+// so nothing else moves.
+func (p *Pager) Swap(a, b uint32) error {
+	da, okA := p.dirty[a]
+	db, okB := p.dirty[b]
+	if !okA || !okB {
+		return fmt.Errorf("pager: swapping pages %d and %d that are not being written", a, b)
+	}
+	p.dirty[a], p.dirty[b] = db, da
+	return nil
 }
 
 // Commit writes the changed pages, after updating the header as
@@ -148,7 +293,26 @@ func (p *Pager) Commit() error {
 	}
 	sort.Slice(pgnos, func(i, j int) bool { return pgnos[i] < pgnos[j] })
 	for _, n := range pgnos {
+		if p.dontWrite[n] {
+			continue
+		}
 		if _, err := p.f.WriteAt(p.dirty[n], int64(n-1)*int64(p.pageSize)); err != nil {
+			return err
+		}
+	}
+	// pager_truncate: when the last page was not written (it went on the
+	// freelist), write a zeroed page in its place so that the file has
+	// nPage pages. The PENDING_BYTE page is never written.
+	nNew := p.nPages
+	if nNew == p.PendingPage() {
+		nNew--
+	}
+	st, err := p.f.Stat()
+	if err != nil {
+		return err
+	}
+	if newSize := int64(nNew) * int64(p.pageSize); st.Size()+int64(p.pageSize) <= newSize {
+		if _, err := p.f.WriteAt(make([]byte, p.pageSize), newSize-int64(p.pageSize)); err != nil {
 			return err
 		}
 	}
@@ -170,5 +334,8 @@ func (p *Pager) Rollback() {
 
 func (p *Pager) end() {
 	p.dirty = nil
+	p.cache = nil
+	p.dontWrite = nil
+	p.hasContent = nil
 	p.writing = false
 }

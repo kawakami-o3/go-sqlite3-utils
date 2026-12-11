@@ -150,10 +150,16 @@ func compareFiles(t *testing.T, name, a, b string) {
 		t.Errorf("%s: header:\n got  % x\n want % x", name, da[:100], db[:100])
 	}
 	if !bytes.Equal(da, db) {
+		pageSize := 4096
+		if len(db) >= 18 {
+			if pageSize = int(db[16])<<8 | int(db[17]); pageSize == 1 {
+				pageSize = 65536
+			}
+		}
 		for i := range min(len(da), len(db)) {
 			if da[i] != db[i] {
 				t.Errorf("%s: files differ (sizes %d, %d), first at byte %d (page %d, offset %d)",
-					name, len(da), len(db), i, i/4096+1, i%4096)
+					name, len(da), len(db), i, i/pageSize+1, i%pageSize)
 				return
 			}
 		}
@@ -340,8 +346,6 @@ func TestWriteUnsupported(t *testing.T) {
 		"REPLACE INTO u VALUES(1, 2, 3)",
 		"INSERT OR IGNORE INTO u VALUES(1, 2, 3)",
 		"INSERT INTO u VALUES(1, 2, 3) RETURNING x",
-		"INSERT INTO big VALUES(x'" + strings.Repeat("00", 1500) + "')",
-		"INSERT INTO u VALUES(x'" + strings.Repeat("00", 5000) + "', 1, 1)",
 		"CREATE TABLE w(a UNIQUE)",
 		"CREATE TABLE w(a) WITHOUT ROWID",
 		"CREATE TABLE w(a) STRICT",
@@ -425,9 +429,11 @@ func TestConnAfterError(t *testing.T) {
 		{tSchema, false},
 		{"INSERT INTO t VALUES(50, 'a', 1), (50, 'b', 2)", true},
 		{"INSERT INTO t(b) VALUES('n')", false},
-		// Page 1 has no room for this row: CreateBtree has allocated a
-		// page when the sqlite_schema insert is refused.
-		{"CREATE TABLE a5(x DEFAULT '" + long + "')", true},
+		// Page 1 splits.
+		{"CREATE TABLE a5(x DEFAULT '" + long + "')", false},
+		// The constraint fails after rows have split pages and filled
+		// overflow pages.
+		{"INSERT INTO t VALUES" + strings.Repeat("(NULL, '"+long+long+"', 1), ", 20) + "(1, 'dup', 2)", true},
 		{"INSERT INTO a1 DEFAULT VALUES", false},
 		{"INSERT INTO t(a, b) VALUES(50, 'c')", false},
 		{"  -- trailing comment\n", false},
@@ -457,34 +463,6 @@ func TestConnAfterError(t *testing.T) {
 	compareFiles(t, "after errors", a, b)
 }
 
-// TestFreelist checks that a page is not allocated while the freelist has
-// pages (sqlite3 would reuse one), and that the file is unchanged.
-func TestFreelist(t *testing.T) {
-	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE a(x); CREATE TABLE b(x); DROP TABLE a;")
-	before, _ := os.ReadFile(db)
-	err := goExec(db, "CREATE TABLE t(x)")
-	if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {
-		t.Errorf("err = %v, want unsupported:", err)
-	}
-	after, _ := os.ReadFile(db)
-	if !bytes.Equal(before, after) {
-		t.Errorf("the file changed")
-	}
-	// Writing into an existing page is still allowed, as sqlite3 does it
-	// without the freelist.
-	dir := t.TempDir()
-	b := filepath.Join(dir, "sqlite.db")
-	if err := os.WriteFile(b, before, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := goExec(db, "INSERT INTO b VALUES(1)"); err != nil {
-		t.Fatal(err)
-	}
-	sqlitecli.Run(t, b, "INSERT INTO b VALUES(1);")
-	compareFiles(t, "freelist insert", db, b)
-}
-
 // TestStaleSchema covers statements prepared before another changed the
 // schema (sqlite3 recompiles them: SQLITE_SCHEMA), and a file another
 // connection wrote while this one was open.
@@ -511,7 +489,8 @@ func TestStaleSchema(t *testing.T) {
 	if _, err := s2.Step(); errString(err) != "table a already exists" {
 		t.Errorf("second CREATE: err = %v", err)
 	}
-	if _, err := s2.Step(); errString(err) != "table a already exists" {
+	// sqlite3 resets the statement and runs it again; this package refuses.
+	if _, err := s2.Step(); !strings.HasPrefix(errString(err), "unsupported:") {
 		t.Errorf("second CREATE, stepped again: err = %v", err)
 	}
 	s2.Close()
