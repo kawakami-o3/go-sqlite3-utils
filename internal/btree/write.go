@@ -940,6 +940,7 @@ func (c *Cursor) reseek(rowid int64) error {
 func (c *Cursor) LastRowid() (int64, bool, error) {
 	c.stack = c.stack[:0]
 	c.eof = false
+	c.skipNext, c.requireSeek = false, false
 	pgno := c.root
 	for {
 		if len(c.stack) >= maxDepth {

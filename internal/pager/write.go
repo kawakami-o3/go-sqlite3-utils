@@ -107,6 +107,15 @@ func (p *Pager) BeginWrite() error {
 	if f := binary.BigEndian.Uint32(h[44:]); err == nil && f != 0 && f != 4 {
 		err = fmt.Errorf("unsupported: writing to schema format %d", f)
 	}
+	// btreeBeginTrans: a page count in the header that is not the B-tree's
+	// (an old writer, or one not kept current) is corrected now, so page 1
+	// is written even if nothing else changes.
+	if err == nil && binary.BigEndian.Uint32(h[28:]) != p.nPages {
+		var d []byte
+		if d, err = p.Writable(1); err == nil {
+			binary.BigEndian.PutUint32(d[28:], p.nPages)
+		}
+	}
 	if err != nil {
 		p.Rollback()
 	}

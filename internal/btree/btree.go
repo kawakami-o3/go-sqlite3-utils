@@ -113,6 +113,12 @@ type Cursor struct {
 	root  uint32
 	stack []frame
 	eof   bool
+	// After Delete: skipNext keeps the next Next from moving the leaf's
+	// index (CURSOR_SKIPNEXT); requireSeek makes it seek savedKey, the
+	// deleted rowid (CURSOR_REQUIRESEEK).
+	skipNext    bool
+	requireSeek bool
+	savedKey    int64
 }
 
 // OpenTable opens a cursor on the table B-tree rooted at page root.
@@ -206,6 +212,7 @@ func (c *Cursor) settle() error {
 func (c *Cursor) First() error {
 	c.stack = c.stack[:0]
 	c.eof = false
+	c.skipNext, c.requireSeek = false, false
 	if err := c.descend(c.root); err != nil {
 		return err
 	}
@@ -214,6 +221,13 @@ func (c *Cursor) First() error {
 
 // Next moves to the next row.
 func (c *Cursor) Next() error {
+	if c.requireSeek {
+		return c.restore()
+	}
+	if c.skipNext {
+		c.skipNext = false
+		return c.settle()
+	}
 	if c.eof {
 		return nil
 	}
@@ -234,6 +248,7 @@ func (c *Cursor) SeekGE(key int64) error {
 func (c *Cursor) moveTo(key int64) error {
 	c.stack = c.stack[:0]
 	c.eof = false
+	c.skipNext, c.requireSeek = false, false
 	pgno := c.root
 	for {
 		if len(c.stack) >= maxDepth {

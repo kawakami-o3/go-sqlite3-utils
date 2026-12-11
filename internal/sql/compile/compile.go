@@ -154,71 +154,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		return nil, c.err
 	}
 
-	const cur = 0
-	brk, cont := c.newLabel(), c.newLabel()
-
-	// The False-WHERE-Term-Bypass: terms that read no table are tested once.
-	nBase := len(w.terms)
-	for i := 0; i < nBase; i++ {
-		t := &w.terms[i]
-		if !t.virtual && !t.usesTab {
-			c.ifFalse(t.e, brk, vdbe.JumpIfNull)
-			t.coded = true
-		}
-	}
-
-	loopOp, loopStart := vdbe.Opcode(0), 0
-	if c.tab != nil {
-		c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColUsed, Comment: c.tab.Name})
-		if eq := w.firstRowid(parse.OpEq, parse.OpIs); eq >= 0 {
-			// codeEqualityTerm, then a single-row lookup.
-			reg := c.newReg()
-			r := c.codeTarget(w.terms[eq].e.Right, reg)
-			w.disable(eq)
-			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: r})
-		} else {
-			btm, top := w.rowidRange()
-			if btm >= 0 {
-				x := w.terms[btm].e
-				r := c.codeTemp(x.Right)
-				w.disable(btm)
-				op := vdbe.OpSeekGE
-				if x.Op == parse.OpGt {
-					op = vdbe.OpSeekGT
-				}
-				c.emit(vdbe.Op{Opcode: op, P1: cur, P2: brk, P3: r})
-			} else {
-				c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: cur, P2: brk})
-			}
-			var testOp vdbe.Opcode
-			endReg := 0
-			if top >= 0 {
-				x := w.terms[top].e
-				endReg = c.newReg()
-				c.code(x.Right, endReg)
-				testOp = vdbe.OpGt
-				if x.Op == parse.OpLt {
-					testOp = vdbe.OpGe
-				}
-				w.disable(top)
-			}
-			loopOp, loopStart = vdbe.OpNext, c.addr()
-			if testOp != 0 {
-				r := c.newReg()
-				c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: r})
-				c.emit(vdbe.Op{Opcode: testOp, P1: endReg, P2: brk, P3: r,
-					P5: uint16(vdbe.AffNumeric) | vdbe.JumpIfNull})
-			}
-		}
-		for i := range w.terms {
-			t := &w.terms[i]
-			if t.virtual || t.coded {
-				continue
-			}
-			c.ifFalse(t.e, cont, vdbe.JumpIfNull)
-			t.coded = true
-		}
-	}
+	l := c.whereBegin(w, vdbe.OpOpenRead, nColUsed)
 
 	// selectInnerLoop: the result columns into consecutive registers
 	// (sqlite3ExprCodeExprList with SQLITE_ECEL_DUP).
@@ -241,11 +177,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	}
 	c.selBase = base
 
-	c.resolveLabel(cont)
-	if loopOp != 0 {
-		c.emit(vdbe.Op{Opcode: loopOp, P1: cur, P2: loopStart, P5: 1})
-	}
-	c.resolveLabel(brk)
+	c.whereEnd(l)
 	return names, c.err
 }
 

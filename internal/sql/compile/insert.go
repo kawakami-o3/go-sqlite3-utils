@@ -57,36 +57,13 @@ func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 		c.jumpHere(mv.fill - 1)
 	}
 
-	// sqlite3SrcListLookup.
+	t, err := writeTable(ins.Schema, ins.Table, sch, "INSERT into")
+	if err != nil {
+		return nil, err
+	}
 	tabName := ins.Table
 	if ins.Schema != "" {
 		tabName = ins.Schema + "." + ins.Table
-	}
-	// The temp schema holds no table but its own schema table (temp
-	// tables are not implemented), and it is searched first.
-	switch n := parse.FoldName(ins.Table); {
-	case ins.Schema == "" && (n == "sqlite_temp_master" || n == "sqlite_temp_schema"),
-		parse.EqualName(ins.Schema, "temp") && (n == "sqlite_temp_master" || n == "sqlite_temp_schema" || n == "sqlite_master" || n == "sqlite_schema"):
-		return nil, fmt.Errorf("table sqlite_temp_master may not be modified")
-	case parse.EqualName(ins.Schema, "temp"):
-		return nil, fmt.Errorf("no such table: %s", tabName)
-	}
-	t, ok := sch.Table(ins.Table)
-	if ins.Schema != "" && !parse.EqualName(ins.Schema, "main") {
-		ok = false
-	}
-	if !ok {
-		return nil, fmt.Errorf("no such table: %s", tabName)
-	}
-	// sqlite3IsReadOnly.
-	if t.Root == 1 {
-		return nil, fmt.Errorf("table sqlite_master may not be modified")
-	}
-	if t.IsView {
-		if t.HasTriggers {
-			return nil, fmt.Errorf("unsupported: INSERT into a view with triggers")
-		}
-		return nil, fmt.Errorf("cannot modify %s because it is a view", t.Name)
 	}
 	if sel := ins.Select; sel != nil && ins.Columns == nil && xferCandidate(sel, sch, t) {
 		return nil, fmt.Errorf("unsupported: INSERT INTO ... SELECT * (the transfer optimization)")
@@ -413,4 +390,41 @@ func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
 	}
 	src, ok := sch.Table(s.From.Name)
 	return ok && !src.IsView && src.Unsupported == nil && len(src.Columns) == len(t.Columns)
+}
+
+// writeTable finds the table a writing statement names
+// (sqlite3SrcListLookup) and makes the checks of sqlite3IsReadOnly; verb
+// words the refusal of a view with triggers ("INSERT into").
+func writeTable(schemaName, name string, sch *schema.Schema, verb string) (*schema.Table, error) {
+	tabName := name
+	if schemaName != "" {
+		tabName = schemaName + "." + name
+	}
+	// The temp schema holds no table but its own schema table (temp
+	// tables are not implemented), and it is searched first.
+	switch n := parse.FoldName(name); {
+	case schemaName == "" && (n == "sqlite_temp_master" || n == "sqlite_temp_schema"),
+		parse.EqualName(schemaName, "temp") && (n == "sqlite_temp_master" || n == "sqlite_temp_schema" || n == "sqlite_master" || n == "sqlite_schema"):
+		return nil, fmt.Errorf("table sqlite_temp_master may not be modified")
+	case parse.EqualName(schemaName, "temp"):
+		return nil, fmt.Errorf("no such table: %s", tabName)
+	}
+	t, ok := sch.Table(name)
+	if schemaName != "" && !parse.EqualName(schemaName, "main") {
+		ok = false
+	}
+	if !ok {
+		return nil, fmt.Errorf("no such table: %s", tabName)
+	}
+	// sqlite3IsReadOnly.
+	if t.Root == 1 {
+		return nil, fmt.Errorf("table sqlite_master may not be modified")
+	}
+	if t.IsView {
+		if t.HasTriggers {
+			return nil, fmt.Errorf("unsupported: %s a view with triggers", verb)
+		}
+		return nil, fmt.Errorf("cannot modify %s because it is a view", t.Name)
+	}
+	return t, nil
 }

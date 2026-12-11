@@ -209,6 +209,8 @@ func (p *parser) statement() (Stmt, error) {
 		return p.createTable()
 	case t.Keyword("INSERT") || t.Keyword("REPLACE"):
 		return p.insertStmt()
+	case t.Keyword("DELETE"):
+		return p.deleteStmt()
 	case t.Kind == EOF:
 		return nil, p.errorf("empty statement")
 	case t.Kind != Ident || keywords[UpperName(t.Text)] == 0:

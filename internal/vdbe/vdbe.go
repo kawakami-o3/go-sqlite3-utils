@@ -89,6 +89,8 @@ const (
 	OpParseSchema
 	OpJournalMode
 	OpNoop
+	OpDelete
+	OpClear
 )
 
 var opNames = [...]string{
@@ -162,6 +164,8 @@ var opNames = [...]string{
 	OpParseSchema:   "ParseSchema",
 	OpJournalMode:   "JournalMode",
 	OpNoop:          "Noop",
+	OpDelete:        "Delete",
+	OpClear:         "Clear",
 }
 
 func (o Opcode) String() string {
