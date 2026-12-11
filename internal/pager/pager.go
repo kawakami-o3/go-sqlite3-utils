@@ -1,8 +1,9 @@
 // Package pager reads and writes a database file page by page.
 //
-// Pages are read straight from the file with no cache. A write transaction
-// keeps the changed pages in memory and writes them at commit; there is no
-// journal and no locking yet.
+// Pages are read straight from the file. A write transaction keeps the
+// pages it reads, so that each page has one buffer until it is written,
+// and the changed pages, which it writes at commit; there is no journal and
+// no locking yet.
 //
 // See https://www.sqlite.org/fileformat2.html#the_database_header.
 package pager
@@ -37,6 +38,21 @@ type Pager struct {
 	writing bool
 	dirty   map[uint32][]byte
 	saved   uint32
+	// cache holds the unchanged pages read in the write transaction, so
+	// that a page keeps one buffer until it is changed. dontWrite marks
+	// changed pages not to write (sqlite3PagerDontWrite); hasContent is
+	// the pages freed in the transaction (btreeSetHasContent).
+	cache     map[uint32][]byte
+	dontWrite map[uint32]bool
+	// marked is whether DontWrite marked a page in this transaction.
+	marked bool
+	// origPages is the file's page count when the transaction began
+	// (sqlite3's dbOrigSize); unjournaled is whether a page up to it was
+	// taken without its content while unchanged (WritableNoContent), which
+	// sqlite3 does not journal.
+	origPages   uint32
+	unjournaled bool
+	hasContent  map[uint32]bool
 }
 
 // Open opens the database file at path and checks its header. The file is
@@ -128,9 +144,15 @@ func (p *Pager) Page(pgno uint32) ([]byte, error) {
 	if d, ok := p.dirty[pgno]; ok {
 		return d, nil
 	}
+	if d, ok := p.cache[pgno]; ok {
+		return d, nil
+	}
 	buf := make([]byte, p.pageSize)
 	if _, err := p.f.ReadAt(buf, int64(pgno-1)*int64(p.pageSize)); err != nil {
 		return nil, err
+	}
+	if p.writing {
+		p.cache[pgno] = buf
 	}
 	return buf, nil
 }

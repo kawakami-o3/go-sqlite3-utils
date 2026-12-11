@@ -3,22 +3,30 @@ package btree
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 )
 
-// The functions in this file follow btree.c of sqlite3 3.54.1 closely
-// (zeroPage, cellSizePtr, allocateSpace, pageFindSlot, defragmentPage,
-// freeSpace, dropCell, insertCell, sqlite3BtreeInsert): the bytes of a
-// page after an insert must match what sqlite3 writes.
+// The functions in this file and in balance.go port btree.c of sqlite3
+// 3.54.1 function by function, in the same order of steps: the bytes of
+// every page after an insert must match what sqlite3 writes, down to the
+// unused space, the order in which free slots are taken and which page
+// number each buffer ends up with. Comments name the sqlite3 function
+// (and line in the 3.54.1 amalgamation) each Go function follows.
 
-// ErrPageSplit and ErrOverflow refuse inserts that need a page split or
-// overflow pages, which are not written yet.
-var (
-	ErrPageSplit = errors.New("unsupported: page split")
-	ErrOverflow  = errors.New("unsupported: overflow pages")
+// Page type flags (PTF_*).
+const (
+	ptfIntKey   = 0x01
+	ptfZeroData = 0x02
+	ptfLeafData = 0x04
+	ptfLeaf     = 0x08
 )
+
+// errIndexWrite refuses changes to index B-trees, which are not written
+// yet (inserting into a table with an index is refused before this).
+var errIndexWrite = errors.New("unsupported: writing to an index B-tree")
 
 func get2(b []byte) int    { return int(binary.BigEndian.Uint16(b)) }
 func put2(b []byte, v int) { binary.BigEndian.PutUint16(b, uint16(v)) }
@@ -28,65 +36,291 @@ func get2NotZero(b []byte) int {
 	}
 	return 65536
 }
+func get4(b []byte) uint32    { return binary.BigEndian.Uint32(b) }
+func put4(b []byte, v uint32) { binary.BigEndian.PutUint32(b, v) }
 
-// CreateTable makes a new, empty table B-tree at the end of the file and
-// returns its root page (sqlite3BtreeCreateTable without autovacuum).
-func CreateTable(p *pager.Pager) (uint32, error) {
-	pgno, err := p.Allocate()
-	if err != nil {
-		return 0, err
-	}
-	d, err := p.Writable(pgno)
-	if err != nil {
-		return 0, err
-	}
-	d[0] = leafTable
-	put2(d[5:], p.UsableSize()&0xffff)
-	return pgno, nil
+// bt is the part of sqlite3's BtShared one write needs: the pager, the
+// sizes and the MemPage objects in use. As in sqlite3, where a MemPage
+// lives with its page in the page cache, there is one memPage per page
+// number, so that the page a cursor holds (with its overflow cells) is the
+// one balance_nonroot finds among the siblings.
+type bt struct {
+	p                *pager.Pager
+	pageSize, usable int
+	maxLeaf, minLeaf int
+	pages            map[uint32]*memPage
 }
 
-// leafPage is a table leaf being changed (part of sqlite3's MemPage).
-type leafPage struct {
-	pgno   uint32
-	data   []byte
-	hdr    int
-	usable int
-	nCell  int
-	nFree  int
+func newBt(p *pager.Pager) *bt {
+	u := p.UsableSize()
+	return &bt{
+		p:        p,
+		pageSize: p.PageSize(),
+		usable:   u,
+		maxLeaf:  u - 35,
+		minLeaf:  (u-12)*32/255 - 23,
+		pages:    map[uint32]*memPage{},
+	}
 }
 
-func (pg *leafPage) cellOffset() int { return pg.hdr + 8 }
+// memPage is sqlite3's MemPage: a B-tree page being read or changed.
+type memPage struct {
+	bt         *bt
+	isInit     bool
+	pgno       uint32
+	data       []byte // the whole page, the pager's buffer
+	hdrOffset  int    // 100 on page 1, else 0
+	leaf       bool
+	intKey     bool
+	intKeyLeaf bool
+	// childPtrSize is 4 on interior pages, 0 on leaves.
+	childPtrSize int
+	nCell        int
+	cellOffset   int // offset of the cell pointer array
+	nFree        int // free bytes, -1 until computed
+	// Cells that did not fit (apOvfl), and the index each would have
+	// (aiOvfl).
+	nOverflow          int
+	apOvfl             [4][]byte
+	aiOvfl             [4]int
+	maxLocal, minLocal int
+}
 
-// cellSize is cellSizePtrTableLeaf.
-func (pg *leafPage) cellSize(pc int) (int, error) {
-	if pc >= pg.usable {
-		return 0, corruptf("page %d: cell offset %d out of page", pg.pgno, pc)
+// page is btreePageFromDbPage: the memPage of page pgno, holding data.
+func (b *bt) page(pgno uint32, data []byte) *memPage {
+	pg := b.pages[pgno]
+	if pg == nil {
+		pg = &memPage{bt: b, pgno: pgno}
+		if pgno == 1 {
+			pg.hdrOffset = 100
+		}
+		b.pages[pgno] = pg
 	}
-	b := pg.data[pc:pg.usable]
-	size, n1 := record.Varint(b)
-	if n1 == 0 {
-		return 0, corruptf("page %d: bad cell", pg.pgno)
+	pg.data = data
+	return pg
+}
+
+// getPage is btreeGetPage (without PAGER_GET_NOCONTENT).
+func (b *bt) getPage(pgno uint32) (*memPage, error) {
+	d, err := b.p.Page(pgno)
+	if err != nil {
+		return nil, err
 	}
-	_, n2 := record.Varint(b[n1:])
-	if n2 == 0 {
-		return 0, corruptf("page %d: bad cell", pg.pgno)
+	return b.page(pgno, d), nil
+}
+
+// getAndInitPage is getAndInitPage without a cursor.
+func (b *bt) getAndInitPage(pgno uint32) (*memPage, error) {
+	if pgno > b.p.PageCount() {
+		return nil, corruptf("page %d past the end of the file", pgno)
 	}
-	hdr := n1 + n2
-	local := localSize(pg.usable, size)
-	n := hdr + local
-	if uint64(local) < size {
-		n += 4
+	pg, err := b.getPage(pgno)
+	if err != nil {
+		return nil, err
 	}
-	if n < 4 {
-		n = 4
+	if !pg.isInit {
+		if err := pg.init(); err != nil {
+			return nil, err
+		}
 	}
-	return n, nil
+	return pg, nil
+}
+
+// write is sqlite3PagerWrite on the page. The pager hands back the buffer
+// the page already holds.
+func (pg *memPage) write() error {
+	d, err := pg.bt.p.Writable(pg.pgno)
+	if err != nil {
+		return err
+	}
+	if &d[0] != &pg.data[0] {
+		return fmt.Errorf("btree: page %d changed buffer", pg.pgno)
+	}
+	return nil
+}
+
+// decodeFlags is decodeFlags for table pages. Index pages are refused.
+func (pg *memPage) decodeFlags(flagByte byte) error {
+	b := pg.bt
+	switch flagByte {
+	case ptfLeafData | ptfIntKey | ptfLeaf:
+		pg.leaf, pg.childPtrSize = true, 0
+		pg.intKeyLeaf, pg.intKey = true, true
+		pg.maxLocal, pg.minLocal = b.maxLeaf, b.minLeaf
+	case ptfLeafData | ptfIntKey:
+		pg.leaf, pg.childPtrSize = false, 4
+		pg.intKeyLeaf, pg.intKey = false, true
+		pg.maxLocal, pg.minLocal = b.maxLeaf, b.minLeaf
+	case ptfZeroData | ptfLeaf, ptfZeroData:
+		return errIndexWrite
+	default:
+		return corruptf("page %d has type %#x", pg.pgno, flagByte)
+	}
+	return nil
+}
+
+// init is btreeInitPage.
+func (pg *memPage) init() error {
+	hdr := pg.hdrOffset
+	if err := pg.decodeFlags(pg.data[hdr]); err != nil {
+		return err
+	}
+	pg.nOverflow = 0
+	pg.cellOffset = hdr + 8 + pg.childPtrSize
+	pg.nCell = get2(pg.data[hdr+3:])
+	if pg.nCell > (pg.bt.pageSize-8)/6 {
+		return corruptf("page %d: too many cells", pg.pgno)
+	}
+	pg.nFree = -1
+	pg.isInit = true
+	return nil
+}
+
+// zeroPage is zeroPage (without secure_delete): it sets up an empty page
+// of the given type, leaving the rest of the page as it is.
+func (pg *memPage) zeroPage(flags byte) {
+	d, hdr := pg.data, pg.hdrOffset
+	d[hdr] = flags
+	first := hdr + 8
+	if flags&ptfLeaf == 0 {
+		first = hdr + 12
+	}
+	clear(d[hdr+1 : hdr+5])
+	d[hdr+7] = 0
+	put2(d[hdr+5:], pg.bt.usable)
+	pg.nFree = pg.bt.usable - first
+	_ = pg.decodeFlags(flags)
+	pg.cellOffset = first
+	pg.nOverflow = 0
+	pg.nCell = 0
+	pg.isInit = true
+}
+
+// findCell returns the offset of cell i (findCell).
+func (pg *memPage) findCell(i int) int {
+	return (pg.bt.pageSize - 1) & get2(pg.data[pg.cellOffset+2*i:])
+}
+
+// at returns c[i], or 0 past the end of c. sqlite3 reads cells through
+// pointers and may look a few bytes past a corrupt cell.
+func at(c []byte, i int) byte {
+	if i < len(c) {
+		return c[i]
+	}
+	return 0
+}
+
+// cellSize is xCellSize: cellSizePtrTableLeaf on a leaf (74267),
+// cellSizePtrNoPayload on an interior page (74246).
+func (pg *memPage) cellSize(c []byte) int {
+	if !pg.intKeyLeaf {
+		i := 4
+		for {
+			v := at(c, i)
+			i++
+			if v&0x80 == 0 || i >= 4+9 {
+				break
+			}
+		}
+		return i
+	}
+	i := 0
+	nSize := uint32(at(c, 0))
+	if nSize >= 0x80 {
+		nSize &= 0x7f
+		for {
+			i++
+			nSize = nSize<<7 | uint32(at(c, i)&0x7f)
+			if !(at(c, i) >= 0x80 && i < 8) {
+				break
+			}
+		}
+	}
+	i++
+	// The rowid: up to 8 bytes with the high bit set, then one more.
+	k := 0
+	for ; k < 8; k++ {
+		v := at(c, i)
+		i++
+		if v&0x80 == 0 {
+			break
+		}
+	}
+	if k == 8 {
+		i++
+	}
+	if nSize <= uint32(pg.maxLocal) {
+		nSize += uint32(i)
+		if nSize < 4 {
+			nSize = 4
+		}
+	} else {
+		minLocal := uint32(pg.minLocal)
+		nSize = minLocal + (nSize-minLocal)%uint32(pg.bt.usable-4)
+		if nSize > uint32(pg.maxLocal) {
+			nSize = minLocal
+		}
+		nSize += 4 + uint32(i)
+	}
+	return int(uint16(nSize))
+}
+
+// cellInfo is the part of CellInfo the insert uses.
+type cellInfo struct {
+	nKey     int64
+	nPayload uint32
+	nLocal   int
+	nSize    int
+}
+
+// parseCell is btreeParseCellPtr, for a table leaf cell.
+func (pg *memPage) parseCell(c []byte) cellInfo {
+	i := 0
+	nPayload := uint64(at(c, 0))
+	if nPayload >= 0x80 {
+		nPayload &= 0x7f
+		for {
+			i++
+			nPayload = nPayload<<7 | uint64(at(c, i)&0x7f)
+			if !(at(c, i) >= 0x80 && i < 8) {
+				break
+			}
+		}
+		nPayload &= 0xffffffff
+	}
+	i++
+	var key [9]byte
+	for k := range key {
+		key[k] = at(c, i+k)
+	}
+	nKey, n := record.Varint(key[:])
+	i += n
+	info := cellInfo{nKey: int64(nKey), nPayload: uint32(nPayload)}
+	if nPayload <= uint64(pg.maxLocal) {
+		info.nLocal = int(nPayload)
+		info.nSize = int(nPayload) + i
+		if info.nSize < 4 {
+			info.nSize = 4
+		}
+		return info
+	}
+	// btreeParseSpill
+	minLocal := pg.minLocal
+	surplus := minLocal + int((nPayload-uint64(minLocal))%uint64(pg.bt.usable-4))
+	if surplus <= pg.maxLocal {
+		info.nLocal = surplus
+	} else {
+		info.nLocal = minLocal
+	}
+	info.nSize = info.nLocal + i + 4
+	return info
 }
 
 // computeFreeSpace is btreeComputeFreeSpace.
-func (pg *leafPage) computeFreeSpace() error {
-	d, hdr := pg.data, pg.hdr
-	iCellFirst := pg.cellOffset() + 2*pg.nCell
+func (pg *memPage) computeFreeSpace() error {
+	d, hdr := pg.data, pg.hdrOffset
+	usable := pg.bt.usable
+	iCellFirst := hdr + 8 + pg.childPtrSize + 2*pg.nCell
 	top := get2NotZero(d[hdr+5:])
 	nFree := int(d[hdr+7]) + top
 	pc := get2(d[hdr+1:])
@@ -95,7 +329,7 @@ func (pg *leafPage) computeFreeSpace() error {
 			return corruptf("page %d: freeblock before content", pg.pgno)
 		}
 		for {
-			if pc > pg.usable-4 {
+			if pc > usable-4 {
 				return corruptf("page %d: freeblock out of page", pg.pgno)
 			}
 			next := get2(d[pc:])
@@ -105,7 +339,7 @@ func (pg *leafPage) computeFreeSpace() error {
 				if next != 0 {
 					return corruptf("page %d: freeblocks overlap", pg.pgno)
 				}
-				if pc+size > pg.usable {
+				if pc+size > usable {
 					return corruptf("page %d: freeblock out of page", pg.pgno)
 				}
 				break
@@ -113,20 +347,20 @@ func (pg *leafPage) computeFreeSpace() error {
 			pc = next
 		}
 	}
-	if nFree > pg.usable || nFree < iCellFirst {
+	if nFree > usable || nFree < iCellFirst {
 		return corruptf("page %d: bad free space", pg.pgno)
 	}
 	pg.nFree = nFree - iCellFirst
 	return nil
 }
 
-// defragmentPage is defragmentPage.
-func (pg *leafPage) defragment(nMaxFrag int) error {
-	d, hdr := pg.data, pg.hdr
-	cellOffset := pg.cellOffset()
+// defragment is defragmentPage.
+func (pg *memPage) defragment(nMaxFrag int) error {
+	d, hdr := pg.data, pg.hdrOffset
+	cellOffset := pg.cellOffset
 	nCell := pg.nCell
 	iCellFirst := cellOffset + 2*nCell
-	usable := pg.usable
+	usable := pg.bt.usable
 	var cbrk int
 	done := false
 	if int(d[hdr+7]) <= nMaxFrag {
@@ -178,18 +412,14 @@ func (pg *leafPage) defragment(nMaxFrag int) error {
 		iCellLast := usable - 4
 		iCellStart := get2(d[hdr+5:])
 		if nCell > 0 {
-			src := append([]byte(nil), d[:usable]...)
-			tmp := &leafPage{pgno: pg.pgno, data: src, usable: usable}
+			src := append([]byte(nil), d...)
 			for i := 0; i < nCell; i++ {
 				a := cellOffset + 2*i
 				pc := get2(d[a:])
 				if pc > iCellLast {
 					return corruptf("page %d", pg.pgno)
 				}
-				size, err := tmp.cellSize(pc)
-				if err != nil {
-					return err
-				}
+				size := pg.cellSize(src[pc:])
 				cbrk -= size
 				if cbrk < iCellStart || pc+size > usable {
 					return corruptf("page %d", pg.pgno)
@@ -211,11 +441,11 @@ func (pg *leafPage) defragment(nMaxFrag int) error {
 
 // findSlot is pageFindSlot: it returns the offset of nByte bytes taken
 // from a freeblock, or 0.
-func (pg *leafPage) findSlot(nByte int) (int, error) {
-	d, hdr := pg.data, pg.hdr
+func (pg *memPage) findSlot(nByte int) (int, error) {
+	d, hdr := pg.data, pg.hdrOffset
 	iAddr := hdr + 1
 	pc := get2(d[iAddr:])
-	maxPC := pg.usable - nByte
+	maxPC := pg.bt.usable - nByte
 	for pc <= maxPC {
 		size := get2(d[pc+2:])
 		if x := size - nByte; x >= 0 {
@@ -248,17 +478,17 @@ func (pg *leafPage) findSlot(nByte int) (int, error) {
 }
 
 // allocateSpace is allocateSpace.
-func (pg *leafPage) allocateSpace(nByte int) (int, error) {
-	d, hdr := pg.data, pg.hdr
-	gap := pg.cellOffset() + 2*pg.nCell
+func (pg *memPage) allocateSpace(nByte int) (int, error) {
+	d, hdr := pg.data, pg.hdrOffset
+	gap := pg.cellOffset + 2*pg.nCell
 	top := get2(d[hdr+5:])
 	if gap > top {
-		if top == 0 && pg.usable == 65536 {
+		if top == 0 && pg.bt.usable == 65536 {
 			top = 65536
 		} else {
 			return 0, corruptf("page %d", pg.pgno)
 		}
-	} else if top > pg.usable {
+	} else if top > pg.bt.usable {
 		return 0, corruptf("page %d", pg.pgno)
 	}
 	if (d[hdr+2] != 0 || d[hdr+1] != 0) && gap+2 <= top {
@@ -285,8 +515,9 @@ func (pg *leafPage) allocateSpace(nByte int) (int, error) {
 }
 
 // freeSpace is freeSpace (without secure_delete).
-func (pg *leafPage) freeSpace(iStart, iSize int) error {
-	d, hdr := pg.data, pg.hdr
+func (pg *memPage) freeSpace(iStart, iSize int) error {
+	d, hdr := pg.data, pg.hdrOffset
+	usable := pg.bt.usable
 	iOrigSize := iSize
 	iEnd := iStart + iSize
 	iPtr := hdr + 1
@@ -306,7 +537,7 @@ func (pg *leafPage) freeSpace(iStart, iSize int) error {
 			}
 			iPtr = iFreeBlk
 		}
-		if iFreeBlk > pg.usable-4 {
+		if iFreeBlk > usable-4 {
 			return corruptf("page %d", pg.pgno)
 		}
 		if iFreeBlk != 0 && iEnd+3 >= iFreeBlk {
@@ -315,7 +546,7 @@ func (pg *leafPage) freeSpace(iStart, iSize int) error {
 				return corruptf("page %d", pg.pgno)
 			}
 			iEnd = iFreeBlk + get2(d[iFreeBlk+2:])
-			if iEnd > pg.usable {
+			if iEnd > usable {
 				return corruptf("page %d", pg.pgno)
 			}
 			iSize = iEnd - iStart
@@ -354,11 +585,11 @@ func (pg *leafPage) freeSpace(iStart, iSize int) error {
 }
 
 // dropCell is dropCell.
-func (pg *leafPage) dropCell(idx, sz int) error {
-	d, hdr := pg.data, pg.hdr
-	ptr := pg.cellOffset() + 2*idx
+func (pg *memPage) dropCell(idx, sz int) error {
+	d, hdr := pg.data, pg.hdrOffset
+	ptr := pg.cellOffset + 2*idx
 	pc := get2(d[ptr:])
-	if pc+sz > pg.usable {
+	if pc+sz > pg.bt.usable {
 		return corruptf("page %d", pg.pgno)
 	}
 	if err := pg.freeSpace(pc, sz); err != nil {
@@ -368,100 +599,334 @@ func (pg *leafPage) dropCell(idx, sz int) error {
 	if pg.nCell == 0 {
 		clear(d[hdr+1 : hdr+5])
 		d[hdr+7] = 0
-		put2(d[hdr+5:], pg.usable&0xffff)
-		pg.nFree = pg.usable - pg.hdr - 8
+		put2(d[hdr+5:], pg.bt.usable)
+		pg.nFree = pg.bt.usable - pg.hdrOffset - pg.childPtrSize - 8
 	} else {
-		copy(d[ptr:], d[ptr+2:pg.cellOffset()+2*(pg.nCell+1)])
+		copy(d[ptr:], d[ptr+2:pg.cellOffset+2*(pg.nCell+1)])
 		put2(d[hdr+3:], pg.nCell)
 		pg.nFree += 2
 	}
 	return nil
 }
 
-// insertCell is insertCellFast; the caller has checked that the cell fits.
-func (pg *leafPage) insertCell(i int, cell []byte) error {
-	idx, err := pg.allocateSpace(len(cell))
+// insertCell is insertCell (80090) when iChild is not 0 (an interior
+// page), insertCellFast (80187) otherwise. A cell that does not fit is
+// kept, copied, in apOvfl for balance. sqlite3 copies it only when given
+// a pTemp; the copy here makes no difference to the bytes written.
+func (pg *memPage) insertCell(i int, cell []byte, iChild uint32) error {
+	sz := len(cell)
+	if pg.nOverflow > 0 || sz+2 > pg.nFree {
+		c := append([]byte(nil), cell...)
+		if iChild != 0 {
+			put4(c, iChild)
+		}
+		j := pg.nOverflow
+		pg.nOverflow++
+		pg.apOvfl[j] = c
+		pg.aiOvfl[j] = i
+		return nil
+	}
+	if err := pg.write(); err != nil {
+		return err
+	}
+	d := pg.data
+	idx, err := pg.allocateSpace(sz)
 	if err != nil {
 		return err
 	}
-	pg.nFree -= 2 + len(cell)
-	d := pg.data
-	copy(d[idx:], cell)
-	ins := pg.cellOffset() + 2*i
-	end := pg.cellOffset() + 2*pg.nCell
+	pg.nFree -= 2 + sz
+	if iChild != 0 {
+		copy(d[idx+4:idx+sz], cell[4:])
+		put4(d[idx:], iChild)
+	} else {
+		copy(d[idx:idx+sz], cell)
+	}
+	ins := pg.cellOffset + 2*i
+	end := pg.cellOffset + 2*pg.nCell
 	copy(d[ins+2:end+2], d[ins:end])
 	put2(d[ins:], idx)
 	pg.nCell++
-	d[pg.hdr+4]++
-	if d[pg.hdr+4] == 0 {
-		d[pg.hdr+3]++
+	d[pg.hdrOffset+4]++
+	if d[pg.hdrOffset+4] == 0 {
+		d[pg.hdrOffset+3]++
 	}
 	return nil
 }
 
-// Insert writes the row (rowid, payload) into the table, replacing a row
-// with the same rowid (sqlite3BtreeInsert on a table). The cursor is left
-// on the new row.
-func (c *Cursor) Insert(rowid int64, payload []byte) error {
-	u := c.p.UsableSize()
-	if len(payload) > u-35 {
-		return ErrOverflow
+// allocate is allocateBtreePage (79273) with BTALLOC_ANY: it takes a page
+// off the freelist (a leaf near nearby, or the first trunk when it has no
+// leaves) or appends one, and returns it writable. Its memPage is not
+// initialized (btreeGetUnusedPage sets isInit to 0).
+func (b *bt) allocate(nearby uint32) (*memPage, error) {
+	p1, err := b.p.Writable(1)
+	if err != nil {
+		return nil, err
 	}
-	cell := record.AppendVarint(nil, uint64(len(payload)))
-	cell = record.AppendVarint(cell, uint64(rowid))
-	cell = append(cell, payload...)
-	for len(cell) < 4 {
-		cell = append(cell, 0)
+	mxPage := b.p.PageCount()
+	n := get4(p1[36:])
+	if n >= mxPage {
+		return nil, corruptf("freelist count %d with %d pages", n, mxPage)
 	}
-	if err := c.moveTo(rowid); err != nil {
-		return err
+	if n == 0 {
+		pgno, d, err := b.p.Allocate()
+		if err != nil {
+			return nil, err
+		}
+		put4(p1[28:], b.p.PageCount())
+		pg := b.page(pgno, d)
+		pg.isInit = false
+		return pg, nil
 	}
-	f := &c.stack[len(c.stack)-1]
-	idx := f.idx
-	d, err := c.p.Writable(f.pgno)
+	put4(p1[36:], n-1)
+	iTrunk := get4(p1[32:])
+	if iTrunk > mxPage || iTrunk == 0 {
+		return nil, corruptf("freelist trunk %d", iTrunk)
+	}
+	trunk, err := b.getPage(iTrunk)
+	if err != nil {
+		return nil, err
+	}
+	trunk.isInit = false
+	k := get4(trunk.data[4:])
+	switch {
+	case k == 0:
+		// The trunk has no leaves: use the trunk page itself.
+		if err := trunk.write(); err != nil {
+			return nil, err
+		}
+		copy(p1[32:36], trunk.data[0:4])
+		return trunk, nil
+	case k > uint32(b.usable/4-2):
+		return nil, corruptf("freelist trunk %d has %d leaves", iTrunk, k)
+	}
+	a := trunk.data
+	closest := uint32(0)
+	if nearby > 0 {
+		dist := absInt32(int32(get4(a[8:]) - nearby))
+		for i := uint32(1); i < k; i++ {
+			if d2 := absInt32(int32(get4(a[8+i*4:]) - nearby)); d2 < dist {
+				closest, dist = i, d2
+			}
+		}
+	}
+	iPage := get4(a[8+closest*4:])
+	if iPage > mxPage || iPage < 2 {
+		return nil, corruptf("freelist leaf %d on trunk %d", iPage, iTrunk)
+	}
+	if err := trunk.write(); err != nil {
+		return nil, err
+	}
+	if closest < k-1 {
+		copy(a[8+closest*4:8+closest*4+4], a[4+k*4:4+k*4+4])
+	}
+	put4(a[4:], k-1)
+	var d []byte
+	if b.p.HasContent(iPage) {
+		if _, err := b.p.Page(iPage); err != nil {
+			return nil, err
+		}
+		d, err = b.p.Writable(iPage)
+	} else {
+		d, err = b.p.WritableNoContent(iPage)
+	}
+	if err != nil {
+		return nil, err
+	}
+	pg := b.page(iPage, d)
+	pg.isInit = false
+	return pg, nil
+}
+
+// absInt32 is sqlite3AbsInt32.
+func absInt32(x int32) int32 {
+	if x >= 0 {
+		return x
+	}
+	if x == -0x80000000 {
+		return 0x7fffffff
+	}
+	return -x
+}
+
+// freePage is freePage2 (79595) without secure_delete or autovacuum: the
+// page becomes a leaf of the first freelist trunk when it has room,
+// otherwise the new first trunk.
+func (b *bt) freePage(pg *memPage) error {
+	iPage := pg.pgno
+	if iPage < 2 || iPage > b.p.PageCount() {
+		return corruptf("freeing page %d", iPage)
+	}
+	defer func() { pg.isInit = false }()
+	p1, err := b.p.Writable(1)
 	if err != nil {
 		return err
 	}
-	pg := &leafPage{pgno: f.pgno, data: d, hdr: f.hdr, usable: u, nCell: f.nCells}
-	if err := pg.computeFreeSpace(); err != nil {
-		return err
-	}
-	if idx < pg.nCell {
-		if k, err := f.key(idx); err != nil {
+	nFree := get4(p1[36:])
+	put4(p1[36:], nFree+1)
+	iTrunk := uint32(0)
+	if nFree != 0 {
+		iTrunk = get4(p1[32:])
+		if iTrunk > b.p.PageCount() || iTrunk == 0 {
+			return corruptf("freelist trunk %d", iTrunk)
+		}
+		trunk, err := b.getPage(iTrunk)
+		if err != nil {
 			return err
-		} else if k == rowid {
-			pc := get2(d[pg.cellOffset()+2*idx:])
-			old, err := pg.cellSize(pc)
-			if err != nil {
+		}
+		nLeaf := get4(trunk.data[4:])
+		if nLeaf > uint32(b.usable/4-2) {
+			return corruptf("freelist trunk %d has %d leaves", iTrunk, nLeaf)
+		}
+		if nLeaf < uint32(b.usable/4-8) {
+			if err := trunk.write(); err != nil {
 				return err
 			}
-			// A cell with overflow pages is never overwritten in place
-			// (info.nLocal==info.nPayload).
-			if old == len(cell) && !pg.hasOverflow(pc) {
-				copy(d[pc:], cell)
-				return c.reseek(rowid)
+			put4(trunk.data[4:], nLeaf+1)
+			put4(trunk.data[8+nLeaf*4:], iPage)
+			if err := b.p.DontWrite(iPage); err != nil {
+				return err
 			}
-			if pg.hasOverflow(pc) {
+			b.p.SetHasContent(iPage)
+			return nil
+		}
+	}
+	if err := pg.write(); err != nil {
+		return err
+	}
+	put4(pg.data[0:], iTrunk)
+	put4(pg.data[4:], 0)
+	put4(p1[32:], iPage)
+	return nil
+}
+
+// fillInCell is fillInCell (79833) for a table leaf: it builds the cell
+// for (rowid, payload), writing what does not fit in the cell to overflow
+// pages.
+func (b *bt) fillInCell(pg *memPage, rowid int64, payload []byte) ([]byte, error) {
+	nPayload := len(payload)
+	cell := record.AppendVarint(nil, uint64(nPayload))
+	cell = record.AppendVarint(cell, uint64(rowid))
+	nHeader := len(cell)
+	if nPayload <= pg.maxLocal {
+		cell = append(cell, payload...)
+		for len(cell) < 4 {
+			cell = append(cell, 0)
+		}
+		return cell, nil
+	}
+	mn := pg.minLocal
+	n := mn + (nPayload-mn)%(b.usable-4)
+	if n > pg.maxLocal {
+		n = mn
+	}
+	cell = append(cell, make([]byte, n+4)...)
+	spaceLeft := n
+	prior := cell[nHeader+n:]
+	dst := cell[nHeader:]
+	src := payload
+	pgnoOvfl := uint32(0)
+	for {
+		n := min(nPayload, spaceLeft)
+		copy(dst[:n], src[:n])
+		nPayload -= n
+		if nPayload <= 0 {
+			break
+		}
+		dst, src = dst[n:], src[n:]
+		spaceLeft -= n
+		if spaceLeft == 0 {
+			ovfl, err := b.allocate(pgnoOvfl)
+			if err != nil {
+				return nil, err
+			}
+			pgnoOvfl = ovfl.pgno
+			put4(prior, pgnoOvfl)
+			prior = ovfl.data
+			put4(prior, 0)
+			dst = ovfl.data[4:]
+			spaceLeft = b.usable - 4
+		}
+	}
+	return cell, nil
+}
+
+// CreateTable makes a new, empty table B-tree and returns its root page
+// (sqlite3BtreeCreateTable without autovacuum, 82813).
+func CreateTable(p *pager.Pager) (uint32, error) {
+	b := newBt(p)
+	pg, err := b.allocate(1)
+	if err != nil {
+		return 0, err
+	}
+	pg.zeroPage(ptfIntKey | ptfLeafData | ptfLeaf)
+	return pg.pgno, nil
+}
+
+// Insert writes the row (rowid, payload) into the table, replacing a row
+// with the same rowid (sqlite3BtreeInsert on a table, 82168). The cursor
+// is left on the new row.
+func (c *Cursor) Insert(rowid int64, payload []byte) error {
+	if err := c.moveTo(rowid); err != nil {
+		return err
+	}
+	b := newBt(c.p)
+	pages := make([]*memPage, len(c.stack))
+	idxs := make([]int, len(c.stack))
+	for i := range c.stack {
+		pg, err := b.getAndInitPage(c.stack[i].pgno)
+		if err != nil {
+			return err
+		}
+		pages[i], idxs[i] = pg, c.stack[i].idx
+	}
+	leaf := &c.stack[len(c.stack)-1]
+	pg := pages[len(pages)-1]
+	if pg.nFree < 0 {
+		if err := pg.computeFreeSpace(); err != nil {
+			return err
+		}
+	}
+	cell, err := b.fillInCell(pg, rowid, payload)
+	if err != nil {
+		return err
+	}
+	idx := leaf.idx
+	if idx < pg.nCell {
+		k, err := leaf.key(idx)
+		if err != nil {
+			return err
+		}
+		if k == rowid {
+			if err := pg.write(); err != nil {
+				return err
+			}
+			oldCell := pg.findCell(idx)
+			info := pg.parseCell(pg.data[oldCell:])
+			if uint32(info.nLocal) != info.nPayload {
+				// BTREE_CLEAR_CELL would free the old overflow pages.
 				return errors.New("unsupported: replacing a row with overflow pages")
 			}
-			if err := pg.dropCell(idx, old); err != nil {
+			if info.nSize == len(cell) {
+				if oldCell < pg.hdrOffset+10 || oldCell+len(cell) > b.pageSize {
+					return corruptf("page %d", pg.pgno)
+				}
+				copy(pg.data[oldCell:], cell)
+				return c.reseek(rowid)
+			}
+			if err := pg.dropCell(idx, info.nSize); err != nil {
 				return err
 			}
 		}
 	}
-	if len(cell)+2 > pg.nFree {
-		return ErrPageSplit
-	}
-	if err := pg.insertCell(idx, cell); err != nil {
+	if err := pg.insertCell(idx, cell, 0); err != nil {
 		return err
 	}
+	if pg.nOverflow > 0 {
+		if err := b.balance(pages, idxs); err != nil {
+			return err
+		}
+	}
 	return c.reseek(rowid)
-}
-
-// hasOverflow reports whether the cell at pc spills to overflow pages.
-func (pg *leafPage) hasOverflow(pc int) bool {
-	size, _ := record.Varint(pg.data[pc:])
-	return uint64(localSize(pg.usable, size)) < size
 }
 
 // reseek reloads the cursor's pages after a change and moves it to rowid.

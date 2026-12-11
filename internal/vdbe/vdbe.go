@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
@@ -215,6 +216,9 @@ type VM struct {
 
 	// ParseSchema, if set, reloads the schema for OP_ParseSchema.
 	ParseSchema func() error
+	// BeforeWrite, if set, is called before OP_Transaction begins writing;
+	// an error stops the program.
+	BeforeWrite func() error
 }
 
 // New prepares prog to run against the database behind p.
@@ -237,6 +241,12 @@ func (vm *VM) Step() (bool, error) {
 	row, err := vm.step()
 	if err != nil {
 		vm.done = true
+		// sqlite3's rollback may leave pages it did not journal changed
+		// (pager.RollbackMayDiffer); this package's leaves the file as it
+		// was, so it does not report the error as sqlite3's.
+		if !strings.HasPrefix(err.Error(), "unsupported:") && vm.pager.RollbackMayDiffer() {
+			err = fmt.Errorf("unsupported: a statement that failed after changing more pages than sqlite3's page cache may hold, whose rollback sqlite3 may leave partly written (statement failed: %w)", err)
+		}
 		vm.pager.Rollback()
 	}
 	return row, err
@@ -272,6 +282,11 @@ func (vm *VM) step() (bool, error) {
 				return false, err
 			}
 			if op.P2 != 0 {
+				if vm.BeforeWrite != nil {
+					if err := vm.BeforeWrite(); err != nil {
+						return false, err
+					}
+				}
 				if err := vm.pager.BeginWrite(); err != nil {
 					return false, err
 				}

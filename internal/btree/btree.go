@@ -1,6 +1,7 @@
-// Package btree walks the B-trees stored in a database file.
+// Package btree reads and writes the B-trees stored in a database file.
 //
-// For now it supports reading table B-trees.
+// It reads table B-trees and inserts rows into them; index B-trees are
+// not supported yet.
 //
 // See https://www.sqlite.org/fileformat2.html#b_tree_pages.
 package btree

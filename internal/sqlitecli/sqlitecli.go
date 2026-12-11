@@ -143,9 +143,20 @@ func RunErr(t testing.TB, path, sql string) (stdout, errMsg string) {
 	return "", ""
 }
 
-func run(t testing.TB, path, sql string) (stdout, stderr string, err error) {
+// RunUnsafe is like Run, with sqlite3's --unsafe-testing option, which
+// lets sql use the .testctrl commands that change sqlite3's internals.
+func RunUnsafe(t testing.TB, path, sql string) string {
 	t.Helper()
-	cmd := exec.Command(Bin(t), "-bail", "-batch", path)
+	out, errOut, err := run(t, path, sql, "--unsafe-testing")
+	if err != nil {
+		t.Fatalf("sqlite3 %s: %v\nstderr: %s\nsql:\n%s", path, err, errOut, sql)
+	}
+	return out
+}
+
+func run(t testing.TB, path, sql string, opts ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	cmd := exec.Command(Bin(t), append(opts, "-bail", "-batch", path)...)
 	cmd.Stdin = strings.NewReader(sql)
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
