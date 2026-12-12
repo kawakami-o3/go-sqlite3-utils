@@ -386,7 +386,8 @@ var disjunctOps = map[parse.Op]int{parse.OpEq: 1, parse.OpLt: 2, parse.OpLe: 4, 
 
 // combineDisjuncts is whereCombineDisjuncts: for subterms A op B and
 // A op' B of a two-way OR whose operators are compatible (x<y OR x=y,
-// x=y OR x=y), a virtual term A op” B is added to w and analyzed.
+// x=y OR x=y), a virtual term A op B with the combined operator is
+// added to w and analyzed.
 func (w *whereClause) combineDisjuncts(one, two term) error {
 	if one.e == nil || two.e == nil || !one.single || !two.single {
 		return nil // TERM_VNULL, or not one of WO_EQ ... WO_GE
