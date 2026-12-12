@@ -73,10 +73,12 @@ func (c *compiler) expandColumns(cols []parse.ResultColumn) ([]parse.ResultColum
 		if rc.Table != "" && !parse.EqualName(rc.Table, c.tabName) {
 			return nil, fmt.Errorf("no such table: %s", rc.Table)
 		}
+		// selectExpander names each column (ENAME_NAME), so that ORDER BY
+		// matches it as it matches an AS name.
 		for i, col := range c.tab.Columns {
 			e := &parse.Expr{Op: parse.OpID, Column: col.Name}
 			c.bindColumn(e, i)
-			out = append(out, parse.ResultColumn{Expr: e})
+			out = append(out, parse.ResultColumn{Expr: e, Alias: col.Name})
 		}
 	}
 	return out, nil
@@ -118,11 +120,14 @@ func (c *compiler) columnName(rc parse.ResultColumn) string {
 	return rc.Span
 }
 
-// resolver walks one expression tree. inWhere enables the WHERE-only rules:
-// aliases of result columns and the NOT NULL strength reduction.
+// resolver walks one expression tree. inWhere enables the WHERE-only NOT
+// NULL strength reduction; results, when set, are the result columns whose
+// aliases a name may refer to (WHERE and ORDER BY, sqlite3's NC_UEList);
+// noTable resolves without the FROM table (LIMIT and OFFSET).
 type resolver struct {
 	c       *compiler
 	inWhere bool
+	noTable bool
 	results []parse.ResultColumn
 	last    error // the last error reported (sqlite3ErrorMsg overwrites)
 	unsup   error // an unsupported construct, which no later error replaces
@@ -231,7 +236,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 func (r *resolver) lookup(e *parse.Expr) error {
 	c := r.c
 	schemaOK := e.Schema == "" || parse.EqualName(e.Schema, "main")
-	if c.tab != nil && schemaOK && (e.Table == "" || parse.EqualName(e.Table, c.tabName)) {
+	if c.tab != nil && !r.noTable && schemaOK && (e.Table == "" || parse.EqualName(e.Table, c.tabName)) {
 		for i, col := range c.tab.Columns {
 			if parse.EqualName(col.Name, e.Column) {
 				c.bindColumn(e, i)
@@ -244,7 +249,7 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		}
 	}
 	if e.Table == "" {
-		if r.inWhere {
+		if r.results != nil {
 			for _, rc := range r.results {
 				if rc.Alias != "" && parse.EqualName(rc.Alias, e.Column) {
 					pos, end := e.Pos, e.End
@@ -257,10 +262,10 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		if e.Flags&parse.FlagQuoted == 0 {
 			switch parse.FoldName(e.Column) {
 			case "true":
-				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "true", Flags: parse.FlagIsTrue, Pos: e.Pos, End: e.End}
+				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "true", Column: e.Column, Flags: parse.FlagIsTrue, Pos: e.Pos, End: e.End}
 				return nil
 			case "false":
-				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
+				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Column: e.Column, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
 				return nil
 			}
 		}

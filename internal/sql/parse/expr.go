@@ -50,6 +50,7 @@ const (
 	OpBitNot
 	OpTruth  // IS [NOT] TRUE/FALSE, after name resolution (sqlite3's TK_TRUTH)
 	OpColumn // a resolved column (set by name resolution)
+	OpLimit  // LIMIT Left [OFFSET Right] (sqlite3's TK_LIMIT)
 )
 
 // Flags on expression nodes.

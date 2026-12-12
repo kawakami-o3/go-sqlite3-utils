@@ -146,9 +146,9 @@ func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: yield})
 		c.jumpHere(addrTop - 1)
 		nColumn = len(names)
-		if ins.Select.From != nil {
-			cur = 1
-		}
+		// The table opens on the cursor after those of the SELECT (its
+		// table, sorter and pseudo cursor).
+		cur = c.nTab
 	case len(ins.Values) == 1:
 		list = ins.Values[0]
 		nColumn = len(list)
@@ -281,6 +281,9 @@ func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 	if err := c.finishCoding(initAddr); err != nil {
 		return nil, err
 	}
+	if c.unsupported != nil {
+		return nil, c.unsupported
+	}
 	return c.program(cur + 1), nil
 }
 
@@ -387,7 +390,8 @@ func readsTable(s *parse.Select, t *schema.Table) bool {
 // many columns as the target and no WHERE. The test is wider than
 // xferOptimization's, so as never to code an INSERT it would transfer.
 func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
-	if s.From == nil || s.Where != nil || len(s.Columns) != 1 || !s.Columns[0].Star || s.Columns[0].Table != "" {
+	if s.From == nil || s.Where != nil || s.OrderBy != nil || s.Limit != nil ||
+		len(s.Columns) != 1 || !s.Columns[0].Star || s.Columns[0].Table != "" {
 		return false
 	}
 	src, ok := sch.Table(s.From.Name)

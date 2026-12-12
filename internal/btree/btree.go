@@ -284,6 +284,120 @@ func (c *Cursor) moveTo(key int64) error {
 	}
 }
 
+// Last moves to the last row (sqlite3BtreeLast), or to EOF when the table
+// is empty.
+func (c *Cursor) Last() error {
+	c.stack = c.stack[:0]
+	c.eof = false
+	c.skipNext, c.requireSeek = false, false
+	pgno := c.root
+	for {
+		if len(c.stack) >= maxDepth {
+			return corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
+		}
+		f, err := c.load(pgno)
+		if err != nil {
+			return err
+		}
+		if f.leaf {
+			f.idx = f.nCells
+			c.stack = append(c.stack, f)
+			return c.settleBack()
+		}
+		f.idx = f.nCells
+		c.stack = append(c.stack, f)
+		if pgno, err = f.child(f.nCells); err != nil {
+			return err
+		}
+	}
+}
+
+// Prev moves to the previous row (sqlite3BtreePrevious), or to EOF before
+// the first one. It is used by read-only scans only.
+func (c *Cursor) Prev() error {
+	if c.eof {
+		return nil
+	}
+	return c.settleBack()
+}
+
+// settleBack moves from the current leaf position to the row before it:
+// to cell idx-1 of the leaf, or to the last row of the nearest leaf on the
+// left, or to EOF.
+func (c *Cursor) settleBack() error {
+	for {
+		leaf := &c.stack[len(c.stack)-1]
+		if leaf.idx > 0 {
+			leaf.idx--
+			return nil
+		}
+		// Up to the first ancestor with a child on the left of the path.
+		c.stack = c.stack[:len(c.stack)-1]
+		for {
+			if len(c.stack) == 0 {
+				c.eof = true
+				return nil
+			}
+			top := &c.stack[len(c.stack)-1]
+			if top.idx > 0 {
+				top.idx--
+				break
+			}
+			c.stack = c.stack[:len(c.stack)-1]
+		}
+		// Down the right-most path of that child.
+		top := &c.stack[len(c.stack)-1]
+		pgno, err := top.child(top.idx)
+		if err != nil {
+			return err
+		}
+		for {
+			if len(c.stack) >= maxDepth {
+				return corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
+			}
+			f, err := c.load(pgno)
+			if err != nil {
+				return err
+			}
+			f.idx = f.nCells
+			c.stack = append(c.stack, f)
+			if f.leaf {
+				break
+			}
+			if pgno, err = f.child(f.nCells); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// SeekLE moves to the last row whose rowid is at most key, or to EOF.
+func (c *Cursor) SeekLE(key int64) error {
+	return c.seekBack(key, true)
+}
+
+// SeekLT moves to the last row whose rowid is less than key, or to EOF.
+func (c *Cursor) SeekLT(key int64) error {
+	return c.seekBack(key, false)
+}
+
+func (c *Cursor) seekBack(key int64, orEqual bool) error {
+	if err := c.moveTo(key); err != nil {
+		return err
+	}
+	leaf := &c.stack[len(c.stack)-1]
+	if orEqual && leaf.idx < leaf.nCells {
+		k, err := leaf.key(leaf.idx)
+		if err != nil {
+			return err
+		}
+		if k == key {
+			return nil
+		}
+	}
+	return c.settleBack()
+}
+
 // SeekRowid moves to the row with the given rowid and reports whether it
 // exists. When it does not, the cursor is left on the next row or at EOF.
 func (c *Cursor) SeekRowid(key int64) (bool, error) {

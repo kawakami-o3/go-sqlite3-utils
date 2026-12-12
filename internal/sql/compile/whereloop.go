@@ -69,32 +69,45 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 			w.disable(eq)
 			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: r})
 		} else {
-			btm, top := w.rowidRange()
-			if btm >= 0 {
-				x := w.terms[btm].e
+			// A rowid range (wherecode.c Case 3) or a full scan (Case 6);
+			// backwards, the bounds swap.
+			start, end := w.rowidRange()
+			if w.rev {
+				start, end = end, start
+			}
+			if start >= 0 {
+				x := w.terms[start].e
 				r := c.codeTemp(x.Right)
-				w.disable(btm)
-				op := vdbe.OpSeekGE
-				if x.Op == parse.OpGt {
-					op = vdbe.OpSeekGT
-				}
-				c.emit(vdbe.Op{Opcode: op, P1: cur, P2: brk, P3: r})
+				w.disable(start)
+				c.emit(vdbe.Op{Opcode: moveOps[x.Op], P1: cur, P2: brk, P3: r})
+			} else if w.rev {
+				c.emit(vdbe.Op{Opcode: vdbe.OpLast, P1: cur, P2: brk})
 			} else {
 				c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: cur, P2: brk})
 			}
 			var testOp vdbe.Opcode
 			endReg := 0
-			if top >= 0 {
-				x := w.terms[top].e
+			if end >= 0 {
+				x := w.terms[end].e
 				endReg = c.newReg()
 				c.code(x.Right, endReg)
-				testOp = vdbe.OpGt
-				if x.Op == parse.OpLt {
+				strict := x.Op == parse.OpLt || x.Op == parse.OpGt
+				switch {
+				case strict && w.rev:
+					testOp = vdbe.OpLe
+				case strict:
 					testOp = vdbe.OpGe
+				case w.rev:
+					testOp = vdbe.OpLt
+				default:
+					testOp = vdbe.OpGt
 				}
-				w.disable(top)
+				w.disable(end)
 			}
 			loopOp, loopStart = vdbe.OpNext, c.addr()
+			if w.rev {
+				loopOp = vdbe.OpPrev
+			}
 			if testOp != 0 {
 				r := c.newReg()
 				c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: r})
@@ -113,6 +126,13 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 	}
 	l.brk, l.cont, l.loopOp, l.loopStart = brk, cont, loopOp, loopStart
 	return l
+}
+
+// moveOps is aMoveOp of wherecode.c: the seek for the first row of a
+// rowid range whose start bound has the operator.
+var moveOps = map[parse.Op]vdbe.Opcode{
+	parse.OpGt: vdbe.OpSeekGT, parse.OpLe: vdbe.OpSeekLE,
+	parse.OpLt: vdbe.OpSeekLT, parse.OpGe: vdbe.OpSeekGE,
 }
 
 // whereEnd is sqlite3WhereEnd: the continue label, Next, the break label.

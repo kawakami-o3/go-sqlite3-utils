@@ -16,6 +16,20 @@ type Select struct {
 	Columns []ResultColumn
 	From    *TableRef // nil without FROM
 	Where   *Expr
+	OrderBy []OrderTerm
+	// Limit is the OpLimit node of LIMIT (Left) and OFFSET (Right, or
+	// nil), or nil.
+	Limit *Expr
+}
+
+// OrderTerm is a term of ORDER BY: the expression and its sort flags.
+type OrderTerm struct {
+	Expr *Expr
+	Desc bool
+	// BigNull is sqlite3's KEYINFO_ORDER_BIGNULL: NULLS written the other
+	// way from the default of the direction (ASC NULLS LAST, DESC NULLS
+	// FIRST).
+	BigNull bool
 }
 
 // CreateIndex is the part of `CREATE INDEX` needed to tell which queries
@@ -169,6 +183,14 @@ func isSyntaxError(err error) bool {
 const (
 	stkResultColumn = 5
 	stkWhere        = 6
+	// ORDER BY: the first term, the later ones; LIMIT and OFFSET (or the
+	// second expression of LIMIT x, y).
+	stkOrderBy1 = 10
+	stkOrderByN = 12
+	stkLimit    = 10
+	stkOffset   = 12
+	// The entries of INSERT below its SELECT.
+	stkInsertSelect = 5
 )
 
 func (p *parser) parse() (Stmt, error) {
@@ -296,8 +318,79 @@ func (p *parser) selectStmt() (Stmt, error) {
 		sel.Where = w
 	}
 	t := p.peek()
-	for _, kw := range []string{"GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT"} {
+	for _, kw := range []string{"GROUP", "HAVING", "WINDOW"} {
 		if t.Keyword(kw) && (kw != "WINDOW" || p.class(p.pos) == kwReserved) {
+			return nil, fmt.Errorf("unsupported: %s", kw)
+		}
+	}
+	if p.acceptKeyword("ORDER") {
+		if err := p.expectKeyword("BY"); err != nil {
+			return nil, err
+		}
+		for {
+			stk := stkOrderBy1
+			if len(sel.OrderBy) > 0 {
+				stk = stkOrderByN
+			}
+			p.stk += stk
+			e, err := p.expr(precOr)
+			p.stk -= stk
+			if err != nil {
+				return nil, err
+			}
+			// sortorder, then nulls (sqlite3ExprListSetSortOrder).
+			ot := OrderTerm{Expr: e}
+			if !p.acceptKeyword("ASC") {
+				ot.Desc = p.acceptKeyword("DESC")
+			}
+			if p.acceptKeyword("NULLS") {
+				switch {
+				case p.acceptKeyword("FIRST"):
+					ot.BigNull = ot.Desc
+				case p.acceptKeyword("LAST"):
+					ot.BigNull = !ot.Desc
+				default:
+					return nil, p.syntaxError()
+				}
+			}
+			sel.OrderBy = append(sel.OrderBy, ot)
+			if !p.acceptPunct(",") {
+				break
+			}
+		}
+	}
+	if p.acceptKeyword("LIMIT") {
+		lim := &Expr{Op: OpLimit}
+		p.stk += stkLimit
+		e, err := p.expr(precOr)
+		p.stk -= stkLimit
+		if err != nil {
+			return nil, err
+		}
+		lim.Left, lim.Pos, lim.End = e, e.Pos, e.End
+		if comma := p.peek().Is(","); comma || p.acceptKeyword("OFFSET") {
+			if comma {
+				p.pos++
+			}
+			p.stk += stkOffset
+			e2, err := p.expr(precOr)
+			p.stk -= stkOffset
+			if err != nil {
+				return nil, err
+			}
+			// LIMIT x, y is LIMIT y OFFSET x.
+			if comma {
+				lim.Left, lim.Right = e2, e
+			} else {
+				lim.Right = e2
+			}
+			lim.End = e2.End
+		}
+		sel.Limit = p.node(lim, true)
+	}
+	t = p.peek()
+	for _, kw := range []string{"UNION", "INTERSECT", "EXCEPT"} {
+		if t.Keyword(kw) {
 			return nil, fmt.Errorf("unsupported: %s", kw)
 		}
 	}

@@ -104,22 +104,46 @@ func cliQuery(t *testing.T, db, sql string) cliResult {
 		nulls = append(nulls, "NULL")
 	}
 	out, msg = sqlitecli.RunErr(t, db, cliPrelude+
-		fmt.Sprintf("WITH q(%s) AS (%s) SELECT %s FROM q;\n", strings.Join(cs, ","), sql, strings.Join(exprs, ", "))+
-		"SELECT '"+marker+"';\n.headers on\n"+sql+" UNION ALL SELECT "+strings.Join(nulls, ",")+";\n")
+		fmt.Sprintf("WITH q(%s) AS (%s) SELECT %s FROM q;\n", strings.Join(cs, ","), sql, strings.Join(exprs, ", ")))
 	if msg != "" {
 		return cliResult{err: msg}
 	}
-	lines = splitLines(out)
-	for i = 0; i < len(lines) && lines[i] != marker; i++ {
-		f := strings.Split(lines[i], unitSep)
+	for _, line := range splitLines(out) {
+		f := strings.Split(line, unitSep)
 		var vals []string
 		for k := 0; k+1 < len(f); k += 2 {
 			vals = append(vals, f[k]+"|"+f[k+1])
 		}
 		res.rows = append(res.rows, strings.Join(vals, "|"))
 	}
-	res.cols = strings.Split(lines[i+1], unitSep)
+	res.cols = cliColumnNames(t, db, sql, nulls)
 	return res
+}
+
+// cliColumnNames gets the column names of sql from the shell's header,
+// which it prints only above a row: a row of NULLs is appended with UNION
+// ALL. A SELECT with ORDER BY or LIMIT cannot take a UNION ALL; its header
+// comes from its own rows, or for an empty result from the SELECT cut
+// before its (upper case) ORDER BY or LIMIT, which name nothing.
+func cliColumnNames(t *testing.T, db, sql string, nulls []string) []string {
+	t.Helper()
+	out, msg := sqlitecli.RunErr(t, db, cliPrelude+".headers on\n"+sql+" UNION ALL SELECT "+strings.Join(nulls, ",")+";\n")
+	if strings.Contains(msg, "clause should come after UNION ALL not before") {
+		out, msg = sqlitecli.RunErr(t, db, cliPrelude+".headers on\n"+sql+";\n")
+		if msg == "" && out == "" {
+			cut := sql
+			for _, kw := range []string{" ORDER BY ", " LIMIT "} {
+				if i := strings.Index(cut, kw); i >= 0 {
+					cut = cut[:i]
+				}
+			}
+			out, msg = sqlitecli.RunErr(t, db, cliPrelude+".headers on\n"+cut+" UNION ALL SELECT "+strings.Join(nulls, ",")+";\n")
+		}
+	}
+	if msg != "" {
+		t.Fatalf("%s: column names: %s", sql, msg)
+	}
+	return strings.Split(splitLines(out)[0], unitSep)
 }
 
 // diffQuery runs sql on sqlite3 and on this package and checks that they
@@ -536,8 +560,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT 'a' -> 'a'",
 		"SELECT CURRENT_TIME",
 		"SELECT DISTINCT a FROM p",
-		"SELECT a FROM p ORDER BY a",
-		"SELECT a FROM p LIMIT 1",
 		"SELECT a FROM p, p AS q",
 		"SELECT a FROM p GROUP BY a",
 		"SELECT * FROM pragma_table_info('p')",
