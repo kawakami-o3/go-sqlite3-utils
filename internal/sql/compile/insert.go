@@ -31,6 +31,9 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	// (sqlite3MultiValues), before anything else.
 	var mv struct{ yield, result, fill int }
 	multi := len(ins.Values) > 1
+	// sqlite3BeginWriteOperation(pParse, pSelect || pTrigger, iDb): a
+	// single-row VALUES is made pList, more rows or a SELECT stay pSelect.
+	c.multiWrite = multi || ins.Select != nil
 	// Otherwise sqlite3 makes it a UNION ALL, refused after the checks
 	// on the table.
 	unionAll := multi && !ins.ValuesCoroutine

@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/sqlite3
-          key: sqlite3-${{ runner.os }}-${{ hashFiles('scripts/build-sqlite.sh') }}
+          key: sqlite3-${{ runner.os }}-${{ hashFiles('scripts/build-sqlite.sh', 'scripts/steps.c') }}
       - name: Build sqlite3 3.54.1
         if: steps.cache-sqlite3.outputs.cache-hit != 'true'
         run: scripts/build-sqlite.sh "$HOME/sqlite3"

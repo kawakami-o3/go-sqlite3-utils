@@ -12,8 +12,8 @@ package btree
 // (Peers), and the pages the operation holds (bt.held, which hold and
 // release keep as sqlite3's fetches and releasePage do).
 
-// Peers lists the open cursors whose pages count as in use: the VDBE's
-// cursors. Each is called once per check.
+// Peers lists the open cursors whose pages count as in use: those of every
+// statement running on the connection. Each is called once per check.
 type Peers interface {
 	EachCursor(func(*Cursor))
 }
@@ -34,6 +34,10 @@ func (c *Cursor) heldPages(f func(uint32)) {
 	}
 }
 
+// HeldPages calls f with each page the cursor holds (heldPages), for the
+// pages another statement's cursors keep in sqlite3's page cache.
+func (c *Cursor) HeldPages(f func(uint32)) { c.heldPages(f) }
+
 // hold and release count a page the operation fetches and releases.
 func (b *bt) hold(pgno uint32) { b.held[pgno]++ }
 
@@ -45,9 +49,9 @@ func (b *bt) release(pgno uint32) {
 
 // refs is sqlite3PagerPageRefcount before the page is fetched again: page
 // 1's reference, the operation's, and those of the other cursors. The
-// cursor that writes is not one of them (its path is in b.held), nor are
-// other cursors on the same table, which saveAllCursors has saved, so that
-// they hold no pages.
+// cursor that writes is not one of them (its path is in b.held); the other
+// cursors on the same table hold no pages, saved by SaveAll before the
+// write.
 func (b *bt) refs(pgno uint32) int {
 	n := b.held[pgno]
 	if pgno == 1 {
@@ -55,7 +59,7 @@ func (b *bt) refs(pgno uint32) int {
 	}
 	if b.peers != nil {
 		b.peers.EachCursor(func(c *Cursor) {
-			if c == b.writer || c.root == b.root {
+			if c == b.writer {
 				return
 			}
 			c.heldPages(func(p uint32) {

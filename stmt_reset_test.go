@@ -60,7 +60,7 @@ func stepRows(s *sqlite.Stmt) ([]string, error) {
 // statement is running.
 func refusesWrite(t *testing.T, conn *sqlite.Conn) bool {
 	t.Helper()
-	err := conn.Exec("INSERT INTO w VALUES(1)")
+	err := conn.Exec("INSERT INTO w VALUES(1), (2)")
 	if err != nil && !strings.HasPrefix(err.Error(), "unsupported: writing while another statement") {
 		t.Fatalf("write: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestStepAgainSchema(t *testing.T) {
 func TestStepAgainReads(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2); CREATE TABLE w(a);")
+	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2); CREATE TABLE w(a NOT NULL);")
 	conn := openConn(t, db)
 	s := mustPrepare(t, conn, "SELECT a FROM t")
 	defer s.Close()
@@ -158,8 +158,8 @@ func TestStepAgainReads(t *testing.T) {
 func TestResetPartway(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2); CREATE TABLE w(a);")
-	want := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2); CREATE TABLE w(a); INSERT INTO w VALUES(1);")
+	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2); CREATE TABLE w(a NOT NULL);")
+	want := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2); CREATE TABLE w(a NOT NULL); INSERT INTO w VALUES(1), (2);")
 	conn := openConn(t, db)
 	s := mustPrepare(t, conn, "SELECT a FROM t")
 	defer s.Close()
@@ -214,9 +214,9 @@ func TestResetAfterError(t *testing.T) {
 func TestExplainReset(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE w(a);")
+	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); CREATE TABLE w(a NOT NULL);")
 	conn := openConn(t, db)
-	s := mustPrepare(t, conn, "EXPLAIN SELECT 1")
+	s := mustPrepare(t, conn, "EXPLAIN SELECT a FROM t")
 	defer s.Close()
 	first, err := stepRows(s)
 	if err != nil || len(first) == 0 {
@@ -244,7 +244,7 @@ func TestExplainReset(t *testing.T) {
 func TestStepClosed(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1); CREATE TABLE w(a);")
+	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1); CREATE TABLE w(a NOT NULL);")
 	conn := openConn(t, db)
 	s := mustPrepare(t, conn, "SELECT a FROM t")
 	s.Step()

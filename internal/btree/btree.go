@@ -117,10 +117,13 @@ type Cursor struct {
 	// positioned is set once the cursor has moved to a row or to EOF, from
 	// when it holds at least its root (see heldPages).
 	positioned bool
-	// After Delete: skipNext keeps the next Next from moving the leaf's
-	// index (CURSOR_SKIPNEXT); requireSeek makes it seek savedKey, the
-	// deleted rowid (CURSOR_REQUIRESEEK).
-	skipNext    bool
+	// skipNext is sqlite3's BtCursor.skipNext (CURSOR_SKIPNEXT): when
+	// positive, the next Next stays where the cursor is (after Delete,
+	// the leaf's index already names the next cell, or is past the last
+	// one); when negative, Prev stays. requireSeek (CURSOR_REQUIRESEEK) is
+	// set when the cursor's position was saved (save, Delete): it holds
+	// no pages, and seeks savedKey again before it moves or is read.
+	skipNext    int8
 	requireSeek bool
 	savedKey    int64
 }
@@ -222,7 +225,7 @@ func (c *Cursor) settle() error {
 func (c *Cursor) First() error {
 	c.stack = c.stack[:0]
 	c.eof = false
-	c.skipNext, c.requireSeek = false, false
+	c.skipNext, c.requireSeek = 0, false
 	c.positioned = true
 	if err := c.descend(c.root); err != nil {
 		return err
@@ -233,12 +236,15 @@ func (c *Cursor) First() error {
 // Next moves to the next row.
 func (c *Cursor) Next() error {
 	if c.requireSeek {
-		return c.restore()
+		if _, err := c.Restore(); err != nil {
+			return err
+		}
 	}
-	if c.skipNext {
-		c.skipNext = false
+	if c.skipNext > 0 {
+		c.skipNext = 0
 		return c.settle()
 	}
+	c.skipNext = 0
 	if c.eof {
 		return nil
 	}
@@ -259,7 +265,7 @@ func (c *Cursor) SeekGE(key int64) error {
 func (c *Cursor) moveTo(key int64) error {
 	c.stack = c.stack[:0]
 	c.eof = false
-	c.skipNext, c.requireSeek = false, false
+	c.skipNext, c.requireSeek = 0, false
 	c.positioned = true
 	pgno := c.root
 	for {
@@ -301,7 +307,7 @@ func (c *Cursor) moveTo(key int64) error {
 func (c *Cursor) Last() error {
 	c.stack = c.stack[:0]
 	c.eof = false
-	c.skipNext, c.requireSeek = false, false
+	c.skipNext, c.requireSeek = 0, false
 	c.positioned = true
 	pgno := c.root
 	for {
@@ -328,7 +334,16 @@ func (c *Cursor) Last() error {
 // Prev moves to the previous row (sqlite3BtreePrevious), or to EOF before
 // the first one. It is used by read-only scans only.
 func (c *Cursor) Prev() error {
-	if c.eof {
+	if c.requireSeek {
+		if _, err := c.Restore(); err != nil {
+			return err
+		}
+	}
+	// CURSOR_SKIPNEXT with skipNext < 0: the cursor is on the row Prev
+	// would move to.
+	skip := c.skipNext
+	c.skipNext = 0
+	if c.eof || skip < 0 {
 		return nil
 	}
 	return c.settleBack()

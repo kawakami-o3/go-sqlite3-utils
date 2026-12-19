@@ -24,6 +24,10 @@ func (c *Cursor) Delete(savePosition bool) error {
 	if err != nil {
 		return err
 	}
+	// saveAllCursors(pBt, pCur->pgnoRoot, pCur) (sqlite3BtreeDelete).
+	if err := SaveAll(c.peers, c.root, c); err != nil {
+		return err
+	}
 	b := newBtFor(c)
 	// The cursor's path, held while the cell goes and through balance.
 	pages := make([]*memPage, len(c.stack))
@@ -83,7 +87,7 @@ func (c *Cursor) Delete(savePosition bool) error {
 		// already names the next cell (skipNext 1), or is past the last
 		// cell (skipNext -1, then Next moves to the next leaf).
 		leaf.nCells--
-		c.skipNext = true
+		c.skipNext = 1
 		return nil
 	}
 	// moveToRoot; with bPreserve, CURSOR_REQUIRESEEK on the saved key.
@@ -92,17 +96,6 @@ func (c *Cursor) Delete(savePosition bool) error {
 	c.requireSeek = bPreserve == 1
 	c.savedKey = rowid
 	return nil
-}
-
-// restore is btreeRestoreCursorPosition followed by the skipNext rule of
-// sqlite3BtreeNext: the cursor moves to the first row after the deleted
-// one, and Next does not move it again.
-func (c *Cursor) restore() error {
-	c.requireSeek = false
-	if err := c.moveTo(c.savedKey); err != nil {
-		return err
-	}
-	return c.settle()
 }
 
 // clearCell is BTREE_CLEAR_CELL (79812): it parses the leaf cell at
@@ -150,6 +143,10 @@ func (b *bt) clearCell(pg *memPage, pCell int) (cellInfo, error) {
 // ClearTable deletes every row of the table B-tree rooted at root, leaving
 // the root an empty leaf (sqlite3BtreeClearTable, 83051).
 func ClearTable(p *pager.Pager, root uint32, peers Peers) error {
+	// saveAllCursors(pBt, iTable, 0) (sqlite3BtreeClearTable).
+	if err := SaveAll(peers, root, nil); err != nil {
+		return err
+	}
 	b := newBt(p)
 	b.root, b.peers = root, peers
 	return b.clearDatabasePage(root, 0)

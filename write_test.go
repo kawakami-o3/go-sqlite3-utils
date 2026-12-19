@@ -41,8 +41,18 @@ func goExplain(db, sql string) ([]string, error) {
 		if !ok {
 			return ops, nil
 		}
-		ops = append(ops, string(st.Column(1).Bytes))
+		ops = append(ops, explainOp(string(st.Column(1).Bytes), string(st.Column(7).Bytes)))
 	}
+}
+
+// explainOp is the opcode name, followed for OP_Transaction by its comment
+// usesStmtJournal=N, so that the comparison of opcodes also compares
+// whether the statement runs under a statement journal.
+func explainOp(name, comment string) string {
+	if name == "Transaction" && strings.HasPrefix(comment, "usesStmtJournal=") {
+		return name + " " + comment
+	}
+	return name
 }
 
 // goExec runs sql on this package with a new connection.
@@ -66,7 +76,11 @@ func cliExplain(t *testing.T, db, sql string) ([]string, string) {
 	for _, line := range splitLines(out) {
 		f := strings.Split(line, unitSep)
 		if len(f) >= 2 && f[0] == strconv.Itoa(len(ops)) {
-			ops = append(ops, f[1])
+			comment := ""
+			if len(f) >= 8 {
+				comment = f[7]
+			}
+			ops = append(ops, explainOp(f[1], comment))
 		}
 	}
 	return ops, ""

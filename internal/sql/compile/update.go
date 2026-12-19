@@ -133,6 +133,9 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		desire = onePassSingle
 	}
 	l := c.whereBegin(w, desire, colUsed(nil, where, nil), nCol)
+	if l.onePass != onePassSingle {
+		c.multiWrite = true // sqlite3MultiWrite (update.c 769)
+	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: regOldRowid})
 	regRec := regRowSet
 	if l.onePass == onePassOff {

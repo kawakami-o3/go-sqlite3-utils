@@ -909,6 +909,10 @@ func CreateTable(p *pager.Pager) (uint32, error) {
 // or without OPFLAG_SAVEPOSITION, as a balance makes sqlite3 seek the
 // rowid again).
 func (c *Cursor) Insert(rowid int64, payload []byte) error {
+	// saveAllCursors(pBt, pCur->pgnoRoot, pCur) (sqlite3BtreeInsert).
+	if err := SaveAll(c.peers, c.root, c); err != nil {
+		return err
+	}
 	b := newBtFor(c)
 	onRow := false
 	if c.onRow(rowid) {
@@ -1009,7 +1013,7 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 // (CURSOR_VALID with BTCF_ValidNKey). The VDBE reads the rowid of the row
 // it rewrites (OP_Rowid) before OP_Insert, which sets BTCF_ValidNKey.
 func (c *Cursor) onRow(rowid int64) bool {
-	if c.eof || c.requireSeek || c.skipNext || len(c.stack) == 0 {
+	if c.eof || c.requireSeek || c.skipNext != 0 || len(c.stack) == 0 {
 		return false
 	}
 	leaf := &c.stack[len(c.stack)-1]
@@ -1090,7 +1094,7 @@ func (c *Cursor) reseek(rowid int64) error {
 func (c *Cursor) LastRowid() (int64, bool, error) {
 	c.stack = c.stack[:0]
 	c.eof = false
-	c.skipNext, c.requireSeek = false, false
+	c.skipNext, c.requireSeek = 0, false
 	c.positioned = true
 	pgno := c.root
 	for {

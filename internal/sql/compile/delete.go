@@ -74,6 +74,9 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 			return nil, c.err
 		}
 		l := c.whereBegin(w, onePassMulti, 0, len(t.Columns))
+		if l.onePass != onePassSingle {
+			c.multiWrite = true // sqlite3MultiWrite (delete.c 532)
+		}
 		iKey := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: l.cur, P2: iKey})
 		var p5 uint16
