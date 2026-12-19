@@ -85,11 +85,10 @@ func newPager(f *os.File) (*Pager, error) {
 	if st.Size() == 0 {
 		return &Pager{f: f}, nil
 	}
+	// A file shorter than the header reads as zeros after its end
+	// (readDbPage), and is checked as such.
 	var h [headerSize]byte
-	if _, err := f.ReadAt(h[:], 0); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, ErrNotADatabase
-		}
+	if _, err := f.ReadAt(h[:], 0); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	if string(h[:16]) != string(magic) {
@@ -113,8 +112,9 @@ func newPager(f *os.File) (*Pager, error) {
 		return nil, fmt.Errorf("unsupported: text encoding %d (only UTF-8 is supported)", enc)
 	}
 	// lockBtree: the header's page count, when the version-valid-for
-	// number says it is current; otherwise the file size.
-	nPages := uint32(st.Size() / int64(pageSize))
+	// number says it is current; otherwise the file size, a last partial
+	// page counting as a page (pagerPagecount rounds up).
+	nPages := uint32((st.Size() + int64(pageSize) - 1) / int64(pageSize))
 	if n := binary.BigEndian.Uint32(h[28:32]); n != 0 && string(h[24:28]) == string(h[92:96]) {
 		if n > nPages {
 			return nil, errors.New("database disk image is malformed")
@@ -147,8 +147,11 @@ func (p *Pager) Page(pgno uint32) ([]byte, error) {
 	if d, ok := p.cache[pgno]; ok {
 		return d, nil
 	}
+	// A page past the end of the file, in part or whole, reads as zeros
+	// there (readDbPage takes SQLITE_IOERR_SHORT_READ as success, the
+	// unix VFS zeroing the rest).
 	buf := make([]byte, p.pageSize)
-	if _, err := p.f.ReadAt(buf, int64(pgno-1)*int64(p.pageSize)); err != nil {
+	if _, err := p.f.ReadAt(buf, int64(pgno-1)*int64(p.pageSize)); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	if p.writing {

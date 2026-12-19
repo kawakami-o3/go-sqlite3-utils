@@ -133,6 +133,10 @@ func OpenTable(p *pager.Pager, root uint32) (*Cursor, error) {
 
 // load reads page pgno and checks that it is a table B-tree page.
 func (c *Cursor) load(pgno uint32) (frame, error) {
+	// getAndInitPage: a page past the end of the database is corrupt.
+	if pgno == 0 || pgno > c.p.PageCount() {
+		return frame{}, corruptf("page %d of %d", pgno, c.p.PageCount())
+	}
 	page, err := c.p.Page(pgno)
 	if err != nil {
 		return frame{}, err
