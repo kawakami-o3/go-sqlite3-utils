@@ -100,6 +100,7 @@ const (
 	OpOpenPseudo
 	OpIdxInsert
 	OpIdxLE
+	OpFound
 	OpLast
 	OpPrev
 	OpSort
@@ -196,6 +197,7 @@ var opNames = [...]string{
 	OpOpenPseudo:    "OpenPseudo",
 	OpIdxInsert:     "IdxInsert",
 	OpIdxLE:         "IdxLE",
+	OpFound:         "Found",
 	OpLast:          "Last",
 	OpPrev:          "Prev",
 	OpSort:          "Sort",
@@ -449,8 +451,15 @@ func (vm *VM) step() (bool, error) {
 		case OpBlob:
 			vm.regs[op.P2] = record.BlobValue(op.P4.([]byte))
 		case OpNull:
+			// A P1 marks the NULLs MEM_Cleared: they then differ from a
+			// NULL under SQLITE_NULLEQ (the first row of an ordered
+			// DISTINCT).
+			v := null
+			if op.P1 != 0 {
+				v = clearedNull
+			}
 			for r := op.P2; r <= max(op.P2, op.P3); r++ {
-				vm.regs[r] = null
+				vm.regs[r] = v
 			}
 		case OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder:
 			vm.regs[op.P3] = arith(op.Opcode, vm.regs[op.P1], vm.regs[op.P2])

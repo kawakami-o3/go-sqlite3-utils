@@ -13,10 +13,12 @@ type Explain struct{ Stmt Stmt }
 
 // Select is `SELECT result-columns [FROM table] [WHERE expr]`.
 type Select struct {
-	Columns []ResultColumn
-	From    *TableRef // nil without FROM
-	Where   *Expr
-	OrderBy []OrderTerm
+	// Distinct is SELECT DISTINCT (SF_Distinct).
+	Distinct bool
+	Columns  []ResultColumn
+	From     *TableRef // nil without FROM
+	Where    *Expr
+	OrderBy  []OrderTerm
 	// Limit is the OpLimit node of LIMIT (Left) and OFFSET (Right, or
 	// nil), or nil.
 	Limit *Expr
@@ -250,11 +252,12 @@ func (p *parser) statement() (Stmt, error) {
 
 func (p *parser) selectStmt() (Stmt, error) {
 	p.pos++ // SELECT
-	if p.peek().Keyword("DISTINCT") {
-		return nil, fmt.Errorf("unsupported: DISTINCT")
-	}
-	p.acceptKeyword("ALL")
 	sel := &Select{}
+	if p.acceptKeyword("DISTINCT") {
+		sel.Distinct = true
+	} else {
+		p.acceptKeyword("ALL")
+	}
 	for {
 		rc, err := p.resultColumn()
 		if err != nil {

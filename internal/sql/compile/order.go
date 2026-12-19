@@ -442,7 +442,7 @@ func (c *compiler) codeOffset(iOffset, cont int) {
 // pushOntoSorter is pushOntoSorter with nOBSat 0: the ORDER BY key, the
 // sequence number of a LIMIT's index, and the nData result registers from
 // regData go into one record.
-func (c *compiler) pushOntoSorter(s *sortCtx, regData, nData, nPrefixReg, iLimit, iOffset int) {
+func (c *compiler) pushOntoSorter(s *sortCtx, regData, regOrigData, nData, nPrefixReg, iLimit, iOffset int) {
 	bSeq := 0
 	if !s.useSorter {
 		bSeq = 1
@@ -460,9 +460,14 @@ func (c *compiler) pushOntoSorter(s *sortCtx, regData, nData, nPrefixReg, iLimit
 		iLimit = iOffset + 1
 	}
 	s.labelDone = c.newLabel()
-	// sqlite3ExprCodeExprList with SQLITE_ECEL_DUP (regOrigData is 0:
-	// every term that copies a result column omitted it).
+	// sqlite3ExprCodeExprList with SQLITE_ECEL_DUP, and SQLITE_ECEL_REF
+	// when regOrigData is set (with DISTINCT: no result column was
+	// omitted, so a term that copies one copies its register).
 	for i, t := range s.terms {
+		if regOrigData > 0 && t.col > 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: regOrigData + t.col - 1, P2: regBase + i})
+			continue
+		}
 		if in := c.codeTarget(t.e, regBase+i); in != regBase+i {
 			c.copyMerged(in, regBase+i)
 		}

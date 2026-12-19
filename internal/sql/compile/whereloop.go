@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"fmt"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
@@ -51,6 +52,9 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 	loopOp, loopStart := vdbe.Opcode(0), 0
 	if c.tab != nil {
 		eq := w.firstRowid(parse.OpEq, parse.OpIs)
+		if w.rowidByEquivalence() && c.unsupported == nil {
+			c.unsupported = fmt.Errorf("unsupported: rowid constraint through a column equivalence")
+		}
 		switch {
 		case eq >= 0 && desire != onePassOff:
 			l.onePass = onePassSingle

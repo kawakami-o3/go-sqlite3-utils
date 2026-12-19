@@ -180,6 +180,18 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		c := vm.cursors[op.P1]
 		c.invalidate()
 		c.index.insert(e, op.P4.(int))
+	case OpFound:
+		// The P4 registers from P3 as a key: jump when the index holds a
+		// record equal to it (sqlite3VdbeRecordCompare, default_rc 0).
+		x := vm.cursors[op.P1].index
+		n := op.P4.(int)
+		key := vm.regs[op.P3 : op.P3+n]
+		i := sort.Search(len(x.recs), func(i int) bool {
+			return recordCompare(x.recs[i].vals, key, x.ki, n, 0) >= 0
+		})
+		if i < len(x.recs) && recordCompare(x.recs[i].vals, key, x.ki, n, 0) == 0 {
+			vm.pc = op.P2
+		}
 	case OpIdxLE:
 		// The current record against the P4 registers from P3, equal
 		// prefixes counting as smaller (default_rc -1): jump when the
