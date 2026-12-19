@@ -221,9 +221,10 @@ func TestFreelistInUse(t *testing.T) {
 	runInUseCases(t, cases)
 }
 
-// TestFreedPageReused: pages freed in a write are allocated again in the
-// same write, and are not taken for pages in use (the references are
-// released as sqlite3 releases them).
+// TestFreedPageReused: pages freed in a write are allocated again, in the
+// same operation (an UPDATE frees a row's overflow pages, then balance
+// splits the leaf) or in the next statement, and are not taken for pages
+// in use: the references are released as sqlite3 releases them.
 func TestFreedPageReused(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -232,7 +233,7 @@ func TestFreedPageReused(t *testing.T) {
 	for _, c := range []writeCase{
 		{name: "overflow freed, then balance", setup: setup,
 			stmts: []string{"UPDATE t SET a = X'" + strings.Repeat("AB", 2500) + "' WHERE rowid % 3 = 0"}},
-		{name: "leaves merged, then rows added", setup: setup,
+		{name: "rows deleted, then rows added in another statement", setup: setup,
 			stmts: []string{"DELETE FROM t WHERE rowid % 4 != 0",
 				"INSERT INTO t VALUES(" + strings.Repeat("X'"+strings.Repeat("EF", 500)+"'),(", 11) + "X'" + strings.Repeat("EF", 500) + "')"}},
 		{name: "a row replaced by a bigger one", setup: setup,
