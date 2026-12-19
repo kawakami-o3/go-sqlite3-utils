@@ -102,6 +102,9 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	// Registers: the record (also the RowSet), the old rowid, the new one
 	// when the rowid changes, then the new row.
 	const cur, iEph = 0, 1
+	// The table, then the rowset (allocated even for a one-pass loop);
+	// the cursors of IN lists follow.
+	c.nTab = iEph + 1
 	regRowSet := c.newReg()
 	regOldRowid := c.newReg()
 	regNewRowid := regOldRowid
@@ -235,5 +238,5 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if err := c.finishCoding(initAddr); err != nil {
 		return nil, err
 	}
-	return c.program(iEph + 1), nil
+	return c.program(c.nTab), nil
 }

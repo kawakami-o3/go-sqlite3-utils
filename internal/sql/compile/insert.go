@@ -134,6 +134,8 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		}
 	case multi:
 		yield, regFromSelect = mv.yield, mv.result
+		// The table opens on the cursor after those the rows used.
+		cur = c.nTab
 		nColumn = len(ins.Values[0])
 		if inOrder && nColumn == nCol {
 			regData = regFromSelect
@@ -209,6 +211,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 
 	// sqlite3OpenTableAndIndices.
 	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: nCol, Comment: t.Name})
+	c.nTab = cur + 1 // the values of one row are coded after the open
 	regRec := c.newReg()
 
 	addrCont := 0
@@ -300,7 +303,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	if c.unsupported != nil {
 		return nil, c.unsupported
 	}
-	return c.program(cur + 1), nil
+	return c.program(c.nTab), nil
 }
 
 // codeDefault is sqlite3ExprCodeFactorable of a column's DEFAULT (NULL

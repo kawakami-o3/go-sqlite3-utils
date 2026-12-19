@@ -33,6 +33,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		return nil, t.Unsupported
 	}
 	c.tab, c.tabName = t, t.Name
+	c.nTab = 1 // sqlite3SrcListAssignCursors: the table is cursor 0
 	if d.Table.Alias != "" {
 		c.tabName = d.Table.Alias
 	}
@@ -92,5 +93,5 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 	if err := c.finishCoding(initAddr); err != nil {
 		return nil, err
 	}
-	return c.program(1), nil
+	return c.program(c.nTab), nil
 }

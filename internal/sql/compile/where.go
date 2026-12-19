@@ -209,10 +209,29 @@ func seekOp(op parse.Op) bool {
 // allowedOp is allowedOp, for the operators in scope.
 func allowedOp(op parse.Op) bool {
 	switch op {
-	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull:
+	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull, parse.OpIn:
 		return true
 	}
 	return false
+}
+
+// listUsesTable is usesTable for each expression of list
+// (sqlite3WhereExprListUsage).
+func listUsesTable(list []*parse.Expr) bool {
+	for _, x := range list {
+		if usesTable(x) {
+			return true
+		}
+	}
+	return false
+}
+
+// rowidIN reports whether e is an IN of the rowid by a list that does not
+// read the table, which sqlite3 may plan as an IN loop of rowid seeks. A
+// rowid that constant propagation fixed is a constant there.
+func rowidIN(e *parse.Expr) bool {
+	l := skipCollate(e.Left)
+	return e.Op == parse.OpIn && isRowidColumn(l) && l.Fixed == nil && !listUsesTable(e.List)
 }
 
 // addVirtual adds a virtual term that only exprAnalyzeOrTerm looks at: one
@@ -267,6 +286,15 @@ restart:
 			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
 			// eOperator 0: no longer a constraint on the column.
 			t.usesTab, t.single, t.allowed, t.leftCol = false, false, false, false
+		}
+	case parse.OpIn:
+		// exprAnalyze: a column on the left makes a WO_IN term, unless the
+		// list reads the table too (opMask WO_EQUIV).
+		if skipCollate(e.Left).Op == parse.OpColumn {
+			t.leftCol, t.single = true, !(usesTable(e.Left) && listUsesTable(e.List))
+		}
+		if w.top && rowidIN(e) {
+			return fmt.Errorf("unsupported: IN on the rowid in WHERE")
 		}
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
@@ -688,6 +716,8 @@ func (w *whereClause) rowidOr(e *parse.Expr) bool {
 				}
 				found = found || isRowidColumn(l) && (!usesTable(lo) || !usesTable(hi)) ||
 					!usesTable(x.Left) && (rowidOf(lo) || rowidOf(hi))
+			case rowidIN(x):
+				found = true
 			case x.Op == parse.OpFunction:
 				// The range terms of the LIKE optimization.
 				p, _, ok := likePrefix(x)

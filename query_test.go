@@ -455,6 +455,42 @@ func TestQueries(t *testing.T) {
 		"SELECT id FROM v WHERE rowid > 2 AND id GLOB 'x*'",
 		"SELECT id FROM v WHERE id BETWEEN i AND n OR id = 7",
 		"SELECT id FROM v WHERE i BETWEEN id AND 3 OR id = 7",
+		// IN (list): compared element by element up to two elements or
+		// when the list is not constant, else through an ephemeral index.
+		"SELECT id, i IN (1, 2, 3), i NOT IN (1, 2, 3), i IN (1, 2), i NOT IN (1, 2) FROM v",
+		"SELECT id, i IN (1, NULL, 3), i NOT IN (1, NULL, 3), i IN (1, NULL), i NOT IN (NULL, 1) FROM v",
+		"SELECT id, i IN (1, n, 3), i NOT IN (n, 2, 3), i IN (id, i), nn IN (1, 2, 3), nn NOT IN (1, 2, 3) FROM v",
+		"SELECT id, t IN ('1', 'abc', 12), n IN ('12', 12, 1), r IN (1, 2.5, '12'), b IN ('12', x'01', 3), x IN (1, 'abc', 2.5) FROM v",
+		"SELECT id, c IN ('abc', 'z', 'b'), c IN ('abc', 'z'), rt IN ('a', 'b', 'z'), t COLLATE NOCASE IN ('ABC', '1', 'x'), c IN ('abc' COLLATE BINARY, 'z', 'b') FROM v",
+		"SELECT id, id IN (1, 2, 3), rowid NOT IN (2, 3, 4), +id IN (1, 2), id IN (i, 2, 3) FROM v",
+		"SELECT i IN (), i NOT IN (), i IN (1), i NOT IN (1), i IN (NULL), i IN (n) FROM v",
+		"SELECT 1 IN (1, 2, 3), 4 IN (1, 2, 3), NULL IN (1, 2, 3), NULL NOT IN (), 1 IN (NULL, 2, 3), 1 NOT IN (1, NULL, 3)",
+		"SELECT 1 IN (true), 1 IN (like('a', 'a')), 1 IN (1 + 0), 2 IN (1 COLLATE NOCASE), 'a' IN ('A' COLLATE NOCASE, 'b')",
+		"SELECT like('a', 'a') IN (), like('a', 'a') NOT IN (), (i IN (1, 2, 3)) BETWEEN 0 AND 1, CASE i IN (1, 2, 3) WHEN 1 THEN 'y' ELSE 'n' END FROM v",
+		"SELECT (1 IN (1, 2)) IN (1, 2, 3), 1 IN (1, 2) IN (0, 1), i IN (1, 2, 3) = 1 FROM v",
+		"SELECT id FROM v WHERE i IN (1, 2, 3)",
+		"SELECT id FROM v WHERE i NOT IN (1, 2, 3)",
+		"SELECT id FROM v WHERE i IN (1, 2)",
+		"SELECT id FROM v WHERE i NOT IN (1, 2)",
+		"SELECT id FROM v WHERE i IN (1, NULL, 3) IS NULL",
+		"SELECT id FROM v WHERE NOT (i IN (1, NULL, 3))",
+		"SELECT id FROM v WHERE i IN ()",
+		"SELECT id FROM v WHERE i NOT IN ()",
+		"SELECT id FROM v WHERE c IN ('abc', 'z', 'b')",
+		"SELECT id FROM v WHERE id IN (i, 2, 3)",
+		// One element is rowid = +e, a seek; a rowid fixed by constant
+		// propagation makes the IN a constant.
+		"SELECT id FROM v WHERE id IN (2)",
+		"SELECT id FROM v WHERE id = 2 AND id IN (1, 2, 3)",
+		"SELECT id FROM v WHERE id = 4 AND id NOT IN (1, 3)",
+		"SELECT id FROM v WHERE id IN (1, 2, 3) AND id = 2",
+		"SELECT id FROM v WHERE (id = 2 AND id IN (1, 2, 3)) OR i = 5",
+		"SELECT id FROM v WHERE id = 2 AND i IN (1, -5, 3)",
+		"SELECT id FROM v WHERE i IN (1, 2, 3) OR t IN ('abc', '', 'x')",
+		"SELECT id FROM v WHERE i IN (1, 2, 3) OR id = 5",
+		"SELECT id FROM v WHERE id IN (1, 2, 3) OR i = 12",
+		"SELECT id FROM v WHERE (i IN (1, 2, 3) AND r > 0) OR (t IN ('abc', 'x') AND n > 0)",
+		"SELECT id FROM v WHERE i IN (1, 2, 3) ORDER BY r",
 	}
 	diffQueries(t, db, queries)
 }
@@ -538,6 +574,18 @@ func TestQueryErrors(t *testing.T) {
 		"SELECT current_time(1)",
 		"SELECT CAST.* FROM p",
 		"SELECT raise FROM p",
+		"SELECT 1 IN (1,)",
+		"SELECT 1 IN 1",
+		"SELECT 1 IN (1",
+		"SELECT 1 IN ()",
+		"SELECT 1 NOT IN",
+		"SELECT 1 IN (zz, yy, 3)",
+		"SELECT 1 IN (zz, 2)",
+		"SELECT zz IN (yy)",
+		"SELECT a FROM p WHERE a IN (1, 2, 3 COLLATE nope)",
+		"SELECT a FROM p WHERE a COLLATE nope IN (1, 2, 3)",
+		"SELECT a COLLATE nope IN (1, 2) FROM p",
+		"SELECT 1 IN (like('a'), 2, 3)",
 	}
 	diffQueries(t, db, queries)
 }
@@ -548,7 +596,13 @@ func TestUnsupported(t *testing.T) {
 	t.Parallel()
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
-		"SELECT a FROM p WHERE a IN (1, 2)",
+		"SELECT a FROM p WHERE rowid IN (1, 2)",
+		"SELECT a FROM p WHERE rowid IN (1, 2, 3) AND a > 0",
+		"SELECT a FROM p WHERE rowid IN (1, 2) OR rowid = 5",
+		"SELECT a FROM p WHERE a IN (SELECT 1)",
+		"SELECT a FROM p WHERE a IN p",
+		"SELECT a FROM p WHERE a NOT IN main.p",
+		"SELECT a FROM p WHERE (a, b) IN ((1, 2))",
 		"SELECT (SELECT 1)",
 		"SELECT EXISTS (SELECT 1)",
 		"SELECT a FROM p WHERE rowid = 1 OR rowid = 2",
@@ -631,6 +685,9 @@ func TestLimits(t *testing.T) {
 		{func(n int) string { return "SELECT " + nest("1 IS NOT DISTINCT FROM (", "1", ")")(n) }, 415},
 		{func(n int) string { return "SELECT " + nest("1 NOT LIKE (", "1", ")")(n) }, 831},
 		{func(n int) string { return "SELECT " + nest("1 LIKE 1 ESCAPE (", "'a'", ")")(n) }, 498},
+		{func(n int) string { return "SELECT " + nest("1 IN (", "1", ",2,3)")(n) }, 830},
+		{func(n int) string { return "SELECT " + nest("1 IN (1,", "1", ")")(n) }, 498},
+		{func(n int) string { return "SELECT " + nest("1 IN (1,2,", "1", ")")(n) }, 498},
 		// Height: one more than the tallest operand.
 		{func(n int) string { return "SELECT " + strings.Repeat("1+", n) + "1" }, 999},
 		{func(n int) string { return "SELECT " + rep("- ", n) + "1" }, 999},
@@ -643,6 +700,11 @@ func TestLimits(t *testing.T) {
 		{func(n int) string { return "SELECT " + rep("- ", n) + "(- 1) COLLATE nocase" }, 997},
 		{func(n int) string { return "SELECT " + rep("- ", n) + "CAST(- 1 AS INT)" }, 997},
 		{func(n int) string { return "SELECT " + rep("- ", n) + "(1 NOT BETWEEN 1 AND - 1)" }, 996},
+		{func(n int) string { return "SELECT " + nest("1 NOT IN (", "1", ",2,3)")(n) }, 499},
+		{func(n int) string { return "SELECT " + nest("(", "1", " IN (1,2,3))")(n) }, 999},
+		{func(n int) string { return "SELECT " + rep("- ", n) + "(1 IN (1, 2, - 1))" }, 997},
+		{func(n int) string { return "SELECT " + rep("- ", n) + "(- 1 IN (1, 2, 3))" }, 997},
+		{func(n int) string { return "SELECT " + rep("- ", n) + "(1 IN ())" }, 999},
 		{func(n int) string { return "SELECT " + rep("- ", n) + "CASE WHEN 1 THEN - 1 END" }, 997},
 		{func(n int) string { return "SELECT " + rep("- ", n) + "like(1, - 1)" }, 997},
 		{func(n int) string { return "SELECT " + rep("- ", n) + "(- i) ISNULL FROM v" }, 997},
@@ -923,6 +985,18 @@ func (g *exprGen) expr(depth int) string {
 	case 9:
 		return fmt.Sprintf("(%s %s %s)", genLeaves[g.r.Intn(len(genLeaves))],
 			[]string{"LIKE", "GLOB"}[g.r.Intn(2)], []string{"'a%'", "'1%'", "'-*'", "'A_'", "'%'", "'ab'"}[g.r.Intn(6)])
+	case 10:
+		// The rowid on the left of IN would be an IN loop in WHERE, which is
+		// refused.
+		left := g.expr(depth - 1)
+		for left == "id" || strings.HasPrefix(left, "(id COLLATE") {
+			left = g.expr(depth - 1)
+		}
+		list := make([]string, g.r.Intn(5))
+		for k := range list {
+			list[k] = g.expr(depth - 1)
+		}
+		return fmt.Sprintf("(%s %sIN (%s))", left, []string{"", "NOT "}[g.r.Intn(2)], strings.Join(list, ", "))
 	}
 	return fmt.Sprintf("(%s %s %s)", g.expr(depth-1), genBinary[g.r.Intn(len(genBinary))], g.expr(depth-1))
 }

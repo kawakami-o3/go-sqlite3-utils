@@ -275,6 +275,14 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		if x.found(vm.regs[op.P3:op.P3+n], n) {
 			vm.pc = op.P2
 		}
+	case OpNotFound:
+		// The opposite of OpFound: jump when the index holds no record
+		// equal to the key.
+		x := vm.cursors[op.P1].index
+		n := op.P4.(int)
+		if !x.found(vm.regs[op.P3:op.P3+n], n) {
+			vm.pc = op.P2
+		}
 	case OpIdxLE:
 		// The current record against the P4 registers from P3, equal
 		// prefixes counting as smaller (default_rc -1): jump when the

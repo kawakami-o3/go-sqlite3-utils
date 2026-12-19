@@ -31,6 +31,7 @@ const (
 	OpIsNull
 	OpNotNull
 	OpBetween  // Left BETWEEN List[0] AND List[1]
+	OpIn       // Left IN (List...)
 	OpCase     // CASE [Left] WHEN List[0] THEN List[1] ... [ELSE List[n-1]] END
 	OpCast     // CAST(Left AS Text)
 	OpCollate  // Left COLLATE Text
@@ -586,9 +587,162 @@ func (p *parser) postfix(left *Expr) (*Expr, bool, error) {
 		}
 		return e, true, nil
 	case t.Keyword("IN"):
-		return nil, false, fmt.Errorf("unsupported: IN")
+		e, err := p.in(left, not, opEntries)
+		return e, err == nil, err
 	}
 	return nil, false, nil
+}
+
+// in parses expr in_op LP exprlist RP (parse.y), from the IN keyword.
+// The forms with a SELECT or a table on the right are refused.
+func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
+	if err := p.need(opEntries); err != nil { // expr in_op
+		return nil, err
+	}
+	p.pos++
+	if !p.peek().Is("(") {
+		if isIDLike(p.peek(), p.class(p.pos)) { // expr in_op nm dbnm
+			return nil, fmt.Errorf("unsupported: subqueries")
+		}
+		return nil, p.syntaxError()
+	}
+	if err := p.need(3); err != nil { // expr in_op LP
+		return nil, err
+	}
+	p.pos++
+	if p.peek().Keyword("SELECT") || p.peek().Keyword("VALUES") || p.peek().Keyword("WITH") {
+		return nil, fmt.Errorf("unsupported: subqueries")
+	}
+	var list []*Expr
+	if p.peek().Is(")") {
+		if err := p.need(4); err != nil { // expr in_op LP exprlist
+			return nil, err
+		}
+	} else {
+		for {
+			// The first element sits on expr in_op LP, the others on
+			// expr in_op LP nexprlist COMMA.
+			n := 3
+			if len(list) > 0 {
+				n = 5
+			}
+			x, err := p.sub(n, func() (*Expr, error) { return p.expr(precOr) })
+			if err != nil {
+				return nil, err
+			}
+			list = append(list, x)
+			if p.peek().Is(")") {
+				break
+			}
+			if !p.peek().Is(",") {
+				return nil, p.syntaxError()
+			}
+			if err := p.need(5); err != nil {
+				return nil, err
+			}
+			p.pos++
+		}
+	}
+	if err := p.need(5); err != nil { // expr in_op LP exprlist RP
+		return nil, err
+	}
+	p.pos++
+	end := p.prev().End
+	var e *Expr
+	switch {
+	case len(list) == 0:
+		// expr IN () is false, and expr NOT IN () true; the left operand
+		// stays, ANDed or ORed, if it has a function, which may be an
+		// aggregate.
+		b := &Expr{Op: OpTrueFalse, Text: "false", Flags: FlagIsFalse, Pos: left.Pos, End: end}
+		if not {
+			b.Text, b.Flags = "true", FlagIsTrue
+		}
+		e = p.node(b, false)
+		if left.hasFunc() {
+			op := OpAnd
+			if not {
+				op = OpOr
+			}
+			e = p.node(&Expr{Op: op, Left: e, Right: left, Pos: left.Pos, End: end}, true)
+		}
+		// sqlite3 builds the result in place of IN, without NOT.
+		return e, nil
+	case len(list) == 1 && list[0].Op != OpCollate && parseConst(list[0]):
+		// expr IN (constant) is expr == +constant.
+		r := p.node(&Expr{Op: OpUPlus, Left: list[0], Pos: list[0].Pos, End: list[0].End}, true)
+		e = p.node(&Expr{Op: OpEq, Left: left, Right: r, Pos: left.Pos, End: end}, true)
+	default:
+		e = p.node(&Expr{Op: OpIn, Left: left, List: list, Pos: left.Pos, End: end}, true)
+	}
+	if not {
+		e = p.node(&Expr{Op: OpNot, Left: e, Pos: left.Pos, End: end}, true)
+	}
+	return e, nil
+}
+
+// parseConst is sqlite3ExprIsConstant as the parser calls it
+// (exprNodeIsConstant with eCode 1 and pParse): no column or name, and
+// only functions sqlite3 knows as constant, like() and glob(), with
+// constant arguments. An unqualified, unquoted TRUE or FALSE it walks
+// over becomes OpTrueFalse in place (sqlite3ExprIdToTrueFalse); the walk
+// is in preorder and stops at the first node that is not constant.
+func parseConst(e *Expr) bool {
+	ok := true
+	var walk func(e *Expr) bool // false: stop
+	walk = func(e *Expr) bool {
+		if e == nil {
+			return true
+		}
+		switch e.Op {
+		case OpFunction:
+			for _, a := range e.List {
+				if !walk(a) {
+					return false
+				}
+			}
+			n := len(e.List)
+			switch FoldName(e.Text) {
+			case "like":
+				if n == 2 || n == 3 {
+					return true
+				}
+			case "glob":
+				if n == 2 {
+					return true
+				}
+			}
+			ok = false
+			return false
+		case OpID:
+			if e.Table == "" && e.Schema == "" && e.Flags&FlagQuoted == 0 {
+				switch FoldName(e.Column) {
+				case "true":
+					*e = Expr{Op: OpTrueFalse, Text: "true", Column: e.Column, Flags: FlagIsTrue, Pos: e.Pos, End: e.End, Height: e.Height}
+					return true
+				case "false":
+					*e = Expr{Op: OpTrueFalse, Text: "false", Column: e.Column, Flags: FlagIsFalse, Pos: e.Pos, End: e.End, Height: e.Height}
+					return true
+				}
+			}
+			ok = false
+			return false
+		case OpColumn:
+			ok = false
+			return false
+		}
+		if !walk(e.Left) || !walk(e.Right) {
+			return false
+		}
+		for _, x := range e.List {
+			if !walk(x) {
+				return false
+			}
+		}
+		return true
+	}
+	walk(e)
+	return ok
 }
 
 // unary parses a prefix operator or a primary expression.

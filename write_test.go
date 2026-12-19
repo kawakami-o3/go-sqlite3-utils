@@ -214,6 +214,14 @@ func TestCreateInsert(t *testing.T) {
 			"INSERT INTO t(a, b) VALUES('x', 'k')",
 			"INSERT INTO t(a, b) VALUES(2.0, 'k')",
 			"INSERT INTO t(a, b) VALUES(2.5, 'k')",
+			// The cursors of IN lists: after the table for one row, before
+			// it for several.
+			"INSERT INTO t VALUES(30, 'p' IN ('p', 'q', 'r'), 3 NOT IN (1, 2, NULL))",
+			"INSERT INTO t VALUES(31, 'p' IN ('p', 'q', 'r'), 1), (32, 'z' IN ('p', 'q', 'r'), 4 IN (4, 5, 6))",
+			"CREATE TABLE di(a, b DEFAULT (1 IN (1, 2, 3)), c DEFAULT (2 NOT IN (1, 3)))",
+			"INSERT INTO di(a) VALUES(1), (2)",
+			"INSERT INTO di(a) VALUES(3)",
+			"INSERT INTO di(a) VALUES(4)",
 			"INSERT INTO u VALUES(1, 2, 3)",
 			"INSERT INTO u(z, x) VALUES(4, 5)",
 			"INSERT INTO u(x) VALUES(-1)",

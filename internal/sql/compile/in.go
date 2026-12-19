@@ -1,0 +1,170 @@
+package compile
+
+import (
+	"fmt"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
+)
+
+// opflagTypeofArg is OPFLAG_TYPEOFARG on OP_Column: only the type of the
+// value is needed. This package reads the value all the same.
+const opflagTypeofArg = 0x80
+
+// codeIN is sqlite3ExprCodeIN for x IN (list): it jumps to destIfFalse
+// when x is not in the list and to destIfNull when the result is NULL,
+// and falls through when it is. The list is compared element by element
+// (IN_INDEX_NOOP) when it has at most two elements or is not constant;
+// otherwise it is put once in an ephemeral index (IN_INDEX_EPH).
+func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
+	if c.codedIN[e] {
+		// sqlite3 would reuse the subroutine (EP_Subrtn: OP_Gosub and
+		// OP_OpenDup); this package codes each IN node once.
+		c.fail(fmt.Errorf("unsupported: an IN list coded twice"))
+		return
+	}
+	if c.codedIN == nil {
+		c.codedIN = map[*parse.Expr]bool{}
+	}
+	c.codedIN[e] = true
+	left := e.Left
+	// VdbeNoopComment "begin IN expr": an OP_Noop in a build with EXPLAIN
+	// comments.
+	c.emit(vdbe.Op{Opcode: vdbe.OpNoop})
+	aff := affinity(left) // exprINAffinity of a list
+	noop := len(e.List) <= 2
+	for _, x := range e.List {
+		noop = noop || !exprConst(x, false) // sqlite3InRhsIsConstant
+	}
+	rRhsHasNull := 0
+	iTab := 0
+	if !noop {
+		iTab = c.nTab
+		c.nTab++
+		if destIfFalse != destIfNull {
+			rRhsHasNull = c.newReg()
+		}
+		c.codeRhsOfIN(e, iTab)
+		if rRhsHasNull != 0 {
+			// sqlite3SetHasNullFlag: the smallest entry, NULL if there is
+			// a NULL.
+			c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: rRhsHasNull})
+			a := c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: iTab})
+			c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: 0, P3: rRhsHasNull, P5: opflagTypeofArg})
+			c.jumpHere(a)
+		}
+	}
+	// The left operand, without factoring out a constant.
+	saved := c.okConstFactor
+	c.okConstFactor = false
+	rLhs := c.codeTemp(left)
+	c.okConstFactor = saved
+	coll := c.inCollation(left)
+
+	if noop {
+		labelOk := c.newLabel()
+		regCkNull := 0
+		if destIfNull != destIfFalse {
+			regCkNull = c.newReg()
+			c.emit(vdbe.Op{Opcode: vdbe.OpBitAnd, P1: rLhs, P2: rLhs, P3: regCkNull})
+		}
+		for i, x := range e.List {
+			r2 := c.codeTemp(x)
+			if regCkNull != 0 && canBeNull(x, c.tab) {
+				c.emit(vdbe.Op{Opcode: vdbe.OpBitAnd, P1: regCkNull, P2: r2, P3: regCkNull})
+			}
+			if i < len(e.List)-1 || destIfNull != destIfFalse {
+				op := vdbe.OpEq
+				if rLhs == r2 {
+					op = vdbe.OpNotNull
+				}
+				c.emit(vdbe.Op{Opcode: op, P1: rLhs, P2: labelOk, P3: r2, P4: coll, P5: uint16(aff)})
+			} else {
+				op := vdbe.OpNe
+				if rLhs == r2 {
+					op = vdbe.OpIsNull
+				}
+				c.emit(vdbe.Op{Opcode: op, P1: rLhs, P2: destIfFalse, P3: r2, P4: coll, P5: uint16(aff) | vdbe.JumpIfNull})
+			}
+		}
+		if regCkNull != 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regCkNull, P2: destIfNull})
+			c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfFalse})
+		}
+		c.resolveLabel(labelOk)
+		return
+	}
+
+	// Step 2: a NULL left operand.
+	destStep2, destStep6 := destIfFalse, 0
+	if destIfNull != destIfFalse {
+		destStep6 = c.newLabel()
+		destStep2 = destStep6
+	}
+	if canBeNull(left, c.tab) {
+		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: rLhs, P2: destStep2})
+	}
+	// Step 3: the search.
+	if destIfFalse == destIfNull {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNotFound, P1: iTab, P2: destIfFalse, P3: rLhs, P4: 1})
+		return
+	}
+	addrTruthOp := c.emit(vdbe.Op{Opcode: vdbe.OpFound, P1: iTab, P3: rLhs, P4: 1})
+	// Step 4: not found, and no NULL in the list: false.
+	if rRhsHasNull != 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNotNull, P1: rRhsHasNull, P2: destIfFalse})
+	}
+	// Step 6: NULL if the first entry compares as NULL, else false.
+	c.resolveLabel(destStep6)
+	c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: iTab, P2: destIfFalse})
+	r3 := c.newReg()
+	c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: 0, P3: r3})
+	c.emit(vdbe.Op{Opcode: vdbe.OpNe, P1: rLhs, P2: destIfFalse, P3: r3, P4: coll})
+	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfNull})
+	c.jumpHere(addrTruthOp)
+}
+
+// codeRhsOfIN is sqlite3CodeRhsOfIN for a constant list: a subroutine,
+// run once, that fills the ephemeral index iTab with the list's values
+// under the left operand's affinity and collation.
+func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int) {
+	regReturn := c.newReg()
+	iAddr := c.emit(vdbe.Op{Opcode: vdbe.OpBeginSubrtn, P2: regReturn}) + 1
+	addrOnce := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+	coll, err := lookupCollation(nnColl(c.collSeq(e.Left)))
+	if err != nil {
+		c.fail(err)
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: iTab, P2: 1,
+		P4: &vdbe.KeyInfo{NKey: 1, Colls: []vdbe.Collation{coll}, Flags: []uint8{0}}})
+	aff := affinity(e.Left)
+	switch {
+	case aff <= byte(vdbe.AffNone):
+		aff = byte(vdbe.AffBlob)
+	case aff == byte(vdbe.AffReal):
+		aff = byte(vdbe.AffNumeric)
+	}
+	r1, r2 := c.newReg(), c.newReg()
+	for _, x := range e.List {
+		c.code(x, r1)
+		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: r1, P2: 1, P3: r2, P4: string([]byte{aff})})
+		c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: iTab, P2: r2, P3: r1, P4: 1})
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: iTab})
+	c.jumpHere(addrOnce)
+	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: regReturn, P2: iAddr, P3: 1})
+}
+
+// inCollation is the collation sqlite3ExprCodeIN compares with: the left
+// operand's (sqlite3ExprCollSeq), none meaning BINARY.
+func (c *compiler) inCollation(left *parse.Expr) vdbe.Collation {
+	k := c.collSeq(left)
+	if k.name == "" {
+		return nil
+	}
+	coll, err := lookupCollation(k.name)
+	if err != nil {
+		c.fail(err)
+	}
+	return coll
+}
