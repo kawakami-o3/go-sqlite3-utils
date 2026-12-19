@@ -41,44 +41,6 @@ func sameAsOrderBy(cols []parse.ResultColumn, terms []orderTerm) bool {
 	return true
 }
 
-// distinctKind is the WHERE_DISTINCT_* value sqlite3WhereBegin leaves for
-// a DISTINCT over the result columns dterms, with nOrderBy ORDER BY terms.
-func (c *compiler) distinctKind(w *whereClause, dterms []orderTerm, nOrderBy int) int {
-	if nOrderBy >= bms {
-		// An ORDER BY too long to optimize clears WHERE_WANT_DISTINCT.
-		return distinctUnordered
-	}
-	if c.tab == nil {
-		// No FROM: the one row is distinct. Without an ORDER BY the
-		// result columns are passed as one (WHERE_DISTINCTBY), and the
-		// plan without loops is ordered (isOrdered = nOrderBy), which
-		// replaces UNIQUE with ORDERED.
-		if nOrderBy > 0 {
-			return distinctUnique
-		}
-		return distinctOrdered
-	}
-	// isDistinctRedundant: the rowid among the result columns. (A UNIQUE
-	// index the query might use is refused by checkIndexes.)
-	for _, t := range dterms {
-		if x := skipCollate(t.e); x.Op == parse.OpColumn && x.ColIdx < 0 {
-			return distinctUnique
-		}
-	}
-	// whereShortCut: an equality on the rowid.
-	if w.firstRowid(parse.OpEq, parse.OpIs) >= 0 {
-		return distinctUnique
-	}
-	// wherePathSatisfiesOrderBy with the result columns as the ORDER BY
-	// (WHERE_DISTINCTBY): with one table and no index, the columns fixed by
-	// WHERE equalities. The rowid, which may match any term under
-	// DISTINCTBY, is not among them here.
-	if n, _ := c.satisfiesOrderBy(w, dterms); n == len(dterms) {
-		return distinctOrdered
-	}
-	return distinctUnordered
-}
-
 // codeDistinct is codeDistinct followed by fixDistinctOpenEph: the code
 // that jumps to repeat when the n result registers from reg hold a row
 // already seen, and the matching change to the DISTINCT index's

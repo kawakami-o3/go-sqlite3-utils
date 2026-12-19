@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
@@ -13,8 +12,7 @@ import (
 // WHERE handling for one table follows sqlite3's where.c / whereexpr.c /
 // wherecode.c: the clause is split into AND terms, each term is analyzed
 // (operands commuted so that a column is on the left, virtual terms added
-// for BETWEEN), and the rowid terms choose between a rowid lookup, a rowid
-// range and a full scan.
+// for BETWEEN), and plan.go chooses the loop from the rowid terms.
 
 // term is a WhereTerm.
 type term struct {
@@ -37,6 +35,17 @@ type term struct {
 
 	likeOpt bool // TERM_LIKEOPT: a range term of the LIKE optimization
 	like    bool // TERM_LIKE: a LIKE (not GLOB) that has such terms
+
+	// rowidIN marks x IN (list) with the rowid as x: a WO_IN term the
+	// rowid loop may use.
+	rowidIN bool
+	// orWc is the OR clause of an OR term (u.pOrInfo->wc), and indexable
+	// whether every alternative offers a table constraint (WO_OR).
+	orWc      *whereClause
+	indexable bool
+	// andWc is the AND clause of an alternative of an OR clause that is
+	// not a single comparison (WO_AND, u.pAndInfo->wc).
+	andWc *whereClause
 }
 
 // whereClause is a WhereClause: the top-level AND clause (top), an OR
@@ -46,8 +55,9 @@ type whereClause struct {
 	terms []term
 	top   bool
 	or    bool
-	// rev runs the loop backwards (revMask), to satisfy an ORDER BY.
-	rev bool
+	// outer is pOuter: the clause the OR term of this AND clause is in,
+	// whose terms whereScanNext also visits.
+	outer *whereClause
 }
 
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
@@ -198,14 +208,6 @@ func (w *whereClause) commute(e *parse.Expr) {
 	}
 }
 
-func seekOp(op parse.Op) bool {
-	switch op {
-	case parse.OpEq, parse.OpIs, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
-		return true
-	}
-	return false
-}
-
 // allowedOp is allowedOp, for the operators in scope.
 func allowedOp(op parse.Op) bool {
 	switch op {
@@ -235,8 +237,7 @@ func rowidIN(e *parse.Expr) bool {
 }
 
 // addVirtual adds a virtual term that only exprAnalyzeOrTerm looks at: one
-// sqlite3 would use only with an index (the x>NULL term of x IS NOT NULL,
-// the IN term of an OR).
+// sqlite3 would use only with an index (the x>NULL term of x IS NOT NULL).
 func (w *whereClause) addVirtual(parent int, leftCol bool) {
 	w.terms = append(w.terms, term{virtual: true, parent: parent, allowed: true, leftCol: leftCol, single: leftCol})
 }
@@ -248,6 +249,7 @@ restart:
 	e := t.e
 	t.usesTab = usesTable(e)
 	t.leftCol, t.allowed, t.single, t.eq = false, allowedOp(e.Op), false, false
+	t.rowidIN, t.orWc, t.indexable = false, nil, false
 	switch e.Op {
 	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull:
 		left, right := skipCollate(e.Left), skipCollate(e.Right)
@@ -293,9 +295,7 @@ restart:
 		if skipCollate(e.Left).Op == parse.OpColumn {
 			t.leftCol, t.single = true, !(usesTable(e.Left) && listUsesTable(e.List))
 		}
-		if w.top && rowidIN(e) {
-			return fmt.Errorf("unsupported: IN on the rowid in WHERE")
-		}
+		t.rowidIN = rowidIN(e)
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
 			w.terms[i].nChild++
@@ -325,9 +325,6 @@ restart:
 			t.e = skipCollate(alt)
 			goto restart
 		}
-		if w.top && w.rowidOr(e) {
-			return fmt.Errorf("unsupported: OR of rowid constraints")
-		}
 		if err := w.orTerm(i); err != nil {
 			return err
 		}
@@ -354,7 +351,7 @@ func (w *whereClause) analyzeAll() error {
 // alternative that offers no table constraint; the alternatives after it
 // are left as written.
 func (w *whereClause) orTerm(i int) error {
-	orWc := &whereClause{c: w.c, or: true}
+	orWc := &whereClause{c: w.c, or: true, outer: w}
 	orWc.split(w.terms[i].e)
 	if err := orWc.analyzeAll(); err != nil {
 		return err
@@ -372,16 +369,18 @@ func (w *whereClause) orTerm(i int) error {
 		switch {
 		case !ot.single:
 			chngToIN = false
-			andWc := &whereClause{c: w.c}
-			if ot.virtual {
-				// A virtual term of an OR clause is the commuted copy of a
-				// comparison of two columns; its analysis has no effect on
-				// the tree, and its left side is a column.
-				continue
-			}
+			andWc := &whereClause{c: w.c, outer: w}
 			andWc.split(ot.e)
 			if err := andWc.analyzeAll(); err != nil {
 				return err
+			}
+			orWc.terms[k].andWc = andWc
+			if ot.virtual {
+				// A virtual term of an OR clause is the commuted copy of a
+				// comparison of two columns, whose left side is a column:
+				// its analysis has no effect on the tree, and it leaves
+				// the mask as it is.
+				continue
 			}
 			subterms[k] = andWc.terms
 			b := false
@@ -407,9 +406,13 @@ func (w *whereClause) orTerm(i int) error {
 			}
 		}
 	}
-	if chngToIN && w.orToIN(orWc) {
-		w.terms[i].nChild++
-		w.addVirtual(i, true)
+	w.terms[i].orWc, w.terms[i].indexable = orWc, indexable
+	if chngToIN {
+		if in := w.orToIN(orWc); in != nil {
+			if err := w.analyze(w.add(in, i)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -459,13 +462,16 @@ func (w *whereClause) combineDisjuncts(one, two term) error {
 	return w.analyze(w.add(ne, -1))
 }
 
-// orToIN reports whether exprAnalyzeOrTerm turns the OR clause, whose
-// alternatives are all column = value, into an IN term: the same column on
-// the left of every alternative, the affinities agreeing, and the same
-// collating sequence for every comparison.
-func (w *whereClause) orToIN(orWc *whereClause) bool {
+// orToIN is the IN term exprAnalyzeOrTerm makes of the OR clause, whose
+// alternatives are all column = value, or nil: the same column on the left
+// of every alternative, the affinities agreeing, and the same collating
+// sequence for every comparison. The list holds copies of the right sides
+// in order; the left side is a copy of the first, under a COLLATE when its
+// own collation is not the comparison's.
+func (w *whereClause) orToIN(orWc *whereClause) *parse.Expr {
 	var first *parse.Expr
 	var coll collation
+	var list []*parse.Expr
 	for _, ot := range orWc.terms {
 		if ot.virtual {
 			continue
@@ -473,19 +479,27 @@ func (w *whereClause) orToIN(orWc *whereClause) bool {
 		e := ot.e
 		l := skipCollate(e.Left)
 		if first != nil && skipCollate(first.Left).ColIdx != l.ColIdx {
-			return false
+			return nil
 		}
 		if ar := affinity(e.Right); ar != 0 && ar != affinity(e.Left) {
-			return false
+			return nil
 		}
 		k := w.c.compareCollSeq(e)
 		if first == nil {
 			first, coll = e, k
 		} else if !parse.EqualName(k.name, coll.name) {
-			return false
+			return nil
 		}
+		list = append(list, e.Right.Copy())
 	}
-	return first != nil
+	if first == nil {
+		return nil
+	}
+	left := first.Left.Copy()
+	if coll.name != "" && !parse.EqualName(w.c.collSeq(left).name, coll.name) {
+		left = &parse.Expr{Op: parse.OpCollate, Text: coll.name, Left: left, Pos: left.Pos, End: left.End}
+	}
+	return &parse.Expr{Op: parse.OpIn, Left: left, List: list, Pos: first.Pos, End: first.End}
 }
 
 // compareCollSeq is sqlite3ExprCompareCollSeq.
@@ -677,64 +691,6 @@ func cstring(s string) string {
 	return s
 }
 
-// rowidOr reports whether every alternative of the OR term e has a rowid
-// constraint, in which case sqlite3 would search rowids per alternative
-// (exprAnalyzeOrTerm / whereLoopAddOr), which is not implemented.
-func (w *whereClause) rowidOr(e *parse.Expr) bool {
-	var alts []*parse.Expr
-	var splitOr func(e *parse.Expr)
-	splitOr = func(e *parse.Expr) {
-		if p := skipCollate(e); p.Op == parse.OpOr {
-			splitOr(p.Left)
-			splitOr(p.Right)
-			return
-		}
-		alts = append(alts, e)
-	}
-	splitOr(e)
-	for _, a := range alts {
-		sub := &whereClause{c: w.c}
-		sub.split(a)
-		found := false
-		for _, t := range sub.terms {
-			x := skipCollate(t.e)
-			switch {
-			case x.Op == parse.OpOr:
-				// A nested OR becomes an IN term or is searched OR by OR
-				// within this alternative (whereLoopAddOr recurses). sqlite3
-				// does so only while the alternative stays indexable; this
-				// refuses more.
-				found = found || w.rowidOr(x)
-			case x.Op == parse.OpBetween:
-				// Its terms left >= lo and left <= hi, either of which
-				// bounds the rowid: a constant bound of the rowid, or the
-				// rowid as a bound of a constant.
-				l, lo, hi := skipCollate(x.Left), x.List[0], x.List[1]
-				rowidOf := func(b *parse.Expr) bool {
-					b = skipCollate(b)
-					return isRowidColumn(b) && b.Fixed == nil
-				}
-				found = found || isRowidColumn(l) && (!usesTable(lo) || !usesTable(hi)) ||
-					!usesTable(x.Left) && (rowidOf(lo) || rowidOf(hi))
-			case rowidIN(x):
-				found = true
-			case x.Op == parse.OpFunction:
-				// The range terms of the LIKE optimization.
-				p, _, ok := likePrefix(x)
-				found = found || ok && p != "" && isRowidColumn(skipCollate(x.List[1]))
-			case seekOp(x.Op):
-				l, r := skipCollate(x.Left), skipCollate(x.Right)
-				found = found || isRowidColumn(l) && !usesTable(x.Right) ||
-					isRowidColumn(r) && r.Fixed == nil && !usesTable(x.Left)
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
 // disable is disableTerm. A LIKE reached through its range terms gets
 // TERM_LIKECOND instead of TERM_CODED, and outside an index loop that
 // still codes it: the range holds strings and BLOBs alike, which the LIKE
@@ -757,43 +713,6 @@ func (w *whereClause) disable(i int) {
 	}
 }
 
-// rowidRange chooses the rowid range as whereLoopAddBtreeIndex does on the
-// rowid: each lower bound in term order is a loop, then that bound with
-// each upper bound in term order, then each upper bound alone; a loop with
-// two bounds costs less than one with one, and of equal loops the first
-// stays. A LIKE range term is used only as the pair of its two terms.
-// btm or top is -1 when the range has no such bound; both are -1 when no
-// term bounds the rowid.
-func (w *whereClause) rowidRange() (btm, top int) {
-	one := [2]int{-1, -1}
-	isBtm := func(op parse.Op) bool { return op == parse.OpGt || op == parse.OpGe }
-	isTop := func(op parse.Op) bool { return op == parse.OpLt || op == parse.OpLe }
-	for i, t := range w.terms {
-		if !t.isRowidC {
-			continue
-		}
-		switch {
-		case isBtm(t.rowidOp):
-			if t.likeOpt {
-				return i, i + 1
-			}
-			if one[0] < 0 && one[1] < 0 {
-				one = [2]int{i, -1}
-			}
-			for j, u := range w.terms {
-				if u.isRowidC && isTop(u.rowidOp) && !u.likeOpt {
-					return i, j
-				}
-			}
-		case isTop(t.rowidOp):
-			if !t.likeOpt && one[0] < 0 && one[1] < 0 {
-				one = [2]int{-1, i}
-			}
-		}
-	}
-	return one[0], one[1]
-}
-
 // rowidByEquivalence reports whether sqlite3 might constrain the rowid
 // through a column equivalence (i = id): whereScanNext follows WO_EQUIV
 // terms, so an = or IS (whereShortCut), a range, or an OR on a column
@@ -802,7 +721,7 @@ func (w *whereClause) rowidRange() (btm, top int) {
 // is refused (some of them sqlite3 would not use: a refusal, not a wrong
 // plan).
 func (w *whereClause) rowidByEquivalence() bool {
-	if w.or || w.c.tab == nil || w.firstRowid(parse.OpEq, parse.OpIs) >= 0 {
+	if w.or || w.c.tab == nil || w.shortCut() >= 0 {
 		return false
 	}
 	// An equivalence inside an OR alternative ((i = id AND i = 3) OR
@@ -882,20 +801,4 @@ func (w *whereClause) rowidByEquivalence() bool {
 		}
 	}
 	return false
-}
-
-// firstRowid returns the first term usable as a rowid constraint with one
-// of ops, or -1.
-func (w *whereClause) firstRowid(ops ...parse.Op) int {
-	for i, t := range w.terms {
-		if !t.isRowidC {
-			continue
-		}
-		for _, op := range ops {
-			if t.rowidOp == op {
-				return i
-			}
-		}
-	}
-	return -1
 }

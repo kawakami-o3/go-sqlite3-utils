@@ -74,7 +74,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if c.err != nil {
 			return nil, c.err
 		}
-		l := c.whereBegin(w, onePassMulti, 0, len(t.Columns))
+		l := c.whereBegin(w, c.plan(w, planReq{}), onePassMulti, 0, len(t.Columns))
 		if l.onePass != onePassSingle {
 			c.multiWrite = true // sqlite3MultiWrite (delete.c 532)
 		}

@@ -44,6 +44,11 @@ func TestDelete(t *testing.T) {
 			stmts: []string{"DELETE FROM t WHERE a % 3 = 0", "DELETE FROM t WHERE b LIKE '%7'", reuse}},
 		{name: "IN list", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"DELETE FROM t WHERE a % 7 IN (1, 2, 3)", "DELETE FROM t WHERE a % 5 NOT IN (0, 1)", "DELETE FROM t WHERE a IN (a + 1, 2)", "DELETE FROM t WHERE a IN (5)", reuse}},
+		// A rowid IN loop, also for ORed equalities; DELETE does not
+		// propagate constants, so the rowid equality comes first.
+		{name: "rowid IN", setup: tableSetup(1024, 2000, "i", sizes),
+			stmts: []string{"DELETE FROM t WHERE a IN (1, 2, 7, 1999, 5000)", "DELETE FROM t WHERE rowid IN (10, 20, 30) AND b > 0",
+				"DELETE FROM t WHERE a = 40 AND a IN (40, 41)", "DELETE FROM t WHERE a = 100 OR a = 200 OR a = 300", reuse}},
 		{name: "all by WHERE", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"DELETE FROM t WHERE 1", reuse}},
 		{name: "shrink", setup: tableSetup(1024, 3000, "i", "100 + i % 50"),
@@ -104,11 +109,8 @@ func TestDeleteRefused(t *testing.T) {
 		"CREATE TABLE ix(a, b); CREATE INDEX ixa ON ix(a); INSERT INTO ix VALUES(1, 2);"+
 		"CREATE TABLE tr(a); CREATE TRIGGER trg AFTER INSERT ON tr BEGIN SELECT 1; END;")
 	for _, c := range []struct{ sql, want string }{
-		{"DELETE FROM t WHERE a IN (1, 2)", "IN on the rowid"},
-		{"DELETE FROM t WHERE rowid IN (1, 2, 3) AND b > 0", "IN on the rowid"},
-		// DELETE does not propagate constants: the rowid is not fixed.
-		{"DELETE FROM t WHERE a = 2 AND a IN (1, 2, 3)", "IN on the rowid"},
-		{"DELETE FROM t WHERE a = 1 OR a = 2", ""},
+		{"DELETE FROM t WHERE a = 1 OR a = 2 OR a = 3 OR a = 4 OR a = 5 OR a = 6 OR a = 7 OR a = 8 OR a = 9 OR a = 10 OR a = 11", "OR of rowid"},
+		{"DELETE FROM t WHERE a < 3 OR a > 40", "OR of rowid"},
 		{"DELETE FROM t WHERE a = (SELECT 1)", ""},
 		{"DELETE FROM t RETURNING a", "RETURNING"},
 		{"DELETE FROM t INDEXED BY x", "INDEXED BY"},

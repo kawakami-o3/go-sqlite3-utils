@@ -232,6 +232,13 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		return nil, propErr
 	}
 
+	// The plan, which decides the code below without coding any.
+	req := planReq{orderBy: terms, limit: s.Limit, nCols: len(cols)}
+	if distinct {
+		req.distinct = dterms
+	}
+	pl := c.plan(w, req)
+
 	// The sorting index (tag-select-0600), the LIMIT counters, and the
 	// sorter in place of the index without a LIMIT.
 	var sort *sortCtx
@@ -257,12 +264,12 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		dist = &distinctCtx{cursor: c.nTab}
 		c.nTab++
 		dist.addr = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: dist.cursor, P4: dki, P5: btreeUnordered})
-		dist.kind = c.distinctKind(w, dterms, len(terms))
+		dist.kind = pl.distinct
 	}
 
-	nOBSat, rev := 0, false
+	nOBSat := 0
 	if sort != nil {
-		nOBSat, rev = c.satisfiesOrderBy(w, terms)
+		nOBSat = pl.nOBSat
 		if nOBSat == len(terms) {
 			// sqlite3VdbeChangeToNoop keeps P1 to P3.
 			op := &c.ops[sort.addrIndex]
@@ -270,8 +277,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 			sort = nil
 		}
 	}
-	w.rev = rev
-	l := c.whereBegin(w, onePassOff, nColUsed, 0)
+	l := c.whereBegin(w, pl, onePassOff, nColUsed, 0)
 
 	// selectInnerLoop.
 	if sort == nil && dist == nil {

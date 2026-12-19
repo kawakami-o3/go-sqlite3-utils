@@ -337,65 +337,6 @@ func (w *whereClause) isEquivalence(i int) bool {
 	return parse.EqualName(nnColl(w.c.collSeq(e.Left)), nnColl(w.c.collSeq(e.Right)))
 }
 
-// satisfiesOrderBy is nOBSat as sqlite3WhereBegin leaves it for the loop
-// whereBegin codes, and whether the loop runs backwards (revMask).
-func (c *compiler) satisfiesOrderBy(w *whereClause, terms []orderTerm) (int, bool) {
-	n := len(terms)
-	if n >= bms {
-		return 0, false
-	}
-	if c.tab == nil || w.firstRowid(parse.OpEq, parse.OpIs) >= 0 {
-		return n, false
-	}
-	sat := make([]bool, n)
-	for i, t := range terms {
-		x := skipCollate(t.e)
-		if x.Op != parse.OpColumn {
-			continue
-		}
-		wt := w.eqTerm(x.ColIdx)
-		if wt == nil {
-			continue
-		}
-		if (wt.e.Op == parse.OpEq || wt.e.Op == parse.OpIs) && x.ColIdx >= 0 {
-			k2 := c.compareCollSeq(wt.e)
-			if k2.name == "" || !parse.EqualName(nnColl(c.collSeq(t.e)), k2.name) {
-				continue
-			}
-			if aff := affinity(wt.e.Right); aff != 0 && aff != affinity(wt.e.Left) {
-				continue
-			}
-		}
-		sat[i] = true
-	}
-	rev := false
-	for i, t := range terms {
-		if sat[i] {
-			continue
-		}
-		// Only the first term not yet satisfied can match the rowid.
-		if x := skipCollate(t.e); x.Op == parse.OpColumn && x.ColIdx < 0 {
-			rev = t.flags&vdbe.OrderDesc != 0
-			// The rowid orders the rows: the terms that read only the
-			// table or nothing are satisfied too.
-			for j, u := range terms {
-				if usesTable(u.e) || exprConst(u.e, false) {
-					sat[j] = true
-				}
-			}
-		}
-		break
-	}
-	k := 0
-	for k < n && sat[k] {
-		k++
-	}
-	if k < n {
-		rev = false
-	}
-	return k, rev
-}
-
 // sortCtx is SortCtx.
 type sortCtx struct {
 	terms     []orderTerm
