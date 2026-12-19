@@ -498,8 +498,9 @@ func TestStaleSchema(t *testing.T) {
 	if _, err := s2.Step(); errString(err) != "table a already exists" {
 		t.Errorf("second CREATE: err = %v", err)
 	}
-	// sqlite3 resets the statement and runs it again; this package refuses.
-	if _, err := s2.Step(); !strings.HasPrefix(errString(err), "unsupported:") {
+	// Stepped again, it is reset and compiled again, and fails the same way
+	// (sqlite3_step's automatic reset, then sqlite3Reprepare).
+	if _, err := s2.Step(); errString(err) != "table a already exists" {
 		t.Errorf("second CREATE, stepped again: err = %v", err)
 	}
 	s2.Close()
