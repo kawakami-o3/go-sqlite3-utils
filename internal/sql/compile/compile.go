@@ -76,7 +76,11 @@ func (c *compiler) finishCoding(initAddr int) error {
 		c.code(k.e, k.reg)
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
-	return c.err
+	if c.err != nil {
+		return c.err
+	}
+	// A refusal found while coding comes after the errors.
+	return c.unsupported
 }
 
 // selectBody codes a SELECT from after Init to the end of its loop and
@@ -156,7 +160,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 			return nil, err
 		}
 	}
-	if err := c.checkIndexes(cols, where, terms); err != nil {
+	if err := c.checkIndexes(cols, where, terms, s.Distinct); err != nil {
 		return nil, err
 	}
 	nColUsed := colUsed(cols, where, terms)
@@ -164,15 +168,33 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		c.propagateConstants(where)
 	}
 
-	// Constant propagation, the sorter's KeyInfo, then WHERE analysis:
-	// each one's error replaces those before it (sqlite3ErrorMsg
-	// overwrites).
+	// A DISTINCT whose result columns are the ORDER BY terms becomes a
+	// GROUP BY (tag-select-0500), which is not implemented.
+	distinct := s.Distinct
+	groupBy := distinct && sameAsOrderBy(cols, terms)
+	if groupBy {
+		distinct = false
+	}
+
+	// Constant propagation, the sorter's KeyInfo, the DISTINCT index's
+	// KeyInfo, then WHERE analysis: each one's error replaces those before
+	// it (sqlite3ErrorMsg overwrites).
 	propErr := c.err
 	c.err = nil
-	var ki *vdbe.KeyInfo
-	var kiErr error
+	var ki, dki *vdbe.KeyInfo
+	var kiErr, dkiErr error
 	if terms != nil {
 		ki, kiErr = c.keyInfo(terms)
+	}
+	// The DISTINCT index's KeyInfo, or after the rewrite the GROUP BY's,
+	// built from the result columns after the ORDER BY's (select.c), so a
+	// collation spelled differently there is the one reported.
+	var dterms []orderTerm
+	if s.Distinct {
+		for _, rc := range cols {
+			dterms = append(dterms, orderTerm{e: rc.Expr})
+		}
+		dki, dkiErr = c.keyInfo(dterms)
 	}
 	w := &whereClause{c: c, top: true}
 	if where != nil {
@@ -183,6 +205,9 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	}
 	if c.err != nil {
 		return nil, c.err
+	}
+	if dkiErr != nil {
+		return nil, dkiErr
 	}
 	if kiErr != nil {
 		return nil, kiErr
@@ -210,6 +235,15 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		sort.useSorter = true
 	}
 
+	// The DISTINCT index (tag-select-0680).
+	var dist *distinctCtx
+	if distinct {
+		dist = &distinctCtx{cursor: c.nTab}
+		c.nTab++
+		dist.addr = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: dist.cursor, P4: dki, P5: btreeUnordered})
+		dist.kind = c.distinctKind(w, dterms, len(terms))
+	}
+
 	nOBSat, rev := 0, false
 	if sort != nil {
 		nOBSat, rev = c.satisfiesOrderBy(w, terms)
@@ -224,7 +258,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	l := c.whereBegin(w, onePassOff, nColUsed, 0)
 
 	// selectInnerLoop.
-	if sort == nil {
+	if sort == nil && dist == nil {
 		c.codeOffset(iOffset, l.cont)
 	}
 	base := dest
@@ -240,10 +274,10 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		base = c.nMem + 1
 		c.nMem += len(cols)
 	}
-	// With a sort, a result column that an ORDER BY term copies is not
-	// loaded (SQLITE_ECEL_OMITREF): the sorter key holds it.
+	// With a sort and no DISTINCT, a result column that an ORDER BY term
+	// copies is not loaded (SQLITE_ECEL_OMITREF): the sorter key holds it.
 	obCol := make([]int, len(cols))
-	if sort != nil {
+	if sort != nil && dist == nil {
 		for i, t := range terms {
 			if t.col > 0 {
 				obCol[t.col-1] = i + 1
@@ -272,14 +306,24 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 			k++
 		}
 	}
-	if sort != nil && iLimit != 0 && nPrefixReg > 0 {
+	if sort != nil && dist == nil && iLimit != 0 && nPrefixReg > 0 {
 		sort.deferred = loadRow
 	} else {
 		loadRow()
 	}
+	regOrig := 0
+	if dist != nil {
+		c.codeDistinct(dist, l.cont, cols, base)
+		if sort == nil {
+			c.codeOffset(iOffset, l.cont)
+		}
+		// No result column is omitted: the ORDER BY terms that copy one
+		// copy its register (SQLITE_ECEL_REF).
+		regOrig = base
+	}
 	switch {
 	case sort != nil:
-		c.pushOntoSorter(sort, base, nData, nPrefixReg, iLimit, iOffset)
+		c.pushOntoSorter(sort, base, regOrig, nData, nPrefixReg, iLimit, iOffset)
 	case yield != 0:
 		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
 	default:
@@ -300,6 +344,9 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		// implemented. The caller refuses the statement past the errors
 		// sqlite3 reports while coding it (an INSERT's value count too).
 		c.unsupported = fmt.Errorf("unsupported: ORDER BY partly satisfied by WHERE equalities")
+	}
+	if groupBy {
+		c.unsupported = fmt.Errorf("unsupported: DISTINCT with ORDER BY of the same terms (GROUP BY)")
 	}
 	return names, c.err
 }
@@ -340,7 +387,7 @@ func colUsed(cols []parse.ResultColumn, where *parse.Expr, terms []orderTerm) in
 // (a skip-scan over the columns before it). Index plans come with the index feature; until
 // then, refusing whenever an index could be chosen keeps every accepted
 // query on the table-scan plan sqlite3 also uses.
-func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr, terms []orderTerm) error {
+func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr, terms []orderTerm, distinct bool) error {
 	if c.tab == nil || len(c.tab.Indexes) == 0 {
 		return nil
 	}
@@ -381,6 +428,16 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr, te
 		walk(t.e, false)
 		if x := skipCollate(t.e); x.Op == parse.OpColumn && x.ColIdx >= 0 {
 			orderCols[parse.FoldName(c.tab.Columns[x.ColIdx].Name)] = true
+		}
+	}
+	// With DISTINCT, the result columns too: a UNIQUE index over them makes
+	// the DISTINCT redundant (isDistinctRedundant), and an index on one may
+	// be scanned in order for it (WHERE_DISTINCTBY).
+	if distinct {
+		for _, rc := range cols {
+			if x := skipCollate(rc.Expr); x.Op == parse.OpColumn && x.ColIdx >= 0 {
+				orderCols[parse.FoldName(c.tab.Columns[x.ColIdx].Name)] = true
+			}
 		}
 	}
 	for _, ix := range c.tab.Indexes {
@@ -424,7 +481,7 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpYield, vdbe.OpInitCoroutine, vdbe.OpNotExists, vdbe.OpMustBeInt,
 		vdbe.OpSorterSort, vdbe.OpSorterNext, vdbe.OpSort, vdbe.OpLast, vdbe.OpPrev,
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
-		vdbe.OpSeekLT, vdbe.OpSeekLE:
+		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound:
 		return true
 	}
 	return false

@@ -240,7 +240,12 @@ restart:
 		if leftCol {
 			t.leftCol, t.single, t.eq = true, opAll, opAll && e.Op == parse.OpEq
 			if left.ColIdx < 0 && e.Op != parse.OpIsNull {
-				t.rowidOp, t.isRowidC = e.Op, !usesTable(e.Right)
+				// whereScanNext skips an = or IS whose right side is the
+				// rowid itself, even one constant propagation fixed
+				// (rowid = rowid AND rowid = 1).
+				self := (e.Op == parse.OpEq || e.Op == parse.OpIs) && e.Right != nil &&
+					e.Right.Op == parse.OpColumn && e.Right.ColIdx < 0
+				t.rowidOp, t.isRowidC = e.Op, !usesTable(e.Right) && !self
 			}
 		}
 		if right != nil && right.Op == parse.OpColumn && right.Fixed == nil {
@@ -260,7 +265,8 @@ restart:
 			}
 		} else if e.Op == parse.OpIsNull && !canBeNull(left, w.c.tab) {
 			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
-			t.usesTab, t.single, t.allowed = false, false, false
+			// eOperator 0: no longer a constraint on the column.
+			t.usesTab, t.single, t.allowed, t.leftCol = false, false, false, false
 		}
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
@@ -756,6 +762,96 @@ func (w *whereClause) rowidRange() (btm, top int) {
 		}
 	}
 	return one[0], one[1]
+}
+
+// rowidByEquivalence reports whether sqlite3 might constrain the rowid
+// through a column equivalence (i = id): whereScanNext follows WO_EQUIV
+// terms, so an = or IS (whereShortCut), a range, or an OR on a column
+// equivalent to the rowid may become a rowid seek or range there, which
+// is not implemented. Without a direct rowid equality, any such constraint
+// is refused (some of them sqlite3 would not use: a refusal, not a wrong
+// plan).
+func (w *whereClause) rowidByEquivalence() bool {
+	if w.or || w.c.tab == nil || w.firstRowid(parse.OpEq, parse.OpIs) >= 0 {
+		return false
+	}
+	// An equivalence inside an OR alternative ((i = id AND i = 3) OR
+	// id = 5): the alternative's terms are scanned with it too.
+	// Only within an AND alternative: alone, the comparison constrains
+	// nothing else.
+	var rowidEquiv func(e *parse.Expr, inAnd bool) bool
+	rowidEquiv = func(e *parse.Expr, inAnd bool) bool {
+		if e == nil {
+			return false
+		}
+		if inAnd && (e.Op == parse.OpEq || e.Op == parse.OpIs) {
+			l, r := skipCollate(e.Left), skipCollate(e.Right)
+			if l.Op == parse.OpColumn && r.Op == parse.OpColumn && l.Fixed == nil && r.Fixed == nil &&
+				(l.ColIdx < 0) != (r.ColIdx < 0) {
+				return true
+			}
+		}
+		inAnd = inAnd || e.Op == parse.OpAnd
+		return rowidEquiv(e.Left, inAnd) || rowidEquiv(e.Right, inAnd)
+	}
+	for _, t := range w.terms {
+		if t.e != nil && t.e.Op == parse.OpOr && rowidEquiv(t.e, false) {
+			return true
+		}
+	}
+	cls := map[int]bool{-1: true}
+	for changed := true; changed; {
+		changed = false
+		for i := range w.terms {
+			t := &w.terms[i]
+			if t.e == nil || !t.leftCol || !w.isEquivalence(i) {
+				continue
+			}
+			l, r := skipCollate(t.e.Left).ColIdx, skipCollate(t.e.Right).ColIdx
+			if cls[l] != cls[r] {
+				cls[l], cls[r], changed = true, true, true
+			}
+		}
+	}
+	if len(cls) == 1 {
+		return false
+	}
+	var mentions func(e *parse.Expr) bool
+	mentions = func(e *parse.Expr) bool {
+		if e == nil {
+			return false
+		}
+		if e.Op == parse.OpColumn && e.ColIdx >= 0 && cls[e.ColIdx] {
+			return true
+		}
+		if mentions(e.Left) || mentions(e.Right) {
+			return true
+		}
+		for _, x := range e.List {
+			if mentions(x) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range w.terms {
+		t := &w.terms[i]
+		e := t.e
+		if e == nil || w.isEquivalence(i) {
+			continue
+		}
+		switch e.Op {
+		case parse.OpEq, parse.OpIs, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
+			if l := skipCollate(e.Left); t.leftCol && l.Op == parse.OpColumn && l.ColIdx >= 0 && cls[l.ColIdx] && !usesTable(e.Right) {
+				return true
+			}
+		case parse.OpOr:
+			if mentions(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // firstRowid returns the first term usable as a rowid constraint with one

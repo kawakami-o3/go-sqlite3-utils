@@ -599,6 +599,14 @@ func cmp64(a, b int64) int {
 	return b2i(a > b)
 }
 
+// clearedNull is a NULL with sqlite3's MEM_Cleared flag (OP_Null with a
+// P1), kept in the otherwise unused Int field of a NULL. Writing any other
+// value to the register drops it; in a record or a result row it is a
+// plain NULL.
+var clearedNull = record.Value{Type: record.Null, Int: 1}
+
+func isCleared(v record.Value) bool { return v.Type == record.Null && v.Int == 1 }
+
 // compareOp is the comparison of OP_Eq .. OP_Ge between in3 (left, P3) and
 // in1 (right, P1), with the affinity in p5 applied to copies first. null
 // reports that a NULL operand made the result unknown (without NULLEQ).
@@ -608,7 +616,7 @@ func compareOp(in1, in3 record.Value, p5 uint16, coll Collation) (res int, null 
 	}
 	if in1.Type == record.Null || in3.Type == record.Null {
 		if p5&NullEq != 0 {
-			if in1.Type == record.Null && in3.Type == record.Null {
+			if in1.Type == record.Null && in3.Type == record.Null && !isCleared(in3) {
 				return 0, false
 			}
 			if in3.Type == record.Null {

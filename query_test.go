@@ -559,7 +559,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT 'a' REGEXP 'a'",
 		"SELECT 'a' -> 'a'",
 		"SELECT CURRENT_TIME",
-		"SELECT DISTINCT a FROM p",
 		"SELECT a FROM p, p AS q",
 		"SELECT a FROM p GROUP BY a",
 		"SELECT * FROM pragma_table_info('p')",
