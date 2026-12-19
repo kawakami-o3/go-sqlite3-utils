@@ -84,12 +84,18 @@ func (c *compiler) program(nCursors int) *vdbe.Program {
 			c.ops[i].P2 = c.labels[-p2-1]
 		}
 	}
-	prog := &vdbe.Program{Ops: c.ops, NumRegs: c.nMem, NumCursors: nCursors}
+	prog := &vdbe.Program{Ops: c.ops, NumRegs: c.nMem, NumCursors: nCursors, ReadOnly: true}
 	prog.UsesStmtJournal = c.multiWrite && vdbe.MayAbort(c.ops)
 	for i := range c.ops {
-		if c.ops[i].Opcode == vdbe.OpTransaction {
-			// The comment sqlite3FinishCoding gives it (build.c 219).
+		switch c.ops[i].Opcode {
+		case vdbe.OpJournalMode: // resolveP2Values
+			prog.Reader, prog.ReadOnly = true, false
+		case vdbe.OpTransaction:
 			prog.Reader = true
+			if c.ops[i].P2 != 0 {
+				prog.ReadOnly = false
+			}
+			// The comment sqlite3FinishCoding gives it (build.c 219).
 			j := 0
 			if prog.UsesStmtJournal {
 				j = 1

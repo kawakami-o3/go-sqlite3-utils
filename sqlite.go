@@ -135,7 +135,7 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return err
 	}
 	if explain {
-		s.explain, s.reader, s.journal = true, prog.Reader, false
+		s.explain, s.reader, s.writer, s.journal = true, prog.Reader, !prog.ReadOnly, false
 		s.columns, s.list, s.pos, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), 0, nil
 		return nil
 	}
@@ -143,7 +143,7 @@ func (s *Stmt) compile(st parse.Stmt) error {
 	vm.ParseSchema = c.reloadSchema
 	vm.BeforeWrite = s.checkWrite
 	vm.Peers = c
-	s.reader, s.journal = prog.Reader, prog.UsesStmtJournal
+	s.reader, s.writer, s.journal = prog.Reader, !prog.ReadOnly, prog.UsesStmtJournal
 	s.columns, s.vm = prog.Columns, vm
 	return nil
 }
@@ -211,10 +211,10 @@ const (
 type Stmt struct {
 	conn    *Conn
 	explain bool // whether the statement is EXPLAIN
-	// reader is Vdbe.bIsReader, journal Vdbe.usesStmtJournal: see
-	// vdbe.Program.
-	reader, journal bool
-	state           int
+	// reader is Vdbe.bIsReader, writer !Vdbe.readOnly, journal
+	// Vdbe.usesStmtJournal: see vdbe.Program.
+	reader, writer, journal bool
+	state                   int
 	// err is the error the last Step returned, which Reset returns.
 	err error
 	// closed is whether Close was called; a closed statement does not run.
@@ -296,8 +296,16 @@ func (s *Stmt) reset() {
 // while the other statements are running, and their cursors on the table
 // it writes seek their rows again afterwards (btree.SaveAll).
 //
+// Another running statement that may write (only an EXPLAIN of a write:
+// a write returns no rows, so it never stops partway) keeps sqlite3 from
+// committing at this statement's halt: sqlite3VdbeHalt commits only when
+// db->nVdbeWrite==1, so the write would stay open until the EXPLAIN ends.
+// That is refused too.
+//
 // The pages the other statements' cursors hold stay in sqlite3's page
 // cache, so fewer changed pages fit before it spills (pager.SetPinned).
+// The count includes cursors on the table about to be written, which
+// SaveAll releases first: it errs low, refusing more.
 func (s *Stmt) checkWrite() error {
 	pinned := map[uint32]bool{}
 	for o := range s.conn.running {
@@ -306,6 +314,9 @@ func (s *Stmt) checkWrite() error {
 		}
 		if s.journal && o.reader {
 			return errors.New("unsupported: writing while another statement on the connection is running")
+		}
+		if o.writer {
+			return errors.New("unsupported: writing while an EXPLAIN of a write on the connection is running")
 		}
 		if o.vm != nil {
 			o.vm.EachCursor(func(c *btree.Cursor) {

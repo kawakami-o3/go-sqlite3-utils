@@ -281,4 +281,19 @@ func TestWriteWhileReadingRefused(t *testing.T) {
 		}
 		e.Close()
 	}
+
+	// EXPLAIN of a write counts in db->nVdbeWrite, so sqlite3 would not
+	// commit a write at its halt until the EXPLAIN ends: refused.
+	e := mustPrepare(t, conn, "EXPLAIN INSERT INTO u VALUES(2)")
+	defer e.Close()
+	if ok, err := e.Step(); !ok || err != nil {
+		t.Fatalf("EXPLAIN INSERT: Step = %v, %v", ok, err)
+	}
+	before, _ = os.ReadFile(db)
+	if err := conn.Exec("INSERT INTO u VALUES(3)"); !strings.HasPrefix(errString(err), "unsupported: writing while an EXPLAIN of a write") {
+		t.Errorf("INSERT while EXPLAIN INSERT runs: %v", err)
+	}
+	if after, _ := os.ReadFile(db); !bytes.Equal(before, after) {
+		t.Errorf("the file changed under EXPLAIN INSERT")
+	}
 }

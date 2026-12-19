@@ -113,12 +113,17 @@ func optionsDiff(options []string) string {
 }
 
 // StepsBin returns the path of sqlite3-steps (scripts/steps.c), which
-// scripts/build-sqlite.sh installs next to sqlite3. The test is skipped
-// when it is missing, or not built as the pinned sqlite3 is.
+// scripts/build-sqlite.sh installs next to sqlite3. When it is missing,
+// the test fails if sqlite3 is the pinned build, which the script always
+// builds it with (so that a passing run means it ran), and is skipped
+// otherwise. It is skipped too when it is not built as the pinned sqlite3.
 func StepsBin(t testing.TB) string {
 	t.Helper()
 	p := filepath.Join(filepath.Dir(Bin(t)), "sqlite3-steps")
 	if _, err := os.Stat(p); err != nil {
+		if Version(t) == Pinned && OptionsDiff(t) == "" {
+			t.Fatalf("sqlite3-steps not found next to the pinned sqlite3 %s; run scripts/build-sqlite.sh again", Bin(t))
+		}
 		t.Skip("sqlite3-steps not found next to sqlite3; run scripts/build-sqlite.sh")
 	}
 	cmd := exec.Command(p, ":memory:")

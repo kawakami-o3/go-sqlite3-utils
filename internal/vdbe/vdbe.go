@@ -240,10 +240,13 @@ type Program struct {
 	// UsesStmtJournal is sqlite3's Vdbe.usesStmtJournal (isMultiWrite &&
 	// mayAbort): the statement may fail after changing some rows, so
 	// sqlite3 runs it under a statement journal when another statement
-	// is reading. Reader is Vdbe.bIsReader: the program opens a
-	// transaction, so it counts in db->nVdbeRead while it runs.
+	// is reading. Reader and ReadOnly are Vdbe.bIsReader and
+	// Vdbe.readOnly as resolveP2Values sets them: a program that opens a
+	// transaction counts in db->nVdbeRead while it runs, and one that may
+	// write (OP_Transaction with P2, OP_JournalMode) in db->nVdbeWrite.
 	UsesStmtJournal bool
 	Reader          bool
+	ReadOnly        bool
 }
 
 // MayAbort reports whether ops can stop with an error partway, by the rule
