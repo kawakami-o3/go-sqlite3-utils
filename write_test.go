@@ -171,6 +171,7 @@ const tSchema = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT '
 const uSchema = "CREATE TABLE u(x, y DEFAULT (1+2), z TEXT)"
 
 func TestCreateInsert(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	cases := []writeCase{
 		{name: "create", stmts: []string{tSchema, uSchema,
@@ -287,13 +288,17 @@ func TestCreateInsert(t *testing.T) {
 		}},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) { runWriteCase(t, c) })
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			runWriteCase(t, c)
+		})
 	}
 }
 
 // TestExecSequence runs a sequence as one Exec on one connection, so each
 // statement must see the schema the previous one changed.
 func TestExecSequence(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	sql := tSchema + "; INSERT INTO t(b) VALUES('a'); " + uSchema +
 		"; INSERT INTO u SELECT * FROM t WHERE a < 0; INSERT INTO u(x) VALUES(1), (2);"
@@ -317,6 +322,7 @@ func TestExecSequence(t *testing.T) {
 // TestWriteUnsupported checks that what this package does not do yet is
 // refused with an unsupported: error and leaves the file as it was.
 func TestWriteUnsupported(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	setup := tSchema + ";" + uSchema + ";" +
 		"CREATE TABLE ix(a UNIQUE); CREATE TABLE ck(a CHECK(a > 0)); CREATE TABLE ai(a INTEGER PRIMARY KEY AUTOINCREMENT);" +
@@ -373,6 +379,7 @@ func TestWriteUnsupported(t *testing.T) {
 // with a journal beside it, a WAL database, an autovacuum database and a
 // file it cannot write. The file must not change.
 func TestWriteRefused(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	cases := []struct {
 		name, setup, want string
@@ -416,6 +423,7 @@ func TestWriteRefused(t *testing.T) {
 // failure must leave the pages, the page count and the schema as they were,
 // so the statements after it write what sqlite3 writes without the failures.
 func TestConnAfterError(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	long := strings.Repeat("x", 900)
 	var setup []string
@@ -467,6 +475,7 @@ func TestConnAfterError(t *testing.T) {
 // schema (sqlite3 recompiles them: SQLITE_SCHEMA), and a file another
 // connection wrote while this one was open.
 func TestStaleSchema(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	dir := t.TempDir()
 	a := filepath.Join(dir, "go.db")
@@ -513,6 +522,7 @@ func TestStaleSchema(t *testing.T) {
 // TestHeaderPageCount: the page count comes from the header when it is
 // current, not from the file size (a file with a trailing page).
 func TestHeaderPageCount(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "go.db"), filepath.Join(dir, "sqlite.db")

@@ -202,8 +202,21 @@ const valuesSetup = `CREATE TABLE v(id INTEGER PRIMARY KEY, i INT, r REAL, t TEX
 	INSERT INTO p VALUES (1, 2), (3, NULL);
 	CREATE TABLE e(a);`
 
+// diffQueries runs diffQuery on each of queries, in parallel subtests
+// named by their index (the statement is in any failure message).
+func diffQueries(t *testing.T, db string, queries []string) {
+	t.Helper()
+	for i, q := range queries {
+		t.Run(fmt.Sprintf("%03d", i), func(t *testing.T) {
+			t.Parallel()
+			diffQuery(t, db, q)
+		})
+	}
+}
+
 // TestQueries compares fixed queries with sqlite3.
 func TestQueries(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
@@ -443,13 +456,12 @@ func TestQueries(t *testing.T) {
 		"SELECT id FROM v WHERE id BETWEEN i AND n OR id = 7",
 		"SELECT id FROM v WHERE i BETWEEN id AND 3 OR id = 7",
 	}
-	for _, q := range queries {
-		diffQuery(t, db, q)
-	}
+	diffQueries(t, db, queries)
 }
 
 // TestQueryErrors compares error messages with sqlite3.
 func TestQueryErrors(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
@@ -527,14 +539,13 @@ func TestQueryErrors(t *testing.T) {
 		"SELECT CAST.* FROM p",
 		"SELECT raise FROM p",
 	}
-	for _, q := range queries {
-		diffQuery(t, db, q)
-	}
+	diffQueries(t, db, queries)
 }
 
 // TestUnsupported checks that what is left for later features fails with
 // an "unsupported" error instead of a wrong result.
 func TestUnsupported(t *testing.T) {
+	t.Parallel()
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
 		"SELECT a FROM p WHERE a IN (1, 2)",
@@ -581,6 +592,7 @@ func TestUnsupported(t *testing.T) {
 // compared: near the stack limit, the harness's wrapping of a statement
 // would itself overflow.
 func TestLimits(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup)
 	rep := strings.Repeat
@@ -707,6 +719,7 @@ var sqliteKeywords = strings.Fields(
 // after a construct that is not implemented, sqlite3 may go on to a
 // different syntax error.
 func TestKeywordPositions(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup)
 	forms := []string{
@@ -737,25 +750,28 @@ func TestKeywordPositions(t *testing.T) {
 		"SELECT %s.* FROM p",
 	}
 	for _, f := range forms {
-		for _, k := range sqliteKeywords {
-			// The case of a keyword does not change its class.
-			for _, w := range []string{k} {
-				sql := fmt.Sprintf(f, w)
-				want := cliQuery(t, db, sql)
-				cols, rows, err := query(t, db, sql)
-				if err != nil && strings.HasPrefix(err.Error(), "unsupported") {
-					continue
-				}
-				switch {
-				case want.err != "" || err != nil:
-					if err == nil || err.Error() != want.err {
-						t.Errorf("%s: err = %v, want %q", sql, err, want.err)
+		t.Run(f, func(t *testing.T) {
+			t.Parallel()
+			for _, k := range sqliteKeywords {
+				// The case of a keyword does not change its class.
+				for _, w := range []string{k} {
+					sql := fmt.Sprintf(f, w)
+					want := cliQuery(t, db, sql)
+					cols, rows, err := query(t, db, sql)
+					if err != nil && strings.HasPrefix(err.Error(), "unsupported") {
+						continue
 					}
-				case !equalStrings(cols, want.cols) || !equalStrings(rows, want.rows):
-					t.Errorf("%s: got %q %q, want %q %q", sql, cols, rows, want.cols, want.rows)
+					switch {
+					case want.err != "" || err != nil:
+						if err == nil || err.Error() != want.err {
+							t.Errorf("%s: err = %v, want %q", sql, err, want.err)
+						}
+					case !equalStrings(cols, want.cols) || !equalStrings(rows, want.rows):
+						t.Errorf("%s: got %q %q, want %q %q", sql, cols, rows, want.cols, want.rows)
+					}
 				}
 			}
-		}
+		})
 	}
 }
 
@@ -763,6 +779,7 @@ func TestKeywordPositions(t *testing.T) {
 // index is refused, and that other queries on tables with indexes still
 // match sqlite3.
 func TestIndexedTables(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, `CREATE TABLE t(a, b, c);
 		CREATE INDEX tb ON t(b);
@@ -808,7 +825,7 @@ func TestIndexedTables(t *testing.T) {
 			t.Errorf("%s: err = %v, want unsupported", q, err)
 		}
 	}
-	for _, q := range []string{
+	diffQueries(t, db, []string{
 		"SELECT * FROM t",
 		"SELECT a, c FROM t WHERE c > 10",
 		"SELECT * FROM t WHERE a = 2 OR c = 30",
@@ -817,15 +834,14 @@ func TestIndexedTables(t *testing.T) {
 		"SELECT * FROM w",
 		"SELECT v FROM w WHERE v = 'a'",
 		"SELECT * FROM k WHERE b = 1",
-	} {
-		diffQuery(t, db, q)
-	}
+	})
 }
 
 // TestAnalyzedTables checks that after ANALYZE a constraint on a later
 // index column, which sqlite3 may meet with a skip-scan, is refused, and
 // that queries leaving the index columns alone still match.
 func TestAnalyzedTables(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, `CREATE TABLE ix2(a, b, c);
 		CREATE INDEX ix2i ON ix2(a, b);
@@ -855,14 +871,12 @@ func TestAnalyzedTables(t *testing.T) {
 			t.Errorf("%s: err = %v, want unsupported", q, err)
 		}
 	}
-	for _, q := range []string{
+	diffQueries(t, db, []string{
 		"SELECT c FROM ix2 WHERE c = 'c7'",
 		"SELECT * FROM sqlite_stat1",
 		"SELECT b FROM t WHERE b = 'b7'",
 		"SELECT b FROM r WHERE rowid > 290",
-	} {
-		diffQuery(t, db, q)
-	}
+	})
 }
 
 // exprGen generates random expressions over the columns of v.
@@ -916,6 +930,7 @@ func (g *exprGen) expr(depth int) string {
 // TestGeneratedExpressions compares random expressions, as result columns
 // and as WHERE clauses, with sqlite3.
 func TestGeneratedExpressions(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup)
 	g := &exprGen{r: rand.New(rand.NewSource(1))}
@@ -923,13 +938,15 @@ func TestGeneratedExpressions(t *testing.T) {
 	if testing.Short() {
 		n = 20
 	}
+	var queries []string
 	for k := 0; k < n; k++ {
-		diffQuery(t, db, fmt.Sprintf("SELECT %s, %s FROM v", g.expr(3), g.expr(2)))
-		diffQuery(t, db, fmt.Sprintf("SELECT id FROM v WHERE %s", g.expr(3)))
+		queries = append(queries, fmt.Sprintf("SELECT %s, %s FROM v", g.expr(3), g.expr(2)))
+		queries = append(queries, fmt.Sprintf("SELECT id FROM v WHERE %s", g.expr(3)))
 		// OR terms are analyzed alternative by alternative.
-		diffQuery(t, db, fmt.Sprintf("SELECT id FROM v WHERE (%s) OR (%s AND %s)", g.expr(2), g.expr(2), g.expr(2)))
-		diffQuery(t, db, fmt.Sprintf("SELECT %s", strings.NewReplacer().Replace(g.constExpr(3))))
+		queries = append(queries, fmt.Sprintf("SELECT id FROM v WHERE (%s) OR (%s AND %s)", g.expr(2), g.expr(2), g.expr(2)))
+		queries = append(queries, fmt.Sprintf("SELECT %s", strings.NewReplacer().Replace(g.constExpr(3))))
 	}
+	diffQueries(t, db, queries)
 }
 
 // constExpr is an expression without columns, for SELECT without FROM.
@@ -954,6 +971,7 @@ func (g *exprGen) constExpr(depth int) string {
 
 // TestNumberConversions compares conversions between text and numbers.
 func TestNumberConversions(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "CREATE TABLE z(a);")
 	r := rand.New(rand.NewSource(2))
@@ -972,7 +990,9 @@ func TestNumberConversions(t *testing.T) {
 		}
 		exprs = append(exprs, fmt.Sprintf("'%s' + 0, CAST('%s' AS REAL), CAST(CAST('%s' AS REAL) AS TEXT)", s, s, s))
 	}
+	var queries []string
 	for i := 0; i < len(exprs); i += 10 {
-		diffQuery(t, db, "SELECT "+strings.Join(exprs[i:i+10], ", "))
+		queries = append(queries, "SELECT "+strings.Join(exprs[i:i+10], ", "))
 	}
+	diffQueries(t, db, queries)
 }

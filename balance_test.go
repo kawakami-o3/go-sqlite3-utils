@@ -48,6 +48,7 @@ const insertAll = "INSERT INTO t SELECT k, v FROM src"
 // overflow pages, on several page sizes. The files must be the same as
 // sqlite3's, byte for byte.
 func TestBalance(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	sizes := "CASE i % 6 WHEN 0 THEN 10 WHEN 1 THEN 200 WHEN 2 THEN 470 + i % 20 " +
 		"WHEN 3 THEN 1000 WHEN 4 THEN 3000 ELSE 40 + i % 300 END"
@@ -79,6 +80,7 @@ func TestBalance(t *testing.T) {
 
 // TestBalanceSchema splits page 1 (sqlite_schema) with CREATE TABLE.
 func TestBalanceSchema(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	var many []string
 	for i := range 60 {
@@ -116,6 +118,7 @@ func TestBalanceSchema(t *testing.T) {
 // leaf nearest to the page asked for, without reading it unless it was
 // freed in the same transaction.
 func TestFreelistReuse(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	// big fills about 150 pages of 512 bytes; dropping it puts them on
 	// the freelist, more than one trunk holds (usable/4-8 = 120 leaves).
@@ -158,6 +161,7 @@ func TestFreelistReuse(t *testing.T) {
 // not written (sqlite3PagerDontWrite), and if it was the last page the
 // file is extended at commit (pager_truncate).
 func TestBalanceFree(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	// Leaves of 5, 2 and 2 rows, then 5, 2, 2, ... (80-byte rows,
 	// rowid = 10 * i); a 100-byte row in a 5-row leaf makes the three
@@ -209,6 +213,7 @@ func TestBalanceFree(t *testing.T) {
 // TestBalanceAtomic checks that a statement that fails after splitting
 // pages and writing overflow pages leaves the file as it was.
 func TestBalanceAtomic(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	runWriteCase(t, writeCase{
 		name:  "constraint after splits",
@@ -220,6 +225,9 @@ func TestBalanceAtomic(t *testing.T) {
 // TestPendingByte moves PENDING_BYTE to 0x10000, which is page 129 with
 // 512-byte pages, as sqlite3's tests do (SQLITE_TESTCTRL_PENDING_BYTE).
 // Allocation must skip that page.
+//
+// It does not call t.Parallel: PENDING_BYTE is a package variable of the
+// pager, and the other tests, which do, run only after it.
 func TestPendingByte(t *testing.T) {
 	requirePinned(t)
 	restore := pager.SetPendingByteForTest(0x10000)
@@ -266,6 +274,7 @@ func TestPendingByte(t *testing.T) {
 // interior pages on one page, which then moves into the root (the
 // isRoot branch of balance_nonroot, 81716).
 func TestBalanceShallower(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	setup := "PRAGMA page_size=512; CREATE TABLE t(a INTEGER PRIMARY KEY, b); " +
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 330) " +
@@ -287,6 +296,7 @@ func TestBalanceShallower(t *testing.T) {
 // content of that time in the file, which this package does not model:
 // the statement is refused and the file is unchanged.
 func TestBalanceSpill(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "PRAGMA page_size=4096; CREATE TABLE t(a INTEGER PRIMARY KEY, b); "+
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 6000) "+
@@ -315,6 +325,7 @@ func TestBalanceSpill(t *testing.T) {
 // and read it back from the file when it reuses it. The statement is
 // refused once it changes enough pages.
 func TestBalanceSpillLate(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "PRAGMA page_size=4096; CREATE TABLE t(a INTEGER PRIMARY KEY, b); "+
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 6000) "+
@@ -345,6 +356,7 @@ func TestBalanceSpillLate(t *testing.T) {
 // pages, where sqlite3's page cache holds only about 30 pages: a small
 // statement is not refused.
 func TestBalanceFree64K(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	setup := "PRAGMA page_size=65536; CREATE TABLE t(a INTEGER PRIMARY KEY, b); " +
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 60) " +

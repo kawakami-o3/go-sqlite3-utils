@@ -22,6 +22,7 @@ func tableSetup(pageSize, n int, key, size string) string {
 // and without WHERE (OP_Clear), on several page sizes. Each statement's
 // opcodes and error and the files must be the same as sqlite3's.
 func TestDelete(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	sizes := "CASE i % 5 WHEN 0 THEN 10 WHEN 1 THEN 200 WHEN 2 THEN 1500 WHEN 3 THEN 4000 ELSE 40 + i % 300 END"
 	reuse := "INSERT INTO t SELECT k + 100000, v FROM src WHERE rowid <= 300"
@@ -73,7 +74,10 @@ func TestDelete(t *testing.T) {
 	cases = append(cases, writeCase{name: "recursion limit", setup: tableSetup(1024, 5, "i", "20"),
 		stmts: []string{nest(2490), nest(2491)}})
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) { runWriteCase(t, c) })
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			runWriteCase(t, c)
+		})
 	}
 }
 
@@ -81,6 +85,7 @@ func TestDelete(t *testing.T) {
 // sqlite3's page cache may hold is refused (issue #9), though sqlite3
 // writes the same bytes with or without a spill for this one.
 func TestDeleteSpill(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, tableSetup(4096, 4800, "i", "1000"))
 	expectRefused(t, db, "DELETE FROM t WHERE a % 3 <> 0", "page cache")
@@ -88,6 +93,7 @@ func TestDeleteSpill(t *testing.T) {
 
 // TestDeleteRefused: what is not built yet is refused, leaving the file.
 func TestDeleteRefused(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, tableSetup(1024, 50, "i", "20")+
 		"CREATE TABLE ix(a, b); CREATE INDEX ixa ON ix(a); INSERT INTO ix VALUES(1, 2);"+
@@ -111,12 +117,14 @@ func TestDeleteRefused(t *testing.T) {
 // still writes page 1 when the header's page count is not the file's
 // (btreeBeginTrans).
 func TestDeleteHeaderPageCount(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	// A count of 0, and a stale count whose version-valid-for number no
 	// longer matches the change counter (an old writer): both are ignored
 	// for the file size, and corrected.
 	for _, count := range []uint32{0, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			a, b := filepath.Join(dir, "go.db"), filepath.Join(dir, "sqlite.db")
 			sqlitecli.Run(t, b, tableSetup(1024, 50, "i", "20"))

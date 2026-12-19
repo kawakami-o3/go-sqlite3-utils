@@ -253,6 +253,7 @@ func blobLenForPayload(p int) int {
 // same type and content (REALs bit for bit). It also checks that EXPLAIN
 // produces the same sequence of opcodes.
 func TestSelectStar(t *testing.T) {
+	t.Parallel()
 	cases := []selectCase{
 		{
 			name: "integers",
@@ -370,6 +371,7 @@ func TestSelectStar(t *testing.T) {
 	cases = append(cases, overflowCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			db := sqlitecli.NewDB(t, c.setup)
 			for _, table := range c.tables {
 				sql := "SELECT * FROM " + quoteIdent(table)
@@ -409,6 +411,7 @@ func TestSelectStar(t *testing.T) {
 // TestSelectErrors checks statements that must fail, with sqlite3's message
 // where sqlite3 has one.
 func TestSelectErrors(t *testing.T) {
+	t.Parallel()
 	db := sqlitecli.NewDB(t, `CREATE TABLE t(a);
 		CREATE TABLE nr(a PRIMARY KEY) WITHOUT ROWID;
 		CREATE TABLE def(a); INSERT INTO def VALUES (1);
@@ -444,6 +447,7 @@ func TestSelectErrors(t *testing.T) {
 // TestCorruptLoop checks that a table whose interior page points back at
 // itself fails with an error instead of looping forever.
 func TestCorruptLoop(t *testing.T) {
+	t.Parallel()
 	db := sqlitecli.NewDB(t, `PRAGMA page_size = 512;
 		CREATE TABLE t(a, b);
 		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
@@ -475,6 +479,7 @@ func TestCorruptLoop(t *testing.T) {
 // TestCorruptOverflowChain checks that an overflow chain that ends before the
 // payload does is reported as corruption.
 func TestCorruptOverflowChain(t *testing.T) {
+	t.Parallel()
 	db := sqlitecli.NewDB(t, `PRAGMA page_size = 512;
 		CREATE TABLE t(b);
 		INSERT INTO t VALUES (randomblob(2000));`)
