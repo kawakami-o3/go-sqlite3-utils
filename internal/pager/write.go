@@ -242,19 +242,33 @@ func (p *Pager) checkSpill() error {
 	return nil
 }
 
+// pcacheExtra is the extra space sqlite3's page cache counts per page:
+// the pager's nExtra, ROUND8(sizeof(MemPage)) (sqlite3BtreeOpen passes
+// sizeof(MemPage) to sqlite3PagerOpen), 136 bytes in a 64-bit build.
+const pcacheExtra = 136
+
 // spillSafePages is a number of changed pages below which sqlite3 cannot
 // have spilled any. sqlite3 spills only when pcache1 refuses a new page
 // (sqlite3PcacheFetchStress after pcache1FetchStage2), which it does when
-// the pages in use reach 90% of nMax; nMax is 2000 KiB divided by the page
-// size plus the per-page overhead, which is under 1000 bytes
-// (numberOfCachePages with SQLITE_DEFAULT_CACHE_SIZE -2000). Pages in use
-// are the changed pages and the unchanged pages the cursors hold: the
-// paths of at most two cursors of the writing statement (it reads one
-// table and writes another), page 1 and one sibling, taken here as 12
-// pages, which covers trees five levels deep; and the pages the cursors of
-// other statements running on the connection hold (SetPinned).
+// the pages not on its LRU list, the changed pages and the unchanged pages
+// referenced, reach n90pct, nMax*9/10. Its other two conditions do not
+// come first: mxPinned is nMax for a connection's own cache group
+// (THREADSAFE=1 gives each its own), and there is no memory pressure
+// without a page-cache buffer or a soft heap limit. nMax is 2000 KiB
+// divided by the page size plus pcacheExtra (numberOfCachePages with
+// SQLITE_DEFAULT_CACHE_SIZE -2000); a 32-bit build has a smaller MemPage
+// and a larger nMax, so the bound is still safe there.
+//
+// The unchanged pages referenced are bounded as the paths of at most two
+// cursors of the writing statement (it reads one table and writes
+// another), page 1 and one sibling, taken here as 12 pages, which covers
+// trees five levels deep; and the pages the cursors of other statements
+// running on the connection hold (SetPinned). The bound also assumes that
+// this package changes at least the pages sqlite3 makes writable: both
+// make pages writable at the same places of the B-tree code, except in
+// features this package refuses (TestSpillBound checks it at the edge).
 func (p *Pager) spillSafePages() int {
-	nMax := 2000 * 1024 / (p.pageSize + 1024)
+	nMax := 2000 * 1024 / (p.pageSize + pcacheExtra)
 	return nMax*9/10 - 12 - p.pinned
 }
 

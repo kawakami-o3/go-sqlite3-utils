@@ -141,12 +141,15 @@ func TestUpdateRefused(t *testing.T) {
 	}
 }
 
+// updateSpillSizes are the row sizes of TestUpdateSpill, from a few bytes
+// to several overflow pages.
+const updateSpillSizes = "CASE i % 5 WHEN 0 THEN 10 WHEN 1 THEN 200 WHEN 2 THEN 1500 WHEN 3 THEN 4000 ELSE 40 + i % 300 END"
+
 // TestUpdateSpill: an UPDATE that frees a changed page after changing more
 // pages than sqlite3's page cache may hold is refused (issue #9).
 func TestUpdateSpill(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	sizes := "CASE i % 5 WHEN 0 THEN 10 WHEN 1 THEN 200 WHEN 2 THEN 1500 WHEN 3 THEN 4000 ELSE 40 + i % 300 END"
-	db := sqlitecli.NewDB(t, strings.Replace(tableSetup(1024, 2000, "i", sizes), "\n", "\n.filectrl reserve_bytes 33\n", 1))
+	db := sqlitecli.NewDB(t, strings.Replace(tableSetup(1024, 2000, "i", updateSpillSizes), "\n", "\n.filectrl reserve_bytes 33\n", 1))
 	expectRefused(t, db, "UPDATE t SET b = b || b WHERE a % 3 <> 0", "page cache")
 }
