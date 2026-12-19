@@ -363,7 +363,7 @@ func (vm *VM) step() (bool, error) {
 		case OpRewind, OpSort:
 			c := vm.cursors[op.P1]
 			if c.index != nil {
-				c.index.idx = 0
+				c.index.first()
 				c.invalidate()
 				if c.index.eof() {
 					vm.pc = op.P2
@@ -386,7 +386,7 @@ func (vm *VM) step() (bool, error) {
 		case OpNext:
 			c := vm.cursors[op.P1]
 			if c.index != nil {
-				c.index.idx++
+				c.index.next()
 				c.invalidate()
 				if !c.index.eof() {
 					vm.pc = op.P2
