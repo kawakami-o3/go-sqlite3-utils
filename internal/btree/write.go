@@ -50,6 +50,12 @@ type bt struct {
 	pageSize, usable int
 	maxLeaf, minLeaf int
 	pages            map[uint32]*memPage
+	// The references counted by refs: the pages the operation holds, the
+	// cursor that writes and the table it writes, and the other cursors.
+	held   map[uint32]int
+	writer *Cursor
+	root   uint32
+	peers  Peers
 }
 
 func newBt(p *pager.Pager) *bt {
@@ -61,7 +67,15 @@ func newBt(p *pager.Pager) *bt {
 		maxLeaf:  u - 35,
 		minLeaf:  (u-12)*32/255 - 23,
 		pages:    map[uint32]*memPage{},
+		held:     map[uint32]int{},
 	}
+}
+
+// newBtFor is newBt for a write through cursor c.
+func newBtFor(c *Cursor) *bt {
+	b := newBt(c.p)
+	b.writer, b.root, b.peers = c, c.root, c.peers
+	return b
 }
 
 // memPage is sqlite3's MemPage: a B-tree page being read or changed.
@@ -674,6 +688,9 @@ func (b *bt) allocate(nearby uint32) (*memPage, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := b.unused(pgno); err != nil {
+			return nil, err
+		}
 		put4(p1[28:], b.p.PageCount())
 		pg := b.page(pgno, d)
 		pg.isInit = false
@@ -684,10 +701,17 @@ func (b *bt) allocate(nearby uint32) (*memPage, error) {
 	if iTrunk > mxPage || iTrunk == 0 {
 		return nil, corruptf("freelist trunk %d", iTrunk)
 	}
+	// The trunk is fetched as an unused page too, and held while a leaf is
+	// taken from it. The page returned is the caller's to hold.
+	if err := b.unused(iTrunk); err != nil {
+		return nil, err
+	}
 	trunk, err := b.getPage(iTrunk)
 	if err != nil {
 		return nil, err
 	}
+	b.hold(iTrunk)
+	defer b.release(iTrunk)
 	trunk.isInit = false
 	k := get4(trunk.data[4:])
 	switch {
@@ -722,6 +746,9 @@ func (b *bt) allocate(nearby uint32) (*memPage, error) {
 		copy(a[8+closest*4:8+closest*4+4], a[4+k*4:4+k*4+4])
 	}
 	put4(a[4:], k-1)
+	if err := b.unused(iPage); err != nil {
+		return nil, err
+	}
 	var d []byte
 	if b.p.HasContent(iPage) {
 		if _, err := b.p.Page(iPage); err != nil {
@@ -827,6 +854,13 @@ func (b *bt) fillInCell(pg *memPage, rowid int64, payload []byte) ([]byte, error
 	dst := cell[nHeader:]
 	src := payload
 	pgnoOvfl := uint32(0)
+	// pToRelease: the last overflow page, held while the next is allocated.
+	toRelease := uint32(0)
+	defer func() {
+		if toRelease != 0 {
+			b.release(toRelease)
+		}
+	}()
 	for {
 		n := min(nPayload, spaceLeft)
 		copy(dst[:n], src[:n])
@@ -841,6 +875,11 @@ func (b *bt) fillInCell(pg *memPage, rowid int64, payload []byte) ([]byte, error
 			if err != nil {
 				return nil, err
 			}
+			if toRelease != 0 {
+				b.release(toRelease)
+			}
+			toRelease = ovfl.pgno
+			b.hold(toRelease)
 			pgnoOvfl = ovfl.pgno
 			put4(prior, pgnoOvfl)
 			prior = ovfl.data
@@ -870,11 +909,14 @@ func CreateTable(p *pager.Pager) (uint32, error) {
 // or without OPFLAG_SAVEPOSITION, as a balance makes sqlite3 seek the
 // rowid again).
 func (c *Cursor) Insert(rowid int64, payload []byte) error {
-	b := newBt(c.p)
+	b := newBtFor(c)
 	onRow := false
 	if c.onRow(rowid) {
 		// BTCF_ValidNKey with the same key: the cursor is on the row to
 		// overwrite. A payload of the same size is written in place.
+		for i := range c.stack {
+			b.hold(c.stack[i].pgno)
+		}
 		leaf := &c.stack[len(c.stack)-1]
 		pg, err := b.getAndInitPage(leaf.pgno)
 		if err != nil {
@@ -889,9 +931,13 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 			return b.overwriteCell(pg, off, info, payload)
 		}
 		onRow = true
+		for i := range c.stack {
+			b.release(c.stack[i].pgno)
+		}
 	} else if err := c.moveTo(rowid); err != nil {
 		return err
 	}
+	// The cursor's path, held while the row goes in and through balance.
 	pages := make([]*memPage, len(c.stack))
 	idxs := make([]int, len(c.stack))
 	for i := range c.stack {
@@ -900,6 +946,7 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 			return err
 		}
 		pages[i], idxs[i] = pg, c.stack[i].idx
+		b.hold(pg.pgno)
 	}
 	leaf := &c.stack[len(c.stack)-1]
 	pg := pages[len(pages)-1]
@@ -995,9 +1042,12 @@ func (b *bt) overwriteCell(pg *memPage, off int, info cellInfo, payload []byte) 
 		if ovflPgno < 2 || ovflPgno > b.p.PageCount() {
 			return corruptf("overflow page %d", ovflPgno)
 		}
-		// The check that the page is not in use elsewhere
-		// (sqlite3PagerPageRefcount, isInit) is not made: pages are not
-		// counted.
+		// The page must have no other reference. sqlite3 also refuses a
+		// page initialized as a B-tree page (isInit), which this package
+		// does not track (issue #30).
+		if b.refs(ovflPgno) > 0 {
+			return corruptf("overflow page %d is in use", ovflPgno)
+		}
 		ovfl, err := b.getPage(ovflPgno)
 		if err != nil {
 			return err
@@ -1041,6 +1091,7 @@ func (c *Cursor) LastRowid() (int64, bool, error) {
 	c.stack = c.stack[:0]
 	c.eof = false
 	c.skipNext, c.requireSeek = false, false
+	c.positioned = true
 	pgno := c.root
 	for {
 		if len(c.stack) >= maxDepth {

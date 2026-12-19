@@ -77,7 +77,7 @@ func (vm *VM) openCursor(op *Op) error {
 	if op.P5&P2IsReg != 0 {
 		root = int(vm.regs[op.P2].Int)
 	}
-	bt, err := btree.OpenTable(vm.pager, uint32(root))
+	bt, err := btree.OpenTable(vm.pager, uint32(root), vm)
 	if err != nil {
 		return err
 	}
@@ -226,7 +226,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		return true, c.bt.Delete(op.P5&FlagSavePosition != 0)
 	case OpClear:
 		// OP_Clear (103423). P3 > 0 would count the rows deleted.
-		return true, btree.ClearTable(vm.pager, uint32(op.P1))
+		return true, btree.ClearTable(vm.pager, uint32(op.P1), vm)
 	case OpOpenEphemeral:
 		// OP_OpenEphemeral: an index when P4 is a KeyInfo, else a rowid
 		// table.
