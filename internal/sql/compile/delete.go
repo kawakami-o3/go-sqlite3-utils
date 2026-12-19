@@ -16,7 +16,13 @@ import (
 //	Init → Null → [WHERE loop opened with OpenWrite, one-pass]
 //	→ Rowid → Delete → [Next] → Halt → Transaction → [constants] → Goto 1
 func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
+	coll, sole := soleUnknownCollation(d)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	prog, err := c.deleteStmt(d, sch)
+	return c.settle(coll, sole, prog, err)
+}
+
+func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 
 	t, err := writeTable(d.Table.Schema, d.Table.Name, sch, "DELETE from")
@@ -42,6 +48,8 @@ func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 		}
 	}
 	switch {
+	case len(t.Indexes) > 0 && !t.HasTriggers:
+		c.refuseForIndexes(fmt.Errorf("unsupported: DELETE from a table with indexes"))
 	case len(t.Indexes) > 0:
 		return nil, fmt.Errorf("unsupported: DELETE from a table with indexes")
 	case t.HasTriggers:
