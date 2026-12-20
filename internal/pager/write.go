@@ -249,14 +249,19 @@ func (p *Pager) checkSpill() error {
 // size plus the per-page overhead, which is under 1000 bytes
 // (numberOfCachePages with SQLITE_DEFAULT_CACHE_SIZE -2000). Pages in use
 // are the changed pages and the unchanged pages the cursors hold: the
-// paths of at most two cursors (a statement reads one table and writes
-// another), page 1 and one sibling, taken here as 12 pages, which covers
-// trees five levels deep. Another statement running on the connection
-// would hold more; writing then is refused (Stmt.checkWrite).
+// paths of at most two cursors of the writing statement (it reads one
+// table and writes another), page 1 and one sibling, taken here as 12
+// pages, which covers trees five levels deep; and the pages the cursors of
+// other statements running on the connection hold (SetPinned).
 func (p *Pager) spillSafePages() int {
 	nMax := 2000 * 1024 / (p.pageSize + 1024)
-	return nMax*9/10 - 12
+	return nMax*9/10 - 12 - p.pinned
 }
+
+// SetPinned records, for the write transaction about to begin or going
+// on, that the cursors of other statements hold n pages, which stay in
+// sqlite3's page cache (spillSafePages).
+func (p *Pager) SetPinned(n int) { p.pinned = n }
 
 // SetHasContent records that page pgno was freed in this transaction, so
 // its content must be read if it is reused (btreeSetHasContent).
@@ -349,6 +354,7 @@ func (p *Pager) Rollback() {
 }
 
 func (p *Pager) end() {
+	p.pinned = 0
 	p.dirty = nil
 	p.cache = nil
 	p.dontWrite = nil

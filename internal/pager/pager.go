@@ -53,6 +53,9 @@ type Pager struct {
 	origPages   uint32
 	unjournaled bool
 	hasContent  map[uint32]bool
+	// pinned is the number of pages that other statements' cursors hold
+	// in sqlite3's page cache during this write (SetPinned).
+	pinned int
 }
 
 // Open opens the database file at path and checks its header. The file is

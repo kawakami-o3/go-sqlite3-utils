@@ -237,6 +237,42 @@ type Program struct {
 	NumRegs    int // registers are numbered 1..NumRegs
 	NumCursors int
 	Columns    []string // result column names
+	// UsesStmtJournal is sqlite3's Vdbe.usesStmtJournal (isMultiWrite &&
+	// mayAbort): the statement may fail after changing some rows, so
+	// sqlite3 runs it under a statement journal when another statement
+	// is reading. Reader and ReadOnly are Vdbe.bIsReader and
+	// Vdbe.readOnly as resolveP2Values sets them: a program that opens a
+	// transaction counts in db->nVdbeRead while it runs, and one that may
+	// write (OP_Transaction with P2, OP_JournalMode) in db->nVdbeWrite.
+	UsesStmtJournal bool
+	Reader          bool
+	ReadOnly        bool
+}
+
+// MayAbort reports whether ops can stop with an error partway, by the rule
+// of sqlite3VdbeAssertMayAbort, which asserts it equal to Parse.mayAbort:
+// a function call, OP_ParseSchema, a Halt or HaltIfNull that aborts with
+// an error (P2 OE_Abort), or an OP_MustBeInt that fails (P2 0). Its
+// exceptions, where mayAbort is set without any of these (OP_Clear, an
+// index OP_CreateBtree, foreign keys, CREATE TABLE AS), do not reach a
+// program whose isMultiWrite is set here.
+func MayAbort(ops []Op) bool {
+	const oeAbort = 2
+	for _, op := range ops {
+		switch op.Opcode {
+		case OpFunction, OpParseSchema:
+			return true
+		case OpHalt, OpHaltIfNull:
+			if op.P1 != 0 && op.P2 == oeAbort {
+				return true
+			}
+		case OpMustBeInt:
+			if op.P2 == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cursor is an open B-tree cursor with the decoded record of its row cached.
@@ -250,9 +286,29 @@ type cursor struct {
 	seq     int64 // the counter of OP_Sequence
 	row     []record.Value
 	decoded bool
+	// nullRow is VdbeCursor.nullRow, for a B-tree cursor that could not
+	// seek back to its row after another write moved it
+	// (handleMovedCursor): its columns and rowid are NULL until it moves.
+	nullRow bool
 }
 
-func (c *cursor) invalidate() { c.row, c.decoded = nil, false }
+func (c *cursor) invalidate() { c.row, c.decoded, c.nullRow = nil, false, false }
+
+// moveto is sqlite3VdbeCursorMoveto for a B-tree cursor whose position a
+// write saved (handleMovedCursor): it seeks its row again, and is a null
+// row if the row is gone.
+func (c *cursor) moveto() error {
+	if c.bt == nil || !c.bt.Moved() {
+		return nil
+	}
+	c.invalidate()
+	same, err := c.bt.Restore()
+	if err != nil {
+		return err
+	}
+	c.nullRow = !same
+	return nil
+}
 
 // VM runs a Program.
 type VM struct {
@@ -273,6 +329,17 @@ type VM struct {
 	// BeforeWrite, if set, is called before OP_Transaction begins writing;
 	// an error stops the program.
 	BeforeWrite func() error
+	// Peers, if set, are the cursors of every statement running on the
+	// connection (btree.Peers); otherwise the program's own.
+	Peers btree.Peers
+}
+
+// peers is what the program's writes check and save: Peers, or the VM.
+func (vm *VM) peers() btree.Peers {
+	if vm.Peers != nil {
+		return vm.Peers
+	}
+	return vm
 }
 
 // New prepares prog to run against the database behind p.
@@ -313,6 +380,13 @@ func (vm *VM) Step() (bool, error) {
 		if !strings.HasPrefix(err.Error(), "unsupported:") && vm.pager.RollbackMayDiffer() {
 			err = fmt.Errorf("unsupported: a statement that failed after changing more pages than sqlite3's page cache may hold, whose rollback sqlite3 may leave partly written (statement failed: %w)", err)
 		}
+		// sqlite3BtreeRollback with SQLITE_OK saves every cursor, which
+		// then seeks its row again in the content rolled back to.
+		if vm.pager.InWrite() {
+			if serr := btree.SaveAll(vm.peers(), 0, nil); serr != nil {
+				err = errors.Join(err, serr)
+			}
+		}
 		vm.pager.Rollback()
 	}
 	return row, err
@@ -342,6 +416,7 @@ func (vm *VM) Reset() {
 		format4:     true,
 		ParseSchema: vm.ParseSchema,
 		BeforeWrite: vm.BeforeWrite,
+		Peers:       vm.Peers,
 	}
 }
 
@@ -442,13 +517,28 @@ func (vm *VM) step() (bool, error) {
 				vm.regs[op.P2] = record.IntValue(c.eph.rowid())
 				break
 			}
-			r, err := vm.cursors[op.P1].bt.Rowid()
+			c := vm.cursors[op.P1]
+			if err := c.moveto(); err != nil {
+				return false, err
+			}
+			if c.nullRow {
+				vm.regs[op.P2] = record.Value{}
+				break
+			}
+			r, err := c.bt.Rowid()
 			if err != nil {
 				return false, err
 			}
 			vm.regs[op.P2] = record.IntValue(r)
 		case OpColumn:
 			c := vm.cursors[op.P1]
+			if err := c.moveto(); err != nil {
+				return false, err
+			}
+			if c.nullRow {
+				vm.regs[op.P3] = record.Value{}
+				break
+			}
 			if !c.decoded {
 				if err := vm.decodeRow(c); err != nil {
 					return false, err

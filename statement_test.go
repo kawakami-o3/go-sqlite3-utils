@@ -84,12 +84,13 @@ func TestSmallRollback(t *testing.T) {
 	}
 }
 
-// TestWriteWhileRunning: a write while another statement on the connection
-// is running is refused; sqlite3 would use a statement journal.
+// TestWriteWhileRunning: a write that sqlite3 runs under a statement
+// journal (a multi-row INSERT with a NOT NULL check) is refused while
+// another statement on the connection is running.
 func TestWriteWhileRunning(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2);")
+	db := sqlitecli.NewDB(t, "CREATE TABLE t(a NOT NULL); INSERT INTO t VALUES(1), (2);")
 	before, _ := os.ReadFile(db)
 	conn, err := sqlite.Open(db)
 	if err != nil {
@@ -98,7 +99,7 @@ func TestWriteWhileRunning(t *testing.T) {
 	defer conn.Close()
 	write := func(name string, want bool) {
 		t.Helper()
-		err := conn.Exec("INSERT INTO t VALUES(3)")
+		err := conn.Exec("INSERT INTO t VALUES(3), (4)")
 		if refused := strings.HasPrefix(errString(err), "unsupported:"); refused != want || (!want && err != nil) {
 			t.Errorf("%s: err = %v, want refused %v", name, err, want)
 		}
@@ -148,8 +149,9 @@ func TestWriteWhileRunning(t *testing.T) {
 	s.Close()
 	write("closed", false)
 
-	// EXPLAIN runs until Close even when finished.
-	s = prepare("EXPLAIN SELECT 1")
+	// EXPLAIN of a query that reads a table runs until Close even when
+	// finished.
+	s = prepare("EXPLAIN SELECT a FROM t")
 	for {
 		ok, err := s.Step()
 		if err != nil || !ok {

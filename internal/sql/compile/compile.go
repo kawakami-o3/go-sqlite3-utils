@@ -20,9 +20,13 @@ const (
 var errTooDeep = fmt.Errorf("Expression tree is too large (maximum depth %d)", maxExprDepth)
 
 type compiler struct {
-	tab      *schema.Table // the FROM table, or nil
-	tabName  string        // the name that qualifies its columns (alias or name)
-	analyzed bool          // the database has ANALYZE statistics
+	// multiWrite is Parse.isMultiWrite: the statement may change more
+	// than one row (sqlite3MultiWrite, or sqlite3BeginWriteOperation with
+	// setStatement).
+	multiWrite bool
+	tab        *schema.Table // the FROM table, or nil
+	tabName    string        // the name that qualifies its columns (alias or name)
+	analyzed   bool          // the database has ANALYZE statistics
 
 	ops           []vdbe.Op
 	nMem          int

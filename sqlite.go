@@ -3,6 +3,7 @@ package sqlite3utils
 import (
 	"errors"
 
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/compile"
@@ -31,11 +32,12 @@ const (
 type Conn struct {
 	pager  *pager.Pager
 	schema *schema.Schema
-	// active is the statements running, as sqlite3 counts them in
-	// db->nVdbeRead: a statement is added when it starts (sqlite3Step,
-	// READY to RUN) and removed when it halts (sqlite3VdbeHalt: it
-	// finished, failed, or was reset or closed while running).
-	active map[*Stmt]bool
+	// running is the statements running: added when a statement starts
+	// (sqlite3Step, READY to RUN) and removed when it halts
+	// (sqlite3VdbeHalt: it finished, failed, or was reset or closed while
+	// running). Those that are readers (Vdbe.bIsReader) are what sqlite3
+	// counts in db->nVdbeRead.
+	running map[*Stmt]bool
 }
 
 // Open opens the database file at path, creating it if it does not exist.
@@ -133,13 +135,15 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return err
 	}
 	if explain {
-		s.explain = true
+		s.explain, s.reader, s.writer, s.journal = true, prog.Reader, !prog.ReadOnly, false
 		s.columns, s.list, s.pos, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), 0, nil
 		return nil
 	}
 	vm := vdbe.New(prog, c.pager)
 	vm.ParseSchema = c.reloadSchema
 	vm.BeforeWrite = s.checkWrite
+	vm.Peers = c
+	s.reader, s.writer, s.journal = prog.Reader, !prog.ReadOnly, prog.UsesStmtJournal
 	s.columns, s.vm = prog.Columns, vm
 	return nil
 }
@@ -207,7 +211,10 @@ const (
 type Stmt struct {
 	conn    *Conn
 	explain bool // whether the statement is EXPLAIN
-	state   int
+	// reader is Vdbe.bIsReader, writer !Vdbe.readOnly, journal
+	// Vdbe.usesStmtJournal: see vdbe.Program.
+	reader, writer, journal bool
+	state                   int
 	// err is the error the last Step returned, which Reset returns.
 	err error
 	// closed is whether Close was called; a closed statement does not run.
@@ -241,17 +248,17 @@ func (s *Stmt) Step() (bool, error) {
 		s.reset()
 	}
 	if s.state == stateReady {
-		if s.conn.active == nil {
-			s.conn.active = map[*Stmt]bool{}
+		if s.conn.running == nil {
+			s.conn.running = map[*Stmt]bool{}
 		}
-		s.conn.active[s] = true
+		s.conn.running[s] = true
 		s.state = stateRun
 	}
 	ok, err := s.step()
 	if (!ok || err != nil) && !s.explain {
 		s.state = stateHalt
 		s.err = err
-		delete(s.conn.active, s)
+		delete(s.conn.running, s)
 	}
 	return ok, err
 }
@@ -272,7 +279,7 @@ func (s *Stmt) Reset() error {
 // counted), and the program is ready to run from its start.
 func (s *Stmt) reset() {
 	if s.state == stateRun {
-		delete(s.conn.active, s)
+		delete(s.conn.running, s)
 	}
 	if s.vm != nil {
 		s.vm.Reset()
@@ -280,19 +287,57 @@ func (s *Stmt) reset() {
 	s.pos, s.cur, s.err, s.state = 0, nil, nil, stateReady
 }
 
-// checkWrite refuses to begin writing while another statement on the
-// connection is running: sqlite3 then opens a statement journal for a
-// statement that may fail partway (OP_Transaction with db->nVdbeRead>1),
-// under which pages put on the freelist are written
-// (sqlite3PagerDontWrite does nothing) and a failure rolls back only the
-// statement. This package has no statement journal.
+// checkWrite is the test of OP_Transaction before it begins writing:
+// sqlite3 opens a statement journal when the statement uses one
+// (Vdbe.usesStmtJournal) and another reader is running (db->nVdbeRead>1).
+// Under it, pages put on the freelist are written (sqlite3PagerDontWrite
+// does nothing) and a failure rolls back only the statement. This package
+// has no statement journal, so it refuses that case; any other write runs
+// while the other statements are running, and their cursors on the table
+// it writes seek their rows again afterwards (btree.SaveAll).
+//
+// Another running statement that may write (only an EXPLAIN of a write:
+// a write returns no rows, so it never stops partway) keeps sqlite3 from
+// committing at this statement's halt: sqlite3VdbeHalt commits only when
+// db->nVdbeWrite==1, so the write would stay open until the EXPLAIN ends.
+// That is refused too.
+//
+// The pages the other statements' cursors hold stay in sqlite3's page
+// cache, so fewer changed pages fit before it spills (pager.SetPinned).
+// The count includes cursors on the table about to be written, which
+// SaveAll releases first: it errs low, refusing more.
 func (s *Stmt) checkWrite() error {
-	for o := range s.conn.active {
-		if o != s {
+	pinned := map[uint32]bool{}
+	for o := range s.conn.running {
+		if o == s {
+			continue
+		}
+		if s.journal && o.reader {
 			return errors.New("unsupported: writing while another statement on the connection is running")
 		}
+		if o.writer {
+			return errors.New("unsupported: writing while an EXPLAIN of a write on the connection is running")
+		}
+		if o.vm != nil {
+			o.vm.EachCursor(func(c *btree.Cursor) {
+				c.HeldPages(func(p uint32) { pinned[p] = true })
+			})
+		}
 	}
+	s.conn.pager.SetPinned(len(pinned))
 	return nil
+}
+
+// EachCursor calls f with each cursor of the statements running on the
+// connection (btree.Peers): a write saves those on the table it writes,
+// and checks the pages the others hold. A halted statement's cursors are
+// closed in sqlite3 (closeAllCursors), so they are left out.
+func (c *Conn) EachCursor(f func(*btree.Cursor)) {
+	for s := range c.running {
+		if s.vm != nil {
+			s.vm.EachCursor(f)
+		}
+	}
 }
 
 func (s *Stmt) step() (bool, error) {
@@ -338,7 +383,7 @@ func (s *Stmt) Column(i int) Value { return s.cur[i] }
 // has its changes discarded.
 func (s *Stmt) Close() error {
 	if s.conn != nil {
-		delete(s.conn.active, s)
+		delete(s.conn.running, s)
 		s.closed = true
 	}
 	if s.vm != nil {

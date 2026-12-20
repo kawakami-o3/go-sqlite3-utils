@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -31,7 +32,8 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
 		return c.program(1), nil
 	}
-	// sqlite3StartTable.
+	// sqlite3StartTable: sqlite3BeginWriteOperation(pParse, 1, iDb).
+	c.multiWrite = true
 	regRowid, regRoot, reg3 := c.newReg(), c.newReg(), c.newReg()
 	c.emit(vdbe.Op{Opcode: vdbe.OpReadCookie, P2: reg3, P3: metaFileFormat})
 	ifAddr := c.emit(vdbe.Op{Opcode: vdbe.OpIf, P1: reg3})
@@ -82,5 +84,24 @@ func (c *compiler) program(nCursors int) *vdbe.Program {
 			c.ops[i].P2 = c.labels[-p2-1]
 		}
 	}
-	return &vdbe.Program{Ops: c.ops, NumRegs: c.nMem, NumCursors: nCursors}
+	prog := &vdbe.Program{Ops: c.ops, NumRegs: c.nMem, NumCursors: nCursors, ReadOnly: true}
+	prog.UsesStmtJournal = c.multiWrite && vdbe.MayAbort(c.ops)
+	for i := range c.ops {
+		switch c.ops[i].Opcode {
+		case vdbe.OpJournalMode: // resolveP2Values
+			prog.Reader, prog.ReadOnly = true, false
+		case vdbe.OpTransaction:
+			prog.Reader = true
+			if c.ops[i].P2 != 0 {
+				prog.ReadOnly = false
+			}
+			// The comment sqlite3FinishCoding gives it (build.c 219).
+			j := 0
+			if prog.UsesStmtJournal {
+				j = 1
+			}
+			c.ops[i].Comment = fmt.Sprintf("usesStmtJournal=%d", j)
+		}
+	}
+	return prog
 }

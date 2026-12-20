@@ -81,8 +81,13 @@ func OptionsDiff(t testing.TB) string {
 	if err != nil {
 		t.Fatalf("sqlite3 pragma compile_options: %v", err)
 	}
+	return optionsDiff(strings.Fields(string(out)))
+}
+
+// optionsDiff compares the options listed with PinnedOptions.
+func optionsDiff(options []string) string {
 	have := map[string]bool{}
-	for _, o := range strings.Fields(string(out)) {
+	for _, o := range options {
 		if !strings.HasPrefix(o, "COMPILER=") {
 			have[o] = true
 		}
@@ -105,6 +110,47 @@ func OptionsDiff(t testing.TB) string {
 	}
 	sort.Strings(extra)
 	return "extra " + strings.Join(extra, " ") + "; missing " + strings.Join(missing, " ")
+}
+
+// StepsBin returns the path of sqlite3-steps (scripts/steps.c), which
+// scripts/build-sqlite.sh installs next to sqlite3. When it is missing,
+// the test fails if sqlite3 is the pinned build, which the script always
+// builds it with (so that a passing run means it ran), and is skipped
+// otherwise. It is skipped too when it is not built as the pinned sqlite3.
+func StepsBin(t testing.TB) string {
+	t.Helper()
+	p := filepath.Join(filepath.Dir(Bin(t)), "sqlite3-steps")
+	if _, err := os.Stat(p); err != nil {
+		if Version(t) == Pinned && OptionsDiff(t) == "" {
+			t.Fatalf("sqlite3-steps not found next to the pinned sqlite3 %s; run scripts/build-sqlite.sh again", Bin(t))
+		}
+		t.Skip("sqlite3-steps not found next to sqlite3; run scripts/build-sqlite.sh")
+	}
+	cmd := exec.Command(p, ":memory:")
+	cmd.Stdin = strings.NewReader("options\n")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("sqlite3-steps options: %v", err)
+	}
+	if d := optionsDiff(strings.Fields(string(out))); d != "" {
+		t.Skipf("sqlite3-steps is not the pinned build: %s", d)
+	}
+	return p
+}
+
+// Steps runs script on the database at path with sqlite3-steps (one
+// command a line: prepare, step, reset, finalize, exec) and returns its
+// output.
+func Steps(t testing.TB, path, script string) string {
+	t.Helper()
+	cmd := exec.Command(StepsBin(t), path)
+	cmd.Stdin = strings.NewReader(script)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("sqlite3-steps %s: %v: %s\nscript:\n%s", path, err, errOut.String(), script)
+	}
+	return out.String()
 }
 
 // Run feeds sql to sqlite3 on the database at path and returns its stdout.
