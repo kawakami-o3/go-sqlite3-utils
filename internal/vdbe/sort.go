@@ -238,15 +238,11 @@ func (vm *VM) decodeRow(c *cursor) error {
 		}
 		c.row = row
 	default:
-		payload, err := c.bt.Payload()
+		rec, err := c.bt.Record()
 		if err != nil {
 			return err
 		}
-		first, err := c.bt.PayloadFirst()
-		if err != nil {
-			return err
-		}
-		c.row, c.rec = nil, record.NewRow(payload, first)
+		c.row, c.rec = nil, rec
 	}
 	c.decoded = true
 	return nil
@@ -258,7 +254,7 @@ func (vm *VM) decodeRow(c *cursor) error {
 func (vm *VM) stepSort(op *Op) (bool, error) {
 	switch op.Opcode {
 	case OpSorterOpen:
-		vm.cursors[op.P1] = &cursor{sorter: &sorter{ki: op.P4.(*KeyInfo)}}
+		vm.setCursor(op.P1, &cursor{sorter: &sorter{ki: op.P4.(*KeyInfo)}})
 	case OpSorterInsert:
 		e, err := newEntry(vm.regs[op.P2])
 		if err != nil {
@@ -282,7 +278,7 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 			vm.pc = op.P2
 		}
 	case OpOpenPseudo:
-		vm.cursors[op.P1] = &cursor{pseudo: op.P2}
+		vm.setCursor(op.P1, &cursor{pseudo: op.P2})
 	case OpIdxInsert:
 		e, err := newEntry(vm.regs[op.P2])
 		if err != nil {

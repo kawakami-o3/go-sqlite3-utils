@@ -247,13 +247,15 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		}
 	}
 
-	// The rowid.
+	// The rowid. appendFlag: a new rowid from OP_NewRowid, likely past
+	// the last row.
+	appendFlag := false
 	if ipkColumn >= 0 {
 		appendRow := false
 		if yield == 0 {
 			if ipk := list[ipkColumn]; ipk.Op == parse.OpNull {
 				c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: regRowid})
-				appendRow = true
+				appendRow, appendFlag = true, true
 			} else {
 				c.code(ipk, regRowid)
 			}
@@ -266,6 +268,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		}
 	} else {
 		c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: regRowid})
+		appendFlag = true
 	}
 
 	// sqlite3GenerateConstraintChecks: NOT NULL, then the rowid.
@@ -289,7 +292,12 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 
 	// sqlite3CompleteInsertion.
 	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regData, P2: nCol, P3: regRec, P4: tableAffinity(t)})
-	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regRowid, P4: t.Name})
+	// OPFLAG_USESEEKRESULT: there is no REPLACE.
+	p5 := uint16(vdbe.FlagNChange | vdbe.FlagLastRowid | vdbe.FlagUseSeek)
+	if appendFlag {
+		p5 |= vdbe.FlagAppend
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regRowid, P4: t.Name, P5: p5})
 	if yield != 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: addrCont})
 		c.jumpHere(addrCont)

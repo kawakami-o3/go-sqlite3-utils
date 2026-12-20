@@ -32,6 +32,9 @@ const (
 	FlagNChange      = 0x01
 	FlagSavePosition = 0x02
 	FlagIsUpdate     = 0x04 // OPFLAG_ISUPDATE, for the update hook
+	FlagAppend       = 0x08 // OPFLAG_APPEND
+	FlagUseSeek      = 0x10 // OPFLAG_USESEEKRESULT
+	FlagLastRowid    = 0x20 // OPFLAG_LASTROWID
 )
 
 // ErrSchema is SQLITE_SCHEMA: the schema changed since the program was
@@ -77,6 +80,7 @@ func (vm *VM) openCursor(op *Op) error {
 	if op.P5&P2IsReg != 0 {
 		root = int(vm.regs[op.P2].Int)
 	}
+	vm.setCursor(op.P1, nil)
 	bt, err := btree.OpenTable(vm.pager, uint32(root), vm.peers())
 	if err != nil {
 		return err
@@ -126,12 +130,20 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 	case OpOpenWrite:
 		return true, vm.openCursor(op)
 	case OpNewRowid:
+		// sqlite3BtreeLast, then the rowid of the last row.
 		c := vm.cursors[op.P1]
-		last, _, err := c.bt.LastRowid()
-		if err != nil {
+		c.invalidate()
+		if err := c.bt.Last(); err != nil {
 			return true, err
 		}
-		c.invalidate()
+		var last int64
+		if !c.bt.Eof() {
+			r, err := c.bt.Rowid()
+			if err != nil {
+				return true, err
+			}
+			last = r
+		}
 		if last == math.MaxInt64 {
 			return true, errors.New("unsupported: a new rowid when the largest is 9223372036854775807")
 		}
@@ -143,7 +155,11 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			break
 		}
 		c.invalidate()
-		return true, c.bt.Insert(vm.regs[op.P3].Int, vm.regs[op.P2].Bytes)
+		fl := btree.InsertFlags{Append: op.P5&FlagAppend != 0, SavePosition: op.P5&FlagSavePosition != 0}
+		if op.P5&FlagUseSeek != 0 {
+			fl.SeekResult = c.seekResult
+		}
+		return true, c.bt.Insert(vm.regs[op.P3].Int, vm.regs[op.P2].Bytes, fl)
 	case OpMakeRecord:
 		vm.makeRecord(op)
 	case OpSoftNull:
@@ -172,7 +188,9 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		if err != nil {
 			return true, err
 		}
+		c.seekResult = 0
 		if !found {
+			c.seekResult = 1
 			vm.pc = op.P2
 		}
 	case OpInitCoroutine:
@@ -207,7 +225,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		}
 		vm.regs[op.P2] = intVal(int64(root))
 	case OpClose:
-		vm.cursors[op.P1] = nil
+		vm.setCursor(op.P1, nil)
 	case OpParseSchema:
 		if vm.ParseSchema != nil {
 			return true, vm.ParseSchema()
@@ -219,6 +237,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// OPFLAG_SAVEPOSITION the next Next goes to the row after it.
 		c := vm.cursors[op.P1]
 		c.invalidate()
+		c.seekResult = 0
 		if c.index != nil {
 			c.index.del()
 			break
@@ -231,10 +250,10 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// OP_OpenEphemeral: an index when P4 is a KeyInfo, else a rowid
 		// table.
 		if ki, ok := op.P4.(*KeyInfo); ok {
-			vm.cursors[op.P1] = &cursor{index: &index{ki: ki}}
+			vm.setCursor(op.P1, &cursor{index: &index{ki: ki}})
 			break
 		}
-		vm.cursors[op.P1] = &cursor{eph: &ephemeral{}}
+		vm.setCursor(op.P1, &cursor{eph: &ephemeral{}})
 	case OpNoop:
 	default:
 		return false, nil

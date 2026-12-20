@@ -31,7 +31,7 @@ func (c *Cursor) save() error {
 		return nil
 	}
 	if c.eof || len(c.stack) == 0 {
-		c.stack = c.stack[:0]
+		c.releaseAll()
 		c.positioned = false
 		return nil
 	}
@@ -43,7 +43,7 @@ func (c *Cursor) save() error {
 		idx, skip = idx-1, -1
 	}
 	if idx < 0 || idx >= leaf.nCells {
-		c.stack = c.stack[:0]
+		c.releaseAll()
 		c.positioned = false
 		return nil
 	}
@@ -52,7 +52,7 @@ func (c *Cursor) save() error {
 		return err
 	}
 	c.savedKey, c.skipNext = k, skip
-	c.stack = c.stack[:0]
+	c.releaseAll()
 	c.eof, c.requireSeek = true, true
 	return nil
 }

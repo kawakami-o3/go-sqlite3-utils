@@ -13,6 +13,12 @@ import (
 // Table rows live only on leaves, so the branch that deletes from an
 // interior page (index B-trees) is not ported.
 func (c *Cursor) Delete(savePosition bool) error {
+	if c.requireSeek {
+		// btreeRestoreCursorPosition; a row that is gone is not deleted.
+		if ok, err := c.Restore(); err != nil || !ok {
+			return err
+		}
+	}
 	if c.eof || len(c.stack) == 0 {
 		return errors.New("btree: cursor is not on a row")
 	}
@@ -24,21 +30,12 @@ func (c *Cursor) Delete(savePosition bool) error {
 	if err != nil {
 		return err
 	}
-	// saveAllCursors(pBt, pCur->pgnoRoot, pCur) (sqlite3BtreeDelete).
-	if err := SaveAll(c.peers, c.root, c); err != nil {
-		return err
-	}
 	b := newBtFor(c)
-	// The cursor's path, held while the cell goes and through balance.
-	pages := make([]*memPage, len(c.stack))
-	idxs := make([]int, len(c.stack))
-	for i := range c.stack {
-		pg, err := b.getAndInitPage(c.stack[i].pgno)
-		if err != nil {
-			return err
-		}
-		pages[i], idxs[i] = pg, c.stack[i].idx
-		b.hold(pg.pgno)
+	// The cursor's path, which it holds while the cell goes and through
+	// balance.
+	pages, idxs, err := b.path(c)
+	if err != nil {
+		return err
 	}
 	pg := pages[len(pages)-1]
 	iCellIdx := leaf.idx
@@ -66,6 +63,10 @@ func (c *Cursor) Delete(savePosition bool) error {
 		}
 	}
 
+	// saveAllCursors(pBt, pCur->pgnoRoot, pCur) (sqlite3BtreeDelete).
+	if err := SaveAll(c.peers, c.root, c); err != nil {
+		return err
+	}
 	if err := pg.write(); err != nil {
 		return err
 	}
@@ -77,7 +78,9 @@ func (c *Cursor) Delete(savePosition bool) error {
 		return err
 	}
 	if pg.nFree*3 > b.usable*2 {
-		if err := b.balance(pages, idxs); err != nil {
+		held, err := b.balance(pages, idxs)
+		c.adopt(held)
+		if err != nil {
 			return err
 		}
 	}
@@ -90,16 +93,29 @@ func (c *Cursor) Delete(savePosition bool) error {
 		c.skipNext = 1
 		return nil
 	}
-	// moveToRoot; with bPreserve, CURSOR_REQUIRESEEK on the saved key.
+	// moveToRoot; with bPreserve, btreeReleaseAllCursorPages and
+	// CURSOR_REQUIRESEEK on the saved key.
+	for len(c.stack) > 1 {
+		c.pop()
+	}
 	c.stack = c.stack[:0]
+	c.rootHeld = true
+	c.validNKey, c.atLast = false, false
 	c.eof = true
-	c.requireSeek = bPreserve == 1
 	c.savedKey = rowid
+	if bPreserve == 1 {
+		c.releaseAll()
+		c.requireSeek = true
+	}
 	return nil
 }
 
 // clearCell is BTREE_CLEAR_CELL (79812): it parses the leaf cell at
 // offset pCell and frees its overflow pages (clearCellOverflow, 79738).
+// Each overflow page but the last is fetched to read the next page number
+// (getOverflowPage); the last is only looked up in the page cache. No
+// overflow page of a cell being deleted is in use elsewhere: if one is, it
+// is not an overflow page.
 func (b *bt) clearCell(pg *memPage, pCell int) (cellInfo, error) {
 	info := pg.parseCell(pg.data[pCell:])
 	if uint32(info.nLocal) == info.nPayload {
@@ -111,27 +127,31 @@ func (b *bt) clearCell(pg *memPage, pCell int) (cellInfo, error) {
 	ovflPgno := get4(pg.data[pCell+info.nSize-4:])
 	ovflPageSize := uint32(b.usable - 4)
 	nOvfl := (info.nPayload - uint32(info.nLocal) + ovflPageSize - 1) / ovflPageSize
-	for ; nOvfl > 0; nOvfl-- {
+	for nOvfl > 0 {
+		nOvfl--
 		if ovflPgno < 2 || ovflPgno > b.p.PageCount() {
 			return info, corruptf("overflow page %d", ovflPgno)
 		}
-		// getOverflowPage reads the next page number, except on the last
-		// page. No overflow page of a cell being deleted is in use
-		// elsewhere: if one is, it is not an overflow page.
-		if b.refs(ovflPgno) > 0 {
-			return info, corruptf("overflow page %d is in use", ovflPgno)
-		}
-		ovfl, err := b.getPage(ovflPgno)
-		if err != nil {
-			return info, err
-		}
-		b.hold(ovflPgno)
+		var ovfl *memPage
 		iNext := uint32(0)
-		if nOvfl > 1 {
+		if nOvfl > 0 {
+			var err error
+			if ovfl, err = b.getPage(ovflPgno); err != nil {
+				return info, err
+			}
 			iNext = get4(ovfl.data)
+		} else {
+			ovfl = b.lookup(ovflPgno)
 		}
-		err = b.freePage(ovfl)
-		b.release(ovfl.pgno)
+		var err error
+		if ovfl != nil && b.refs(ovflPgno) != 1 {
+			err = corruptf("overflow page %d is in use", ovflPgno)
+		} else {
+			err = b.freePage(ovfl, ovflPgno)
+		}
+		if ovfl != nil {
+			b.release(ovflPgno)
+		}
 		if err != nil {
 			return info, err
 		}
@@ -167,11 +187,10 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 	if err != nil {
 		return err
 	}
-	if n := b.refs(pgno); pgno == 1 && n != 1 || pgno != 1 && n != 0 {
+	defer b.release(pgno)
+	if n := b.refs(pgno); pgno == 1 && n != 2 || pgno != 1 && n != 1 {
 		return corruptf("page %d to clear is in use", pgno)
 	}
-	b.hold(pgno)
-	defer b.release(pgno)
 	hdr := pg.hdrOffset
 	for i := 0; i < pg.nCell; i++ {
 		pCell := pg.findCell(i)
@@ -191,7 +210,7 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 		}
 	}
 	if freePageFlag&1 != 0 {
-		return b.freePage(pg)
+		return b.freePage(pg, pgno)
 	}
 	if err := pg.write(); err != nil {
 		return err
