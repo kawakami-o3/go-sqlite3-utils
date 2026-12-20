@@ -33,7 +33,11 @@ func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 
-	t, err := writeTable(u.Table.Schema, u.Table.Name, sch, "UPDATE")
+	var changes []string
+	for _, it := range u.Set {
+		changes = append(changes, it.Column)
+	}
+	t, err := writeTable(u.Table.Schema, u.Table.Name, sch, "UPDATE", changes)
 	if err != nil {
 		return nil, err
 	}

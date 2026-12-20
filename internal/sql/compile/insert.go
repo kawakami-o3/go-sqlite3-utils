@@ -67,7 +67,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		c.jumpHere(mv.fill - 1)
 	}
 
-	t, err := writeTable(ins.Schema, ins.Table, sch, "INSERT into")
+	t, err := writeTable(ins.Schema, ins.Table, sch, "INSERT into", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -420,8 +420,9 @@ func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
 
 // writeTable finds the table a writing statement names
 // (sqlite3SrcListLookup) and makes the checks of sqlite3IsReadOnly; verb
-// words the refusal of a view with triggers ("INSERT into").
-func writeTable(schemaName, name string, sch *schema.Schema, verb string) (*schema.Table, error) {
+// words the refusal of a view with triggers ("INSERT into"), and its first
+// word is the statement. changes are the columns an UPDATE sets.
+func writeTable(schemaName, name string, sch *schema.Schema, verb string, changes []string) (*schema.Table, error) {
 	tabName := name
 	if schemaName != "" {
 		tabName = schemaName + "." + name
@@ -451,8 +452,13 @@ func writeTable(schemaName, name string, sch *schema.Schema, verb string) (*sche
 		if err := viewError(t, sch, nil); err != nil {
 			return nil, err
 		}
-		if t.HasTriggers {
-			return nil, fmt.Errorf("unsupported: %s a view with triggers", verb)
+		// A view can be written to through the triggers that fire on
+		// the statement (sqlite3TriggersExist).
+		op, _, _ := strings.Cut(verb, " ")
+		for _, tr := range t.Triggers {
+			if tr.Fires(op, changes) {
+				return nil, fmt.Errorf("unsupported: %s a view with triggers", verb)
+			}
 		}
 		return nil, fmt.Errorf("cannot modify %s because it is a view", t.Name)
 	}
