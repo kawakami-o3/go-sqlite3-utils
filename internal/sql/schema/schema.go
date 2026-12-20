@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -87,6 +88,9 @@ type Table struct {
 	Conflict bool
 	// IsView is set for a view.
 	IsView bool
+	// autoIndexes is the number of automatic indexes of the table, or -1
+	// when not known.
+	autoIndexes int
 }
 
 // Index is an index on a table, described as far as needed to tell which
@@ -162,8 +166,24 @@ func Load(p *pager.Pager) (*Schema, error) {
 	// What sqlite3InitCallback checks of each row (corruptSchema): the
 	// first failure is kept and the rows are read on.
 	var bad error
-	indexNames := map[string]bool{}
 	mxPage := p.PageCount()
+	// The indexes made so far (sqlite3FindIndex), by name: their table,
+	// both folded. The automatic indexes of a table whose constraints
+	// were not read are not known: unknownAuto holds the prefix of their
+	// names.
+	indexTable := map[string]string{}
+	var unknownAuto []string
+	// The root page of each index, once set, by name
+	// (sqlite3IndexHasDuplicateRootPage).
+	indexRoot := map[string]uint32{}
+	dupRoot := func(name, tbl string, root uint32) bool {
+		for n, r := range indexRoot {
+			if r == root && n != name && indexTable[n] == tbl {
+				return true
+			}
+		}
+		return false
+	}
 	for err = c.First(); err == nil && !c.Eof(); err = c.Next() {
 		var row [5]record.Value
 		if row, err = readSchemaRow(c); err != nil {
@@ -191,28 +211,66 @@ func Load(p *pager.Pager) (*Schema, error) {
 			fail("")
 			continue
 		default:
-			// An index made for a PRIMARY KEY or UNIQUE constraint. Those
-			// are taken from the table's constraints; another name must
-			// be an index made before.
+			// An index made for a PRIMARY KEY or UNIQUE constraint when
+			// its table's row was read: the row gives its root page.
 			name := parse.FoldName(*argv[1])
-			if !strings.HasPrefix(name, "sqlite_autoindex_") && !indexNames[name] {
-				fail("orphan index")
+			tbl, ok := indexTable[name]
+			if !ok {
+				if !slices.ContainsFunc(unknownAuto, func(p string) bool { return strings.HasPrefix(name, p) }) {
+					fail("orphan index")
+				}
+				continue
 			}
+			root, ok := getUInt32(*argv[3])
+			if !ok || root < 2 || root > mxPage || dupRoot(name, tbl, root) {
+				fail("invalid rootpage")
+			}
+			indexRoot[name] = root
 			continue
 		}
 		root, ok := getUInt32(*argv[3])
 		if !ok || root > mxPage && mxPage > 0 {
 			fail("invalid rootpage")
 		}
+		// sqlite3CheckObjectName: the type, name and tbl_name columns
+		// must be those of the SQL. An index or a trigger looks for its
+		// table first. An object that fails is not made.
+		if kind, name, tbl, err := parse.ParseObjectHead(*sql); err == nil {
+			if kind == "index" || kind == "trigger" {
+				t, ok := s.tables[parse.FoldName(tbl)]
+				if !ok {
+					fail("no such table: main." + tbl)
+					continue
+				}
+				if kind == "index" && t.IsView {
+					fail("views may not be indexed")
+					continue
+				}
+				tbl = t.Name
+			}
+			if !sameName(argv[0], kind) || !sameName(argv[1], name) || !sameName(argv[2], tbl) {
+				fail("")
+				continue
+			}
+		}
 		var t *Table
 		switch row[0].TextString() {
 		case "table":
 			t = tableFromRow(row[:], root)
+			prefix := parse.FoldName("sqlite_autoindex_" + t.Name + "_")
+			if t.autoIndexes < 0 {
+				unknownAuto = append(unknownAuto, prefix)
+			}
+			for k := 1; k <= t.autoIndexes; k++ {
+				indexTable[prefix+strconv.Itoa(k)] = parse.FoldName(t.Name)
+			}
 		case "view":
 			name := row[1].TextString()
 			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name), IsView: true}
 		case "index":
-			indexNames[parse.FoldName(row[1].TextString())] = true
+			name := parse.FoldName(row[1].TextString())
+			indexTable[name] = parse.FoldName(row[2].TextString())
+			indexRoot[name] = root
 			ci, err := parse.ParseCreateIndex(row[4].TextString())
 			if err != nil {
 				ci = &parse.CreateIndex{Table: row[2].TextString(), Opaque: true}
@@ -324,6 +382,66 @@ func getUInt32(z string) (uint32, bool) {
 	return uint32(v), true
 }
 
+// sameName is sqlite3_stricmp(a, b) == 0 for a column that may be NULL.
+func sameName(a *string, b string) bool {
+	return a != nil && parse.EqualName(*a, b)
+}
+
+// autoIndexCount is the number of automatic indexes sqlite3 makes for the
+// constraints of a table: one for each PRIMARY KEY that is not the rowid
+// and each UNIQUE, but one for constraints of the same columns with the
+// same collations (sqlite3CreateIndex, ASC and DESC alike). ok is false
+// when a constraint is not a list of the table's columns.
+func autoIndexCount(ct *parse.CreateTable, t *Table) (n int, ok bool) {
+	type key struct {
+		cols  []int
+		colls []string
+	}
+	var keys []key
+	add := func(names, colls []string) bool {
+		var k key
+		for i, name := range names {
+			c := slices.IndexFunc(t.Columns, func(col Column) bool { return parse.EqualName(col.Name, name) })
+			if name == "" || c < 0 {
+				return false
+			}
+			coll := ""
+			if i < len(colls) {
+				coll = colls[i]
+			}
+			if coll == "" {
+				coll = t.Columns[c].Collate
+			}
+			if coll == "" {
+				coll = "BINARY"
+			}
+			k.cols, k.colls = append(k.cols, c), append(k.colls, coll)
+		}
+		if !slices.ContainsFunc(keys, func(o key) bool {
+			return slices.Equal(o.cols, k.cols) && slices.EqualFunc(o.colls, k.colls, parse.EqualName)
+		}) {
+			keys = append(keys, k)
+		}
+		return true
+	}
+	for i, cd := range ct.Columns {
+		if cd.Unique || cd.PrimaryKey && i != t.RowidAlias {
+			add([]string{cd.Name}, nil)
+		}
+	}
+	if len(ct.PrimaryKey) > 0 && !(len(ct.PrimaryKey) == 1 && t.RowidAlias >= 0) {
+		if !add(ct.PrimaryKey, ct.PrimaryKeyCollate) {
+			return 0, false
+		}
+	}
+	for i, u := range ct.Unique {
+		if !add(u, ct.UniqueCollate[i]) {
+			return 0, false
+		}
+	}
+	return len(keys), true
+}
+
 func lower(b byte) byte {
 	if 'A' <= b && b <= 'Z' {
 		return b + 'a' - 'A'
@@ -332,7 +450,7 @@ func lower(b byte) byte {
 }
 
 func tableFromRow(row []record.Value, root uint32) *Table {
-	t := &Table{Name: row[1].TextString(), Root: root, RowidAlias: -1}
+	t := &Table{Name: row[1].TextString(), Root: root, RowidAlias: -1, autoIndexes: -1}
 	ct, err := parse.ParseCreateTable(row[4].TextString())
 	if err != nil {
 		t.Unsupported = fmt.Errorf("table %s: %w", t.Name, err)
@@ -378,6 +496,11 @@ func tableFromRow(row []record.Value, root uint32) *Table {
 	}
 	for _, u := range ct.Unique {
 		t.Indexes = append(t.Indexes, Index{Columns: u})
+	}
+	// A WITHOUT ROWID table's PRIMARY KEY index has no row, and may be
+	// made last.
+	if n, ok := autoIndexCount(ct, t); ok && !ct.WithoutRowid {
+		t.autoIndexes = n
 	}
 	return t
 }

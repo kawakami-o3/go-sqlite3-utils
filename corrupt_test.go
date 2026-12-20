@@ -227,3 +227,83 @@ func TestCorruptSchema(t *testing.T) {
 		})
 	}
 }
+
+// TestCorruptSchemaObjects checks the automatic index rows and the type,
+// name and tbl_name columns against the SQL (sqlite3CheckObjectName), on
+// schemas written with writable_schema (issue #41).
+func TestCorruptSchemaObjects(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	const keys = "CREATE TABLE t(a UNIQUE, b, c, PRIMARY KEY(b), UNIQUE(c));"
+	const dups = "CREATE TABLE t(a, b COLLATE nocase, UNIQUE(a), UNIQUE(a), UNIQUE(a COLLATE nocase), UNIQUE(a DESC), " +
+		"UNIQUE(b), UNIQUE(b COLLATE NOCASE), UNIQUE(b COLLATE binary), UNIQUE(a, b), UNIQUE(b, a));"
+	const idx = "CREATE TABLE t(a); CREATE INDEX i ON t(a);"
+	const trig = "CREATE TABLE t(a); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;"
+	for _, c := range []struct {
+		name, setup, edit string
+	}{
+		{"automatic indexes", keys, ""},
+		{"automatic index past the count", keys, "INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_t_4', 't', 3, NULL)"},
+		{"automatic index in upper case", keys, "UPDATE sqlite_master SET name = 'SQLITE_AUTOINDEX_T_3' WHERE name = 'sqlite_autoindex_t_3'"},
+		{"automatic index rootpage 1", keys, "UPDATE sqlite_master SET rootpage = 1 WHERE name = 'sqlite_autoindex_t_2'"},
+		{"automatic index rootpage 0", keys, "UPDATE sqlite_master SET rootpage = 0 WHERE name = 'sqlite_autoindex_t_2'"},
+		{"automatic index past the file", keys, "UPDATE sqlite_master SET rootpage = 99 WHERE name = 'sqlite_autoindex_t_2'"},
+		{"automatic index root of a sibling", keys, "UPDATE sqlite_master SET rootpage = 3 WHERE name = 'sqlite_autoindex_t_2'"},
+		{"automatic index root of an explicit index", keys + "CREATE INDEX i ON t(a, b);",
+			"UPDATE sqlite_master SET rowid = 99 WHERE name = 'sqlite_autoindex_t_3'; " +
+				"UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE name = 'i') WHERE name = 'sqlite_autoindex_t_3'"},
+		{"automatic index root of another table's index", "CREATE TABLE u(x); CREATE INDEX ui ON u(x);" + keys,
+			"UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE name = 'ui') WHERE name = 'sqlite_autoindex_t_2'"},
+		{"automatic index root of the table", keys, "UPDATE sqlite_master SET rootpage = 2 WHERE name = 'sqlite_autoindex_t_2'"},
+		{"automatic index rootpage text", keys, "UPDATE sqlite_master SET rootpage = '3x' WHERE name = 'sqlite_autoindex_t_2'"},
+		{"automatic index before its table", keys, "UPDATE sqlite_master SET rowid = 99 WHERE name = 't'"},
+		{"automatic index of no table", keys, "INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_zz_1', 'zz', 3, NULL)"},
+		{"duplicate constraints", dups, ""},
+		{"duplicate constraints past the count", dups, "INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_t_7', 't', 2, NULL)"},
+		{"column collation", "CREATE TABLE t(a COLLATE nocase, UNIQUE(a), UNIQUE(a COLLATE NOCASE));",
+			"INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_t_2', 't', 2, NULL)"},
+		{"rowid alias without other keys", "CREATE TABLE t(x INTEGER PRIMARY KEY, y UNIQUE);",
+			"INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_t_2', 't', 2, NULL)"},
+		{"rowid alias", "CREATE TABLE t(x INTEGER PRIMARY KEY, y UNIQUE, UNIQUE(x));",
+			"INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_t_3', 't', 3, NULL)"},
+		{"INTEGER PRIMARY KEY DESC", "CREATE TABLE t(x INTEGER PRIMARY KEY DESC, y UNIQUE);",
+			"INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_t_3', 't', 3, NULL)"},
+		{"table-level PRIMARY KEY", "CREATE TABLE t(x INTEGER, y INT, z, PRIMARY KEY(x DESC)); CREATE TABLE u(y INT, PRIMARY KEY(y));",
+			"INSERT INTO sqlite_master VALUES ('index', 'sqlite_autoindex_t_1', 't', 3, NULL)"},
+		{"explicit index without sql", idx, "UPDATE sqlite_master SET sql = NULL WHERE name = 'i'"},
+		{"explicit index again with its root", idx,
+			"INSERT INTO sqlite_master SELECT 'index', 'i', 't', rootpage, NULL FROM sqlite_master WHERE name = 'i'"},
+		{"explicit index again with a sibling's root", idx + "CREATE INDEX i2 ON t(a);",
+			"INSERT INTO sqlite_master SELECT 'index', 'i', 't', rootpage, NULL FROM sqlite_master WHERE name = 'i2'"},
+		{"table name", "CREATE TABLE t(a);", "UPDATE sqlite_master SET name = 't2'"},
+		{"table name in upper case", "CREATE TABLE t(a);", "UPDATE sqlite_master SET name = 'T', tbl_name = 'T'"},
+		{"table tbl_name", "CREATE TABLE t(a);", "UPDATE sqlite_master SET tbl_name = 'x'"},
+		{"table type", "CREATE TABLE t(a);", "UPDATE sqlite_master SET type = 'view'"},
+		{"table type NULL", "CREATE TABLE t(a);", "UPDATE sqlite_master SET type = NULL"},
+		{"index type", "CREATE TABLE t(a);", "UPDATE sqlite_master SET type = 'index'"},
+		{"index tbl_name", idx, "UPDATE sqlite_master SET tbl_name = 'x' WHERE name = 'i'"},
+		{"index name", idx, "UPDATE sqlite_master SET name = 'j' WHERE name = 'i'"},
+		{"index of no table", idx, "UPDATE sqlite_master SET sql = 'CREATE INDEX i ON zz(a)' WHERE name = 'i'"},
+		{"index before its table", idx, "UPDATE sqlite_master SET rowid = 99 WHERE name = 't'"},
+		{"index of a view", "CREATE VIEW v AS SELECT 1;" + idx,
+			"UPDATE sqlite_master SET sql = 'CREATE INDEX i ON v(a)', tbl_name = 'v' WHERE name = 'i'"},
+		{"view tbl_name", "CREATE TABLE t(a); CREATE VIEW v AS SELECT 1;", "UPDATE sqlite_master SET tbl_name = 'x' WHERE name = 'v'"},
+		{"trigger tbl_name", trig, "UPDATE sqlite_master SET tbl_name = 'x' WHERE name = 'tr'"},
+		{"trigger of no table", trig,
+			"UPDATE sqlite_master SET sql = 'CREATE TRIGGER tr AFTER INSERT ON zz BEGIN SELECT 1; END' WHERE name = 'tr'"},
+		{"quoted and qualified names", "CREATE TABLE \"T t\"(a); CREATE INDEX main.\"I\" ON \"T t\"(a); " +
+			"CREATE TRIGGER IF NOT EXISTS main.tr AFTER UPDATE OF a ON \"T t\" BEGIN SELECT 1; END; CREATE TABLE t(a);", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			db := filepath.Join(t.TempDir(), "s.db")
+			sqlitecli.Run(t, db, ".dbconfig defensive off\nPRAGMA page_size=1024; "+c.setup+
+				"PRAGMA writable_schema=ON; "+c.edit+";\n")
+			data, err := os.ReadFile(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			diffCorrupt(t, data, []string{"SELECT 1"})
+		})
+	}
+}
