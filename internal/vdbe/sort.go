@@ -114,8 +114,8 @@ func (x *index) search(pred func(vals []record.Value) bool) (b, i int) {
 }
 
 // insert is OP_IdxInsert: n fields compared as an index B-tree compares
-// them (sqlite3VdbeRecordCompare with default_rc 0), the record going
-// after those equal to it. The cursor is left on it.
+// them (sqlite3VdbeRecordCompare with default_rc 0), the record taking
+// the place of one equal to it. The cursor is left on it.
 func (x *index) insert(e entry, n int) {
 	if len(x.blocks) == 0 {
 		x.blocks = [][]entry{{e}}
@@ -123,8 +123,14 @@ func (x *index) insert(e entry, n int) {
 		return
 	}
 	b, i := x.search(func(vals []record.Value) bool {
-		return recordCompare(vals, e.vals, x.ki, n, 0) > 0
+		return recordCompare(vals, e.vals, x.ki, n, 0) >= 0
 	})
+	if b < len(x.blocks) && recordCompare(x.blocks[b][i].vals, e.vals, x.ki, n, 0) == 0 {
+		// The btree overwrites a record whose key compares equal.
+		x.blocks[b][i] = e
+		x.b, x.i = b, i
+		return
+	}
 	if b == len(x.blocks) {
 		b = len(x.blocks) - 1
 		i = len(x.blocks[b])
@@ -170,6 +176,22 @@ func (x *index) next() {
 	}
 	if x.i++; x.i >= len(x.blocks[x.b]) {
 		x.b, x.i = x.b+1, 0
+	}
+}
+
+// prev moves to the record before the current one (OP_Prev), or EOF.
+func (x *index) prev() {
+	if x.eof() {
+		return
+	}
+	switch {
+	case x.i > 0:
+		x.i--
+	case x.b > 0:
+		x.b--
+		x.i = len(x.blocks[x.b]) - 1
+	default:
+		x.b, x.i = len(x.blocks), 0
 	}
 }
 
@@ -312,6 +334,12 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 	case OpPrev:
 		c := vm.cursors[op.P1]
 		c.invalidate()
+		if c.index != nil {
+			if c.index.prev(); !c.index.eof() {
+				vm.pc = op.P2
+			}
+			break
+		}
 		if err := c.bt.Prev(); err != nil {
 			return true, err
 		}

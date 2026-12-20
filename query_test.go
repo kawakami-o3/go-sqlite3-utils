@@ -596,8 +596,6 @@ func TestUnsupported(t *testing.T) {
 	t.Parallel()
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
-		"SELECT a FROM p WHERE rowid IN (1, 2)",
-		"SELECT a FROM p WHERE rowid IN (1, 2, 3) AND a > 0",
 		"SELECT a FROM p WHERE rowid IN (1, 2) OR rowid = 5",
 		"SELECT a FROM p WHERE a IN (SELECT 1)",
 		"SELECT a FROM p WHERE a IN p",
@@ -605,7 +603,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT a FROM p WHERE (a, b) IN ((1, 2))",
 		"SELECT (SELECT 1)",
 		"SELECT EXISTS (SELECT 1)",
-		"SELECT a FROM p WHERE rowid = 1 OR rowid = 2",
 		"SELECT a FROM p WHERE rowid = 1 OR rowid > 5",
 		"SELECT a FROM p WHERE (rowid = 1 AND a = 1) OR rowid = 2",
 		"SELECT a FROM p WHERE rowid GLOB 'abc' OR rowid = 2",
@@ -918,6 +915,8 @@ func TestAnalyzedTables(t *testing.T) {
 		CREATE TABLE r(a, b);
 		CREATE INDEX ra ON r(a);
 		INSERT INTO r SELECT a, b FROM ix2;
+		CREATE TABLE u(a INTEGER PRIMARY KEY, b);
+		INSERT INTO u SELECT rowid, b FROM ix2;
 		ANALYZE;`)
 	for _, q := range []string{
 		"SELECT c FROM ix2 WHERE b = 'b7'",
@@ -927,6 +926,10 @@ func TestAnalyzedTables(t *testing.T) {
 		"SELECT b FROM t WHERE id GLOB 'a*'",
 		"SELECT b FROM t WHERE id BETWEEN 5 AND 9",
 		"SELECT b FROM s WHERE id > 290",
+		// sqlite_stat1 holds the row count of u, which weighs an IN or
+		// OR loop against a scan differently.
+		"SELECT b FROM u WHERE a IN (1, 2)",
+		"SELECT b FROM u WHERE a = 1 OR a = 2",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.Contains(err.Error(), "unsupported") {
@@ -938,6 +941,7 @@ func TestAnalyzedTables(t *testing.T) {
 		"SELECT * FROM sqlite_stat1",
 		"SELECT b FROM t WHERE b = 'b7'",
 		"SELECT b FROM r WHERE rowid > 290",
+		"SELECT b FROM u WHERE a > 290",
 	})
 }
 

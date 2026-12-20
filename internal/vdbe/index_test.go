@@ -18,8 +18,13 @@ type sliceIndex struct {
 
 func (x *sliceIndex) insert(e entry, n int) {
 	i := sort.Search(len(x.recs), func(i int) bool {
-		return recordCompare(x.recs[i].vals, e.vals, x.ki, n, 0) > 0
+		return recordCompare(x.recs[i].vals, e.vals, x.ki, n, 0) >= 0
 	})
+	x.idx = i
+	if i < len(x.recs) && recordCompare(x.recs[i].vals, e.vals, x.ki, n, 0) == 0 {
+		x.recs[i] = e
+		return
+	}
 	x.recs = append(x.recs, entry{})
 	copy(x.recs[i+1:], x.recs[i:])
 	x.recs[i] = e
@@ -41,13 +46,18 @@ func TestIndexBlocks(t *testing.T) {
 	for _, bs := range []int{2, 4, 256} {
 		restore := blockSize
 		blockSize = bs
-		testIndexBlocks(t, bs)
+		// An insert compares the key alone (n 1: an equal key is
+		// overwritten) or the whole record, the same n throughout, as
+		// each kind of ephemeral index does.
+		for n := 1; n <= 2; n++ {
+			testIndexBlocks(t, bs, n)
+		}
 		blockSize = restore
 	}
 }
 
-func testIndexBlocks(t *testing.T, bs int) {
-	r := rand.New(rand.NewSource(int64(bs)))
+func testIndexBlocks(t *testing.T, bs, nInsert int) {
+	r := rand.New(rand.NewSource(int64(bs*10 + nInsert)))
 	// Two fields: a key with many duplicates (some NULL), descending, and
 	// a sequence number, as in ORDER BY ... LIMIT.
 	ki := &KeyInfo{NKey: 2, Colls: []Collation{nil, nil}, Flags: []uint8{OrderDesc, 0}}
@@ -88,13 +98,10 @@ func testIndexBlocks(t *testing.T, bs int) {
 	for step := 0; step < 4000; step++ {
 		switch op := r.Intn(10); {
 		case op < 5:
-			// Insert on the key alone (n 1, duplicates go after) or the
-			// whole record.
 			e := rec(r.Int63n(50)-3, seq)
 			seq++
-			n := 1 + r.Intn(2)
-			got.insert(e, n)
-			want.insert(e, n)
+			got.insert(e, nInsert)
+			want.insert(e, nInsert)
 			check(step, "insert")
 		case op < 6:
 			got.last()

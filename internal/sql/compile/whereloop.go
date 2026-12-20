@@ -24,17 +24,22 @@ type whereLoop struct {
 	// (WHERE_ONEPASS_DESIRED): onePassSingle for a rowid lookup
 	// (WHERE_ONEROW), else onePassMulti.
 	onePass int
+	// The IN loop around the rowid lookup: its cursor, Next or Prev, and
+	// the address it goes back to.
+	inCur int
+	inOp  vdbe.Opcode
+	inTop int
 }
 
 // whereBegin codes the WHERE loop over c.tab (if any) after the terms of w
-// were analyzed: the terms that read no table, the table opened, the rowid
-// lookup or range or full scan, and the other terms.
+// were analyzed and pl planned: the terms that read no table, the table
+// opened, the loop pl chose, and the other terms.
 //
 // desire is the one-pass loop asked for: onePassOff (none), onePassSingle
 // (WHERE_ONEPASS_DESIRED: only for a single-row lookup) or onePassMulti
 // (with WHERE_ONEPASS_MULTIROW: any loop). A one-pass loop opens the table
 // with OP_OpenWrite (P4 nColWrite), others with OP_OpenRead (P4 nColRead).
-func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *whereLoop {
+func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, desire, nColRead, nColWrite int) *whereLoop {
 	const cur = 0
 	l := &whereLoop{cur: cur}
 	brk, cont := c.newLabel(), c.newLabel()
@@ -51,14 +56,14 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 
 	loopOp, loopStart := vdbe.Opcode(0), 0
 	if c.tab != nil {
-		eq := w.firstRowid(parse.OpEq, parse.OpIs)
-		if w.rowidByEquivalence() && c.unsupported == nil {
-			c.unsupported = fmt.Errorf("unsupported: rowid constraint through a column equivalence")
+		lp := pl.loop
+		if w.rowidByEquivalence() {
+			c.setUnsupported(fmt.Errorf("unsupported: rowid constraint through a column equivalence"))
 		}
 		switch {
-		case eq >= 0 && desire != onePassOff:
+		case lp.kind == loopEq && desire != onePassOff:
 			l.onePass = onePassSingle
-		case eq < 0 && desire == onePassMulti:
+		case lp.kind != loopEq && desire == onePassMulti:
 			l.onePass = onePassMulti
 		}
 		if l.onePass != onePassOff {
@@ -66,17 +71,44 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 		} else {
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColRead, Comment: c.tab.Name})
 		}
-		if eq >= 0 {
+		switch lp.kind {
+		case loopEq:
 			// codeEqualityTerm, then a single-row lookup.
 			reg := c.newReg()
-			r := c.codeTarget(w.terms[eq].e.Right, reg)
-			w.disable(eq)
+			r := c.codeTarget(lp.eq.t.e.Right, reg)
+			w.disable(lp.eq.i)
 			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: r})
-		} else {
+		case loopIN:
+			// codeEqualityTerm with an IN: the values from an ephemeral
+			// index, each one a rowid lookup (wherecode.c Case 2).
+			reg := c.newReg()
+			iTab := c.nTab
+			c.nTab++
+			c.codeRhsOfIN(lp.eq.t.e, iTab)
+			first, next := vdbe.OpRewind, vdbe.OpNext
+			if pl.rev {
+				first, next = vdbe.OpLast, vdbe.OpPrev
+			}
+			c.emit(vdbe.Op{Opcode: first, P1: iTab, P2: brk})
+			top := c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: 0, P3: reg})
+			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: reg, P2: cont})
+			w.disable(lp.eq.i)
+			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: reg})
+			l.inCur, l.inOp, l.inTop = iTab, next, top
+		default:
 			// A rowid range (wherecode.c Case 3) or a full scan (Case 6);
-			// backwards, the bounds swap.
-			start, end := w.rowidRange()
-			if w.rev {
+			// backwards, the bounds swap. An OR loop is not implemented:
+			// the statement is refused, and a scan stands in for it.
+			start, end := -1, -1
+			if lp.kind == loopRange {
+				if lp.btm.t != nil {
+					start = lp.btm.i
+				}
+				if lp.top.t != nil {
+					end = lp.top.i
+				}
+			}
+			if pl.rev {
 				start, end = end, start
 			}
 			if start >= 0 {
@@ -84,7 +116,7 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 				r := c.codeTemp(x.Right)
 				w.disable(start)
 				c.emit(vdbe.Op{Opcode: moveOps[x.Op], P1: cur, P2: brk, P3: r})
-			} else if w.rev {
+			} else if pl.rev {
 				c.emit(vdbe.Op{Opcode: vdbe.OpLast, P1: cur, P2: brk})
 			} else {
 				c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: cur, P2: brk})
@@ -97,11 +129,11 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 				c.code(x.Right, endReg)
 				strict := x.Op == parse.OpLt || x.Op == parse.OpGt
 				switch {
-				case strict && w.rev:
+				case strict && pl.rev:
 					testOp = vdbe.OpLe
 				case strict:
 					testOp = vdbe.OpGe
-				case w.rev:
+				case pl.rev:
 					testOp = vdbe.OpLt
 				default:
 					testOp = vdbe.OpGt
@@ -109,7 +141,7 @@ func (c *compiler) whereBegin(w *whereClause, desire, nColRead, nColWrite int) *
 				w.disable(end)
 			}
 			loopOp, loopStart = vdbe.OpNext, c.addr()
-			if w.rev {
+			if pl.rev {
 				loopOp = vdbe.OpPrev
 			}
 			if testOp != 0 {
@@ -144,6 +176,9 @@ func (c *compiler) whereEnd(l *whereLoop) {
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {
 		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.cur, P2: l.loopStart, P5: 1})
+	}
+	if l.inOp != 0 {
+		c.emit(vdbe.Op{Opcode: l.inOp, P1: l.inCur, P2: l.inTop})
 	}
 	c.resolveLabel(l.brk)
 }

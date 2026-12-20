@@ -135,7 +135,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if chngRowid {
 		desire = onePassSingle
 	}
-	l := c.whereBegin(w, desire, colUsed(nil, where, nil), nCol)
+	l := c.whereBegin(w, c.plan(w, planReq{}), desire, colUsed(nil, where, nil), nCol)
 	if l.onePass != onePassSingle {
 		c.multiWrite = true // sqlite3MultiWrite (update.c 769)
 	}
