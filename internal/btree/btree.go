@@ -111,8 +111,12 @@ func (f *frame) key(i int) (int64, error) {
 type Cursor struct {
 	p     *pager.Pager
 	root  uint32
+	peers Peers
 	stack []frame
 	eof   bool
+	// positioned is set once the cursor has moved to a row or to EOF, from
+	// when it holds at least its root (see heldPages).
+	positioned bool
 	// After Delete: skipNext keeps the next Next from moving the leaf's
 	// index (CURSOR_SKIPNEXT); requireSeek makes it seek savedKey, the
 	// deleted rowid (CURSOR_REQUIRESEEK).
@@ -122,9 +126,11 @@ type Cursor struct {
 }
 
 // OpenTable opens a cursor on the table B-tree rooted at page root.
-// The cursor is positioned nowhere until First is called.
-func OpenTable(p *pager.Pager, root uint32) (*Cursor, error) {
-	c := &Cursor{p: p, root: root, eof: true}
+// The cursor is positioned nowhere until First is called. peers, which
+// may be nil, are the statement's cursors, this one among them once it is
+// open: a write through any of them checks the pages the others hold.
+func OpenTable(p *pager.Pager, root uint32, peers Peers) (*Cursor, error) {
+	c := &Cursor{p: p, root: root, peers: peers, eof: true}
 	if _, err := c.load(root); err != nil {
 		return nil, err
 	}
@@ -217,6 +223,7 @@ func (c *Cursor) First() error {
 	c.stack = c.stack[:0]
 	c.eof = false
 	c.skipNext, c.requireSeek = false, false
+	c.positioned = true
 	if err := c.descend(c.root); err != nil {
 		return err
 	}
@@ -253,6 +260,7 @@ func (c *Cursor) moveTo(key int64) error {
 	c.stack = c.stack[:0]
 	c.eof = false
 	c.skipNext, c.requireSeek = false, false
+	c.positioned = true
 	pgno := c.root
 	for {
 		if len(c.stack) >= maxDepth {
@@ -294,6 +302,7 @@ func (c *Cursor) Last() error {
 	c.stack = c.stack[:0]
 	c.eof = false
 	c.skipNext, c.requireSeek = false, false
+	c.positioned = true
 	pgno := c.root
 	for {
 		if len(c.stack) >= maxDepth {

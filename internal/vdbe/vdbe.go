@@ -286,6 +286,18 @@ func New(prog *Program, p *pager.Pager) *VM {
 	}
 }
 
+// EachCursor calls f with each open B-tree cursor of the program
+// (btree.Peers): the pages they hold count as in use when a write checks
+// for a corrupt freelist or overflow chain. A cursor closed (OP_Close) or
+// replaced in its slot is gone from vm.cursors, and so from this list.
+func (vm *VM) EachCursor(f func(*btree.Cursor)) {
+	for _, c := range vm.cursors {
+		if c != nil && c.bt != nil {
+			f(c.bt)
+		}
+	}
+}
+
 // Row returns the current result row. It is valid until the next Step.
 func (vm *VM) Row() []record.Value { return vm.result }
 

@@ -67,10 +67,16 @@ func (b *bt) balance(pages []*memPage, idxs []int) error {
 			if err != nil {
 				return err
 			}
+			b.hold(child.pgno) // the cursor's apPage[1]
 			pages = []*memPage{pPage, child}
 			idxs = []int{0, 0}
 			iPage = 1
 			continue
+		}
+		// A page other than the root with another reference is one of its
+		// own ancestors, or in another cursor's path.
+		if b.refs(pPage.pgno) > 1 {
+			return corruptf("page %d to balance is in use", pPage.pgno)
 		}
 		pParent := pages[iPage-1]
 		iIdx := idxs[iPage-1]
@@ -93,6 +99,7 @@ func (b *bt) balance(pages []*memPage, idxs []int) error {
 			return err
 		}
 		pPage.nOverflow = 0
+		b.release(pPage.pgno) // releasePage(pPage); pCur->iPage--
 		iPage--
 	}
 }
@@ -107,6 +114,8 @@ func (b *bt) balanceQuick(pParent, pPage *memPage) error {
 	if err != nil {
 		return err
 	}
+	b.hold(pNew.pgno)
+	defer b.release(pNew.pgno)
 	pCell := pPage.apOvfl[0]
 	szCell := pPage.cellSize(pCell)
 	pNew.zeroPage(ptfIntKey | ptfLeafData | ptfLeaf)
@@ -422,6 +431,18 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 		abDone [nb + 2]bool
 		nNew   int
 	)
+	// balance_cleanup: the old pages not reused and the new pages are
+	// released, by the numbers they have then.
+	defer func() {
+		for _, pg := range apOld {
+			if pg != nil {
+				b.release(pg.pgno)
+			}
+		}
+		for _, pg := range apNew[:nNew] {
+			b.release(pg.pgno)
+		}
+	}()
 
 	// Find the siblings: the page and the ones on either side of it.
 	i := pParent.nOverflow + pParent.nCell
@@ -449,6 +470,7 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 		if err != nil {
 			return err
 		}
+		b.hold(pg.pgno)
 		apOld[i] = pg
 		if pg.nFree < 0 {
 			if err := pg.computeFreeSpace(); err != nil {
@@ -648,19 +670,28 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			pNew := apOld[i]
 			apNew[i] = pNew
 			apOld[i] = nil
+			nNew++
 			if err := pNew.write(); err != nil {
 				return err
 			}
-			nNew++
+			// The reference apOld took, and the cursor's on its own page.
+			want := 1
+			if i == iParentIdx-nxDiv {
+				want = 2
+			}
+			if b.refs(pNew.pgno) != want {
+				return corruptf("page %d to reuse is in use", pNew.pgno)
+			}
 		} else {
 			pNew, err := b.allocate(pgno)
 			if err != nil {
 				return err
 			}
-			pgno = pNew.pgno
-			pNew.zeroPage(pageFlags)
+			b.hold(pNew.pgno)
 			apNew[i] = pNew
 			nNew++
+			pgno = pNew.pgno
+			pNew.zeroPage(pageFlags)
 			cntOld[i] = arr.nCell
 		}
 	}
@@ -679,6 +710,8 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			if err := b.p.Swap(pgnoA, pgnoB); err != nil {
 				return err
 			}
+			// The references move with the pages (sqlite3PagerRekey).
+			b.held[pgnoA], b.held[pgnoB] = b.held[pgnoB], b.held[pgnoA]
 			apNew[i].pgno, apNew[iB].pgno = pgnoB, pgnoA
 			b.pages[pgnoA], b.pages[pgnoB] = apNew[iB], apNew[i]
 		}

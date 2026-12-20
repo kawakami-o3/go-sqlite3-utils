@@ -149,7 +149,7 @@ func Load(p *pager.Pager) (*Schema, error) {
 	}
 	s.Cookie = binary.BigEndian.Uint32(h[40:])
 	triggers := map[string]bool{}
-	c, err := btree.OpenTable(p, 1)
+	c, err := btree.OpenTable(p, 1, nil)
 	if err != nil {
 		return nil, err
 	}

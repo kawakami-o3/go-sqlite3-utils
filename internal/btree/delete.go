@@ -24,7 +24,8 @@ func (c *Cursor) Delete(savePosition bool) error {
 	if err != nil {
 		return err
 	}
-	b := newBt(c.p)
+	b := newBtFor(c)
+	// The cursor's path, held while the cell goes and through balance.
 	pages := make([]*memPage, len(c.stack))
 	idxs := make([]int, len(c.stack))
 	for i := range c.stack {
@@ -33,6 +34,7 @@ func (c *Cursor) Delete(savePosition bool) error {
 			return err
 		}
 		pages[i], idxs[i] = pg, c.stack[i].idx
+		b.hold(pg.pgno)
 	}
 	pg := pages[len(pages)-1]
 	iCellIdx := leaf.idx
@@ -121,17 +123,23 @@ func (b *bt) clearCell(pg *memPage, pCell int) (cellInfo, error) {
 			return info, corruptf("overflow page %d", ovflPgno)
 		}
 		// getOverflowPage reads the next page number, except on the last
-		// page. The check that the page is not in use elsewhere
-		// (sqlite3PagerPageRefcount) is not made: pages are not counted.
+		// page. No overflow page of a cell being deleted is in use
+		// elsewhere: if one is, it is not an overflow page.
+		if b.refs(ovflPgno) > 0 {
+			return info, corruptf("overflow page %d is in use", ovflPgno)
+		}
 		ovfl, err := b.getPage(ovflPgno)
 		if err != nil {
 			return info, err
 		}
+		b.hold(ovflPgno)
 		iNext := uint32(0)
 		if nOvfl > 1 {
 			iNext = get4(ovfl.data)
 		}
-		if err := b.freePage(ovfl); err != nil {
+		err = b.freePage(ovfl)
+		b.release(ovfl.pgno)
+		if err != nil {
 			return info, err
 		}
 		ovflPgno = iNext
@@ -141,15 +149,16 @@ func (b *bt) clearCell(pg *memPage, pCell int) (cellInfo, error) {
 
 // ClearTable deletes every row of the table B-tree rooted at root, leaving
 // the root an empty leaf (sqlite3BtreeClearTable, 83051).
-func ClearTable(p *pager.Pager, root uint32) error {
+func ClearTable(p *pager.Pager, root uint32, peers Peers) error {
 	b := newBt(p)
+	b.root, b.peers = root, peers
 	return b.clearDatabasePage(root, 0)
 }
 
 // clearDatabasePage (82979): the children of each cell, then the cell's
 // overflow pages, then the right-most child; then the page itself is freed
-// (bit 0 of freePageFlag) or, for the root, made an empty leaf. The check
-// that the page is not in use elsewhere is not made.
+// (bit 0 of freePageFlag) or, for the root, made an empty leaf. A page in
+// use elsewhere, such as an ancestor, is corrupt.
 func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 	if pgno > b.p.PageCount() {
 		return corruptf("page %d past the end of the file", pgno)
@@ -161,6 +170,11 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 	if err != nil {
 		return err
 	}
+	if n := b.refs(pgno); pgno == 1 && n != 1 || pgno != 1 && n != 0 {
+		return corruptf("page %d to clear is in use", pgno)
+	}
+	b.hold(pgno)
+	defer b.release(pgno)
 	hdr := pg.hdrOffset
 	for i := 0; i < pg.nCell; i++ {
 		pCell := pg.findCell(i)
