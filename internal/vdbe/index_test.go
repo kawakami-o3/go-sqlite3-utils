@@ -68,7 +68,7 @@ func testIndexBlocks(t *testing.T, bs, nInsert int) {
 		}
 		return entry{vals: []record.Value{v, {Type: record.Integer, Int: seq}}}
 	}
-	got := &index{ki: ki}
+	got := newIndex(ki)
 	want := &sliceIndex{ki: ki}
 	check := func(step int, what string) {
 		t.Helper()

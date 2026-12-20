@@ -39,6 +39,12 @@ func TestUpdate(t *testing.T) {
 		{name: "rowid IN", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"UPDATE t SET b = 'y' WHERE a IN (3, 1, 1500, 9999)", "UPDATE t SET b = b || 'z' WHERE a = 10 OR a = 20",
 				"UPDATE t SET a = a + 5000 WHERE a IN (4, 5, 6)", reuse}},
+		// One search per OR alternative: two passes, the RowSet skipping a
+		// row the alternatives share.
+		{name: "rowid OR", setup: tableSetup(1024, 2000, "i", sizes),
+			stmts: []string{"UPDATE t SET b = b || 'o' WHERE a < 30 OR a > 1950", "UPDATE t SET b = b || 'p' WHERE a < 100 OR a < 200",
+				"UPDATE t SET b = 'q' WHERE (a < 500 OR a > 1800) AND a IN (3, 7, 1900, 1999)",
+				"UPDATE t SET a = a + 5000 WHERE a < 5 OR a > 1990", reuse}},
 		{name: "shrink", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"UPDATE t SET b = 'y' WHERE a % 2 = 0", "UPDATE t SET b = NULL WHERE a < 1000", reuse}},
 		{name: "overflow", setup: tableSetup(1024, 300, "i", "3000"),

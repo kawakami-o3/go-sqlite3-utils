@@ -590,19 +590,13 @@ func TestQueryErrors(t *testing.T) {
 	diffQueries(t, db, queries)
 }
 
-// TestUnsupported checks that what is left for later features fails with
-// an "unsupported" error instead of a wrong result.
-func TestUnsupported(t *testing.T) {
+// TestRowidOr compares ORs of rowid constraints, which sqlite3 may search
+// one alternative at a time.
+func TestRowidOr(t *testing.T) {
 	t.Parallel()
 	db := sqlitecli.NewDB(t, valuesSetup)
-	queries := []string{
+	diffQueries(t, db, []string{
 		"SELECT a FROM p WHERE rowid IN (1, 2) OR rowid = 5",
-		"SELECT a FROM p WHERE a IN (SELECT 1)",
-		"SELECT a FROM p WHERE a IN p",
-		"SELECT a FROM p WHERE a NOT IN main.p",
-		"SELECT a FROM p WHERE (a, b) IN ((1, 2))",
-		"SELECT (SELECT 1)",
-		"SELECT EXISTS (SELECT 1)",
 		"SELECT a FROM p WHERE rowid = 1 OR rowid > 5",
 		"SELECT a FROM p WHERE (rowid = 1 AND a = 1) OR rowid = 2",
 		"SELECT a FROM p WHERE rowid GLOB 'abc' OR rowid = 2",
@@ -610,10 +604,25 @@ func TestUnsupported(t *testing.T) {
 		"SELECT a FROM p WHERE ((rowid = 1 OR rowid = 2) AND a > 0) OR rowid = 3",
 		"SELECT a FROM p WHERE (a = 1 AND (rowid = 5 OR rowid = 6)) OR rowid = 2",
 		"SELECT a FROM p WHERE (a > 0 AND (rowid = 1 OR (rowid = 2 AND a = 3))) OR rowid = 4",
-		"SELECT a FROM p WHERE (abs(a) IS NULL) AND zz",
 		"SELECT a FROM p WHERE rowid BETWEEN a AND 3 OR rowid = 7",
 		"SELECT a FROM p WHERE 3 BETWEEN rowid AND 3 OR rowid = 7",
 		"SELECT a FROM p WHERE 3 BETWEEN a AND rowid OR rowid = 7",
+	})
+}
+
+// TestUnsupported checks that what is left for later features fails with
+// an "unsupported" error instead of a wrong result.
+func TestUnsupported(t *testing.T) {
+	t.Parallel()
+	db := sqlitecli.NewDB(t, valuesSetup)
+	queries := []string{
+		"SELECT a FROM p WHERE a IN (SELECT 1)",
+		"SELECT a FROM p WHERE a IN p",
+		"SELECT a FROM p WHERE a NOT IN main.p",
+		"SELECT a FROM p WHERE (a, b) IN ((1, 2))",
+		"SELECT (SELECT 1)",
+		"SELECT EXISTS (SELECT 1)",
+		"SELECT a FROM p WHERE (abs(a) IS NULL) AND zz",
 		"SELECT abs(1)",
 		"SELECT count(*) FROM p",
 		"SELECT ?",
