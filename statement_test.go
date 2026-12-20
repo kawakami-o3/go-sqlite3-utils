@@ -45,6 +45,7 @@ func expectRefused(t *testing.T, db, sql, want string) {
 // TestSpillRollback: a failing statement that reused freelist leaves and
 // changed many pages is refused, keeping the statement's error.
 func TestSpillRollback(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, spillRollbackSetup)
 	expectRefused(t, db, "INSERT INTO t SELECT k, v FROM src", "UNIQUE constraint failed: t.a")
@@ -54,6 +55,7 @@ func TestSpillRollback(t *testing.T) {
 // file are not journaled by sqlite3 either, and the rollback does not
 // truncate them.
 func TestSpillRollbackTail(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "PRAGMA page_size=4096; CREATE TABLE t(a INTEGER PRIMARY KEY, b); "+
 		"INSERT INTO t VALUES(1, 'x'); CREATE TABLE src(k INTEGER, v TEXT); "+
@@ -70,6 +72,7 @@ func TestSpillRollbackTail(t *testing.T) {
 
 // TestSmallRollback: below the bound the statement's own error is kept.
 func TestSmallRollback(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "CREATE TABLE big(x); "+
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 50) "+
@@ -84,6 +87,7 @@ func TestSmallRollback(t *testing.T) {
 // TestWriteWhileRunning: a write while another statement on the connection
 // is running is refused; sqlite3 would use a statement journal.
 func TestWriteWhileRunning(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2);")
 	before, _ := os.ReadFile(db)
@@ -150,6 +154,7 @@ func TestWriteWhileRunning(t *testing.T) {
 // is not written, including one whose header counts no pages (not made an
 // empty database over it).
 func TestPartialPageFile(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1);")
 	f, err := os.OpenFile(db, os.O_APPEND|os.O_WRONLY, 0)
@@ -173,6 +178,7 @@ func TestPartialPageFile(t *testing.T) {
 // TestEmptyAndClosedStmt: an empty statement steps and closes without
 // effect, and a statement stepped after Close does not block writes.
 func TestEmptyAndClosedStmt(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1);")
 	conn, err := sqlite.Open(db)

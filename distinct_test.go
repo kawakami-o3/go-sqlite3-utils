@@ -21,6 +21,7 @@ const distinctSetup = valuesSetup + `;
 // TestDistinct compares SELECT DISTINCT with sqlite3: rows in order,
 // column names and EXPLAIN opcodes.
 func TestDistinct(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, distinctSetup)
 	var queries []string
@@ -139,19 +140,18 @@ func TestDistinct(t *testing.T) {
 		"SELECT t FROM v WHERE id = rowid AND id = 2",
 		"SELECT s FROM dd WHERE rowid = rowid",
 	)
-	for _, q := range queries {
-		diffQuery(t, db, q)
-	}
+	diffQueries(t, db, queries)
 }
 
 // TestDistinctErrors compares errors and refusals.
 func TestDistinctErrors(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, distinctSetup+`;
 		CREATE TABLE ix(a, b, c);
 		CREATE INDEX ix_b ON ix(b);
 		CREATE TABLE ux(a, b UNIQUE, c);`)
-	for _, q := range []string{
+	diffQueries(t, db, []string{
 		"SELECT DISTINCT DISTINCT 1",
 		"SELECT DISTINCT ALL 1",
 		"SELECT ALL DISTINCT 1",
@@ -177,9 +177,7 @@ func TestDistinctErrors(t *testing.T) {
 		"SELECT DISTINCT (s COLLATE x1) || '' FROM dd ORDER BY (s COLLATE X1) || ''",
 		"SELECT DISTINCT (s COLLATE X1) || '', k COLLATE x2 FROM dd ORDER BY (s COLLATE x1) || '', k COLLATE X2",
 		"SELECT DISTINCT 1 COLLATE x1 ORDER BY 1 NULLS LAST",
-	} {
-		diffQuery(t, db, q)
-	}
+	})
 	// What is refused, past the errors.
 	for _, q := range []string{
 		"SELECT DISTINCT s FROM dd ORDER BY s",
@@ -224,18 +222,17 @@ func TestDistinctErrors(t *testing.T) {
 		}
 	}
 	// Indexes that hold no result column do not stop a DISTINCT.
-	for _, q := range []string{
+	diffQueries(t, db, []string{
 		"SELECT DISTINCT a FROM ix",
 		"SELECT DISTINCT a, c FROM ix WHERE rowid > 1",
 		"SELECT DISTINCT a, c FROM ux",
-	} {
-		diffQuery(t, db, q)
-	}
+	})
 }
 
 // TestDistinctLimits checks the parser's stack with DISTINCT and ALL: the
 // same boundaries as without.
 func TestDistinctLimits(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, distinctSetup)
 	nest := func(n int) string { return strings.Repeat("(", n) + "1" + strings.Repeat(")", n) }
@@ -264,6 +261,7 @@ func TestDistinctLimits(t *testing.T) {
 // TestInsertSelectDistinct writes rows from SELECT DISTINCT and compares
 // the files.
 func TestInsertSelectDistinct(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	setup := tSchema + ";" + uSchema + `;
 		INSERT INTO t VALUES (1, 'b', 2), (2, 'a', NULL), (3, 'b', 2), (5, 'a', NULL), (8, 'B', 2.0), (9, 'c', NULL);
@@ -289,11 +287,13 @@ func TestInsertSelectDistinct(t *testing.T) {
 
 // TestGeneratedDistinct compares random SELECT DISTINCTs.
 func TestGeneratedDistinct(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, distinctSetup)
 	rnd := rand.New(rand.NewSource(20261219))
 	cols := []string{"k", "s", "c", "r", "rowid", "k + 1", "s COLLATE nocase", "1"}
 	pick := func(s ...string) string { return s[rnd.Intn(len(s))] }
+	var queries []string
 	for n := 0; n < 300; n++ {
 		var sel []string
 		for k := 1 + rnd.Intn(3); k > 0; k-- {
@@ -325,6 +325,7 @@ func TestGeneratedDistinct(t *testing.T) {
 		if err != nil && strings.HasPrefix(err.Error(), "unsupported:") {
 			continue
 		}
-		diffQuery(t, db, q)
+		queries = append(queries, q)
 	}
+	diffQueries(t, db, queries)
 }

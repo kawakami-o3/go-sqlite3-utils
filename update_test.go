@@ -16,6 +16,7 @@ func text(n int, c byte) string { return "'" + strings.Repeat(string(c), n) + "'
 // and two passes, on several page sizes. Each statement's opcodes and error
 // and the files must be the same as sqlite3's.
 func TestUpdate(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	sizes := "CASE i % 5 WHEN 0 THEN 10 WHEN 1 THEN 200 WHEN 2 THEN 1500 WHEN 3 THEN 4000 ELSE 40 + i % 300 END"
 	reuse := "INSERT INTO t SELECT k + 100000, v FROM src WHERE rowid <= 300"
@@ -95,12 +96,16 @@ func TestUpdate(t *testing.T) {
 			nest("UPDATE t SET b = 1, b = ", 2485), nest("UPDATE t SET b = 1, b = ", 2486),
 			nest("UPDATE t SET b = 1 WHERE ", 2486), nest("UPDATE t SET b = 1 WHERE ", 2487)}})
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) { runWriteCase(t, c) })
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			runWriteCase(t, c)
+		})
 	}
 }
 
 // TestUpdateRefused: what is not built yet is refused, leaving the file.
 func TestUpdateRefused(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, tableSetup(1024, 50, "i", "20")+
 		"CREATE TABLE ix(a, b); CREATE INDEX ixa ON ix(a); INSERT INTO ix VALUES(1, 2);"+
@@ -139,6 +144,7 @@ func TestUpdateRefused(t *testing.T) {
 // TestUpdateSpill: an UPDATE that frees a changed page after changing more
 // pages than sqlite3's page cache may hold is refused (issue #9).
 func TestUpdateSpill(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	sizes := "CASE i % 5 WHEN 0 THEN 10 WHEN 1 THEN 200 WHEN 2 THEN 1500 WHEN 3 THEN 4000 ELSE 40 + i % 300 END"
 	db := sqlitecli.NewDB(t, strings.Replace(tableSetup(1024, 2000, "i", sizes), "\n", "\n.filectrl reserve_bytes 33\n", 1))

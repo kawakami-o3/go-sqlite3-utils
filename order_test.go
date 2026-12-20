@@ -12,6 +12,7 @@ import (
 // TestOrderBy compares SELECTs with ORDER BY and LIMIT with sqlite3: rows
 // in order, column names and EXPLAIN opcodes.
 func TestOrderBy(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup+`;
 		CREATE TABLE d(k, s);
@@ -220,30 +221,28 @@ func TestOrderBy(t *testing.T) {
 		"SELECT id FROM v WHERE (i = r OR i = r) ORDER BY i",
 		"SELECT id FROM v WHERE (i > 3 OR i = 3) AND (i < 9 OR i = 9)",
 	)
-	for _, q := range queries {
-		diffQuery(t, db, q)
-	}
+	diffQueries(t, db, queries)
 }
 
 // TestOrderByBig sorts more rows than sqlite3's sorter keeps in memory, on
 // a key with many equal values.
 func TestOrderByBig(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, `CREATE TABLE big(k, s);
 		WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 120000)
 		INSERT INTO big SELECT x * 7919 % 13, printf('%08d-%s', x, substr('abcdefghijklmnopqrstuvwxyz', 1 + x % 26)) FROM c;`)
-	for _, q := range []string{
+	diffQueries(t, db, []string{
 		"SELECT k, s FROM big ORDER BY k",
 		"SELECT k, s FROM big ORDER BY k DESC",
 		"SELECT s FROM big ORDER BY k LIMIT 5000 OFFSET 30000",
 		"SELECT s FROM big ORDER BY k DESC, s LIKE '%a' LIMIT 300",
-	} {
-		diffQuery(t, db, q)
-	}
+	})
 }
 
 // TestOrderByErrors compares errors and refusals.
 func TestOrderByErrors(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup+`;
 		CREATE TABLE ix(a, b, c);
@@ -329,9 +328,7 @@ func TestOrderByErrors(t *testing.T) {
 		"SELECT 1 ORDER BY 1"+strings.Repeat(", 1", 63),
 		"SELECT id FROM v WHERE id = 2 ORDER BY t"+strings.Repeat(", t", 63),
 	)
-	for _, q := range queries {
-		diffQuery(t, db, q)
-	}
+	diffQueries(t, db, queries)
 	// What is refused, past the errors.
 	for _, q := range []string{
 		"SELECT id FROM v WHERE i = 3 ORDER BY i, t",
@@ -360,17 +357,16 @@ func TestOrderByErrors(t *testing.T) {
 	}
 	// A table whose indexes do not hold the ORDER BY column is read as
 	// sqlite3 reads it.
-	for _, q := range []string{
+	diffQueries(t, db, []string{
 		"SELECT a, b FROM ix ORDER BY rowid DESC",
 		"SELECT a, b FROM ix WHERE rowid > 1 ORDER BY rowid DESC",
-	} {
-		diffQuery(t, db, q)
-	}
+	})
 }
 
 // TestOrderByLimits checks the parser's stack and the expression height in
 // ORDER BY and LIMIT at their boundaries, as TestLimits does.
 func TestOrderByLimits(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup)
 	rep := strings.Repeat
@@ -434,6 +430,7 @@ func TestOrderByLimits(t *testing.T) {
 // TestInsertSelectOrder writes rows from SELECTs with ORDER BY and LIMIT
 // and compares the files.
 func TestInsertSelectOrder(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	setup := tSchema + ";" + uSchema + `;
 		INSERT INTO t VALUES (1, 'b', 2), (2, 'a', NULL), (3, 'c', 1.5), (5, 'a', 0), (8, 'B', -1);
@@ -471,6 +468,7 @@ func TestInsertSelectOrder(t *testing.T) {
 // TestGeneratedOrderBy compares random SELECTs with ORDER BY, LIMIT and
 // rowid ranges.
 func TestGeneratedOrderBy(t *testing.T) {
+	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, valuesSetup)
 	rnd := rand.New(rand.NewSource(20261212))
@@ -490,6 +488,7 @@ func TestGeneratedOrderBy(t *testing.T) {
 		}
 		return e + pick("", "", " ASC", " DESC") + pick("", "", "", " NULLS FIRST", " NULLS LAST")
 	}
+	var queries []string
 	for k := 0; k < 300; k++ {
 		sel := []string{pick(cols...), pick(cols...), pick(cols...)}
 		q := "SELECT " + strings.Join(sel, ", ") + " FROM v"
@@ -512,6 +511,7 @@ func TestGeneratedOrderBy(t *testing.T) {
 		case 1:
 			q += fmt.Sprintf(" LIMIT %d OFFSET %d", rnd.Intn(6), rnd.Intn(4)-1)
 		}
-		diffQuery(t, db, q)
+		queries = append(queries, q)
 	}
+	diffQueries(t, db, queries)
 }
