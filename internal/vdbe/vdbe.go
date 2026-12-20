@@ -290,9 +290,12 @@ type cursor struct {
 	index  *index     // set for OP_OpenEphemeral of an index
 	sorter *sorter    // set for OP_SorterOpen
 	// pseudo is the register holding the row of an OP_OpenPseudo cursor.
-	pseudo  int
-	seq     int64 // the counter of OP_Sequence
-	row     []record.Value
+	pseudo int
+	seq    int64 // the counter of OP_Sequence
+	row    []record.Value
+	// rec reads the record of a B-tree row field by field, in place of
+	// row.
+	rec     *record.Row
 	decoded bool
 	// nullRow is VdbeCursor.nullRow, for a B-tree cursor that could not
 	// seek back to its row after another write moved it
@@ -300,7 +303,7 @@ type cursor struct {
 	nullRow bool
 }
 
-func (c *cursor) invalidate() { c.row, c.decoded, c.nullRow = nil, false, false }
+func (c *cursor) invalidate() { c.row, c.rec, c.decoded, c.nullRow = nil, nil, false, false }
 
 // moveto is sqlite3VdbeCursorMoveto for a B-tree cursor whose position a
 // write saved (handleMovedCursor): it seeks its row again, and is a null
@@ -554,9 +557,20 @@ func (vm *VM) step() (bool, error) {
 			}
 			// A record may have fewer fields than the table has columns
 			// (rows written before ALTER TABLE ADD COLUMN): the rest are NULL.
+			var v record.Value
+			ok := op.P2 < len(c.row)
+			if ok {
+				v = c.row[op.P2]
+			}
+			if c.rec != nil {
+				var err error
+				if v, ok, err = c.rec.Column(op.P2); err != nil {
+					return false, err
+				}
+			}
 			switch {
-			case op.P2 < len(c.row):
-				vm.regs[op.P3] = c.row[op.P2]
+			case ok:
+				vm.regs[op.P3] = v
 			case op.P4 != nil:
 				if err, ok := op.P4.(error); ok {
 					return false, err

@@ -54,8 +54,9 @@ func BlobValue(b []byte) Value     { return Value{Type: Blob, Bytes: b} }
 func (v Value) IsNull() bool       { return v.Type == Null }
 func (v Value) TextString() string { return string(v.Bytes) }
 
-// ErrCorrupt reports a malformed record or varint.
-var ErrCorrupt = errors.New("record: malformed")
+// ErrCorrupt reports a malformed record or varint. The message matches
+// sqlite3's SQLITE_CORRUPT.
+var ErrCorrupt = errors.New("database disk image is malformed")
 
 // Varint decodes the varint at the start of b and returns it with the number
 // of bytes read. n is 0 if b ends before the varint does.

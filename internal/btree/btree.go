@@ -29,7 +29,7 @@ const (
 const maxDepth = 20
 
 // ErrCorrupt reports a malformed database file. The message matches sqlite3.
-var ErrCorrupt = errors.New("database disk image is malformed")
+var ErrCorrupt = record.ErrCorrupt
 
 func corruptf(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrCorrupt}, args...)...)
@@ -460,6 +460,17 @@ func (c *Cursor) cell() (rowid int64, size uint64, rest []byte, err error) {
 		return 0, 0, nil, corruptf("page %d: bad cell", leaf.pgno)
 	}
 	return int64(r), size, b[n:], nil
+}
+
+// PayloadFirst returns the byte at the start of the current row's payload
+// on the page, which sqlite3 reads as the record's header size even when
+// the payload is empty; 0 when the cell ends the page.
+func (c *Cursor) PayloadFirst() (byte, error) {
+	_, _, b, err := c.cell()
+	if err != nil || len(b) == 0 {
+		return 0, err
+	}
+	return b[0], nil
 }
 
 // Rowid returns the rowid of the current row.
