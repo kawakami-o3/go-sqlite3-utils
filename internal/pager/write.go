@@ -50,10 +50,13 @@ func (p *Pager) BeginWrite() error {
 			return fmt.Errorf("unsupported: writing while %s%s exists", p.path, suffix)
 		}
 	}
-	// sqlite3 counts the file's pages rounding up (pagerPagecount), and
-	// grows and truncates the file by that count; this package counts them
-	// rounding down. Writing such a file is refused, before an empty
-	// database would be made over a file whose header counts no pages.
+	// A file whose size is not a multiple of the page size is read as
+	// sqlite3 reads it (newPager rounds the page count up, Page reads the
+	// missing part as zeros), but not written: sqlite3 grows and truncates
+	// such a file at commit and rollback in ways that need the journal.
+	// The refusal also keeps every page read while writing whole: the page
+	// count is at most the file's pages, and pages past them are only
+	// added through Allocate, as zeros without reading.
 	st, err := p.f.Stat()
 	if err != nil {
 		return err
