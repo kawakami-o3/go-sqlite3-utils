@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -94,6 +95,9 @@ type wloop struct {
 	sortIdx  int
 	rRun     int
 	nOut     int
+	// transcons is WHERE_TRANSCONS: the equality was found through a
+	// column equivalence.
+	transcons bool
 	// disabled is prereq = ALLBITS: whereInterstageHeuristic took the loop
 	// out of the second solver pass.
 	disabled bool
@@ -210,8 +214,8 @@ func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 			p.useLimit, p.iLimit = true, logEst(uint64(n))
 		}
 	}
-	if i := w.shortCut(); i >= 0 && !r.orSub {
-		pl.loop = &wloop{kind: loopEq, eq: lterm{&w.terms[i], i}, rRun: 33, nOut: 1}
+	if h, ok := w.shortCut(); ok && !r.orSub {
+		pl.loop = &wloop{kind: loopEq, eq: lterm{&w.terms[h.i], h.i}, rRun: 33, nOut: 1, transcons: h.equiv}
 		pl.nOBSat = len(orderBy)
 		if want {
 			pl.distinct = distinctUnique
@@ -285,14 +289,12 @@ func distinctRedundant(dterms []orderTerm) bool {
 }
 
 // shortCut is the term whereShortCut takes: the first rowid = X or rowid
-// IS X whose X reads no table, or -1.
-func (w *whereClause) shortCut() int {
-	for i, t := range w.terms {
-		if t.isRowidC && (t.rowidOp == parse.OpEq || t.rowidOp == parse.OpIs) {
-			return i
-		}
+// IS X whose X reads no table, following equivalences.
+func (w *whereClause) shortCut() (scanHit, bool) {
+	if hits := w.scanRowid(woEq | woIs); len(hits) > 0 {
+		return hits[0], true
 	}
-	return -1
+	return scanHit{}, false
 }
 
 // insert is whereLoopInsert with whereLoopFindLesser.
@@ -368,32 +370,87 @@ const (
 	woLe
 )
 
-// rowidWO is the WO_* class of a term usable on the rowid, or 0.
-func rowidWO(t *term) int {
-	if t.e == nil {
-		return 0
+// woOf is the column on the left of a term and its WO_* class among those
+// of a rowid loop, 0 when a rowid loop cannot use it: not a comparison of
+// the column (or only WO_EQUIV), an IS NULL (the rowid is never NULL), or
+// a right side that reads the table (prereqRight).
+func woOf(t *term) (int, int) {
+	e := t.e
+	if e == nil || !t.leftCol || !t.single {
+		return 0, 0
 	}
-	if t.rowidIN {
-		return woIn
+	left := skipCollate(e.Left)
+	col := left.ColIdx
+	if e.Op == parse.OpIn {
+		if listUsesTable(e.List) {
+			return col, 0
+		}
+		return col, woIn
 	}
-	if !t.isRowidC {
-		return 0
+	if usesTable(e.Right) {
+		return col, 0
 	}
-	switch t.rowidOp {
+	switch e.Op {
 	case parse.OpEq:
-		return woEq
+		return col, woEq
 	case parse.OpIs:
-		return woIs
+		return col, woIs
 	case parse.OpGt:
-		return woGt
+		return col, woGt
 	case parse.OpGe:
-		return woGe
+		return col, woGe
 	case parse.OpLt:
-		return woLt
+		return col, woLt
 	case parse.OpLe:
-		return woLe
+		return col, woLe
 	}
-	return 0
+	return col, 0
+}
+
+// scanHit is a term whereScanNext returns for the rowid: the term, its
+// index in its clause, its WO_* class, and whether it was reached through
+// a column equivalence (iEquiv > 1).
+type scanHit struct {
+	wc    *whereClause
+	i     int
+	op    int
+	equiv bool
+}
+
+// scanRowid is whereScanInit and whereScanNext for the rowid with the
+// operators mask, over w and the clauses outside it, leaving out the terms
+// whose right side reads the table: the terms on the rowid, then those on
+// each column found equal to it (an = or IS with WO_EQUIV on a column
+// already in the list), up to ten columns.
+func (w *whereClause) scanRowid(mask int) []scanHit {
+	equiv := []int{-1}
+	var hits []scanHit
+	for k := 0; k < len(equiv); k++ {
+		for x := w; x != nil; x = x.outer {
+			for i := range x.terms {
+				t := &x.terms[i]
+				if t.e == nil || !t.leftCol || skipCollate(t.e.Left).ColIdx != equiv[k] {
+					continue
+				}
+				if t.equiv && len(equiv) < 11 {
+					if r := skipCollate(t.e.Right); r.Op == parse.OpColumn && r.Fixed == nil && !slices.Contains(equiv, r.ColIdx) {
+						equiv = append(equiv, r.ColIdx)
+					}
+				}
+				_, op := woOf(t)
+				if op&mask == 0 {
+					continue
+				}
+				// An = or IS whose right side is the rowid itself, even one
+				// constant propagation fixed (rowid = rowid AND rowid = 1).
+				if op&(woEq|woIs) != 0 && t.e.Right.Op == parse.OpColumn && t.e.Right.ColIdx == equiv[0] {
+					continue
+				}
+				hits = append(hits, scanHit{x, i, op, k > 0})
+			}
+		}
+	}
+	return hits
 }
 
 // addRowid is whereLoopAddBtreeIndex on the rowid: each term of wc and the
@@ -405,44 +462,41 @@ func (p *planner) addRowid(wc *whereClause, sortIdx int, btm lterm) {
 		mask = woLt | woLe
 	}
 	rLogSize := estLog(rowLogEst)
-	for x := wc; x != nil; x = x.outer {
-		for i := range x.terms {
-			t := &x.terms[i]
-			op := rowidWO(t)
-			if op&mask == 0 {
-				continue
+	for _, h := range wc.scanRowid(mask) {
+		x, i, op := h.wc, h.i, h.op
+		t := &x.terms[i]
+		if t.likeOpt && op == woLt {
+			continue // the upper bound of a LIKE range comes with its lower
+		}
+		l := &wloop{sortIdx: sortIdx}
+		nIn := 0
+		switch op {
+		case woEq, woIs, woIn:
+			l.kind, l.eq = loopEq, lterm{t, i}
+			if op == woIn {
+				l.kind = loopIN
+				nIn = logEst(uint64(len(t.e.List)))
+			} else {
+				l.transcons = h.equiv
 			}
-			if t.likeOpt && op == woLt {
-				continue // the upper bound of a LIKE range comes with its lower
+			// The rows of one rowid: rSize + (0 - rSize).
+			l.nOut = 0
+		case woGt, woGe:
+			l.kind, l.btm = loopRange, lterm{t, i}
+			if t.likeOpt {
+				l.top = lterm{&x.terms[i+1], i + 1}
 			}
-			l := &wloop{sortIdx: sortIdx}
-			nIn := 0
-			switch op {
-			case woEq, woIs, woIn:
-				l.kind, l.eq = loopEq, lterm{t, i}
-				if op == woIn {
-					l.kind = loopIN
-					nIn = logEst(uint64(len(t.e.List)))
-				}
-				// The rows of one rowid: rSize + (0 - rSize).
-				l.nOut = 0
-			case woGt, woGe:
-				l.kind, l.btm = loopRange, lterm{t, i}
-				if t.likeOpt {
-					l.top = lterm{&x.terms[i+1], i + 1}
-				}
-				l.nOut = rangeOut(true, l.top.t != nil)
-			default:
-				l.kind, l.btm, l.top = loopRange, btm, lterm{t, i}
-				l.nOut = rangeOut(btm.t != nil, true)
-			}
-			l.rRun = logEstAdd(rLogSize, l.nOut+16) + nIn
-			l.nOut += nIn
-			p.outputAdjust(wc, l)
-			p.insert(l)
-			if l.kind == loopRange && l.top.t == nil {
-				p.addRowid(wc, sortIdx, l.btm)
-			}
+			l.nOut = rangeOut(true, l.top.t != nil)
+		default:
+			l.kind, l.btm, l.top = loopRange, btm, lterm{t, i}
+			l.nOut = rangeOut(btm.t != nil, true)
+		}
+		l.rRun = logEstAdd(rLogSize, l.nOut+16) + nIn
+		l.nOut += nIn
+		p.outputAdjust(wc, l)
+		p.insert(l)
+		if l.kind == loopRange && l.top.t == nil {
+			p.addRowid(wc, sortIdx, l.btm)
 		}
 	}
 }

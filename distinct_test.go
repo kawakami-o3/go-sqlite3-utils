@@ -122,8 +122,19 @@ func TestDistinct(t *testing.T) {
 		"SELECT DISTINCT x FROM v WHERE id COLLATE nocase IS NULL ORDER BY i",
 		"SELECT x FROM v WHERE id COLLATE nocase IS NULL ORDER BY x",
 		"SELECT x FROM v WHERE nn IS NULL ORDER BY nn",
-		// A rowid equality reached through a column equivalence is
-		// refused below; with a direct rowid term or none it is not.
+		// A rowid constraint reached through a column equivalence
+		// (whereShortCut, UNIQUE), and the forms with a direct rowid term
+		// or none.
+		"SELECT DISTINCT rt COLLATE binary, i+0, b FROM v WHERE nn IS 'a' AND nn = id AND r IS 'a' ORDER BY i COLLATE nocase DESC",
+		"SELECT DISTINCT t FROM v WHERE i IS 3 AND i = id",
+		"SELECT t FROM v WHERE nn IS 'a' AND nn = id",
+		"SELECT t FROM v WHERE i IS 3 AND id = i ORDER BY t",
+		"SELECT DISTINCT t FROM v WHERE i > 3 AND i = id",
+		"SELECT t FROM v WHERE 3 < i AND i = id",
+		"SELECT DISTINCT t FROM v WHERE (id = 1 OR i = 3) AND i = id",
+		"SELECT t FROM v WHERE (i = 1 OR i = 3) AND i = id",
+		"SELECT DISTINCT t FROM v WHERE ((i = id AND i = 3) OR id = 5)",
+		"SELECT t FROM v WHERE (id = 5 OR (nn IS rowid AND nn IS 3))",
 		"SELECT DISTINCT t FROM v WHERE x IS 'a' AND x = id",
 		"SELECT DISTINCT t FROM v WHERE i IS NULL AND id = i",
 		"SELECT DISTINCT t FROM v WHERE i = 3 AND id = i",
@@ -200,21 +211,6 @@ func TestDistinctErrors(t *testing.T) {
 		"SELECT DISTINCT id FROM v ORDER BY rowid",
 		"SELECT count(DISTINCT s) FROM dd",
 		"SELECT DISTINCT s FROM dd GROUP BY s",
-		"SELECT DISTINCT rt COLLATE binary, i+0, b FROM v WHERE nn IS 'a' AND nn = id AND r IS 'a' ORDER BY i COLLATE nocase DESC",
-		"SELECT DISTINCT t FROM v WHERE i IS 3 AND i = id",
-		"SELECT t FROM v WHERE nn IS 'a' AND nn = id",
-		"SELECT t FROM v WHERE i IS 3 AND id = i ORDER BY t",
-		"DELETE FROM v WHERE i IS 3 AND i = id",
-		"SELECT DISTINCT t FROM v WHERE i > 3 AND i = id",
-		"SELECT t FROM v WHERE 3 < i AND i = id",
-		"SELECT DISTINCT t FROM v WHERE (id = 1 OR i = 3) AND i = id",
-		"SELECT t FROM v WHERE (i = 1 OR i = 3) AND i = id",
-		"DELETE FROM v WHERE i > 3 AND i = id",
-		"UPDATE v SET t = 1 WHERE i <= 3 AND id = i",
-		"SELECT DISTINCT t FROM v WHERE ((i = id AND i = 3) OR id = 5)",
-		"SELECT t FROM v WHERE (id = 5 OR (nn IS rowid AND nn IS 3))",
-		"DELETE FROM v WHERE ((i = id AND t = 'a') OR id = 5) AND i > 3",
-		"UPDATE v SET t = 1 WHERE i IS 3 AND i = id",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {

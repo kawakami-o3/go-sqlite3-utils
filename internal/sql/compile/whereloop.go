@@ -73,9 +73,6 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 	loopOp, loopStart := vdbe.Opcode(0), 0
 	if c.tab != nil {
 		lp := pl.loop
-		if w.rowidByEquivalence() {
-			c.setUnsupported(fmt.Errorf("unsupported: rowid constraint through a column equivalence"))
-		}
 		// An OR loop is one pass only when it may visit a row twice.
 		switch {
 		case lp.kind == loopEq && desire != onePassOff:
@@ -95,7 +92,11 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 			// codeEqualityTerm, then a single-row lookup.
 			reg := c.newReg()
 			r := c.codeTarget(lp.eq.t.e.Right, reg)
-			w.disable(lp.eq.i)
+			// A term found through an equivalence stays when it is
+			// itself one (WHERE_TRANSCONS).
+			if !lp.transcons || !w.isEquivalence(lp.eq.i) {
+				w.disable(lp.eq.i)
+			}
 			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: r})
 		case loopIN:
 			// codeEqualityTerm with an IN: the values from an ephemeral
@@ -240,7 +241,7 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 		if and != nil {
 			e = &parse.Expr{Op: parse.OpAnd, Left: e, Right: and}
 		}
-		sub := &whereClause{c: c, top: true, orSub: true}
+		sub := &whereClause{c: c, top: true}
 		sub.split(e)
 		if err := sub.analyzeAll(); err != nil {
 			c.fail(err)
