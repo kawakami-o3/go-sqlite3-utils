@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -209,6 +210,34 @@ func run(t testing.TB, path, sql string, opts ...string) (stdout, stderr string,
 	cmd.Stderr = &errOut
 	err = cmd.Run()
 	return out.String(), errOut.String(), err
+}
+
+// Spills runs sql on a copy of the database at path with sqlite3's
+// statistics on and returns how many pages its page cache spilled
+// (SQLITE_DBSTATUS_CACHE_SPILL, the "Page cache spills" line of .stats).
+// The statement may fail; the counter is printed all the same.
+func Spills(t testing.TB, path, sql string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := filepath.Join(t.TempDir(), "spills.db")
+	if err := os.WriteFile(cp, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, _ := run(t, cp, ".stats on\n"+sql+";\n")
+	for _, line := range strings.Split(out, "\n") {
+		if rest, ok := strings.CutPrefix(line, "Page cache spills:"); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(rest))
+			if err != nil {
+				t.Fatalf("sqlite3 .stats: %q: %v", line, err)
+			}
+			return n
+		}
+	}
+	t.Fatalf("sqlite3 .stats printed no spill count\nstdout: %s\nstderr: %s", out, errOut)
+	return 0
 }
 
 // NewDB creates a database file in a fresh temporary directory by running sql,

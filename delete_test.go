@@ -81,14 +81,17 @@ func TestDelete(t *testing.T) {
 	}
 }
 
-// TestDeleteSpill: a DELETE that merges pages and changes more pages than
-// sqlite3's page cache may hold is refused (issue #9), though sqlite3
-// writes the same bytes with or without a spill for this one.
+// TestDeleteSpill: a DELETE that merges pages runs while it changes fewer
+// pages than sqlite3's page cache holds before it spills (408 of 434 here;
+// sqlite3 spills none), and is refused when sqlite3 spills (295 pages
+// here), though for this one sqlite3 writes the same bytes with or without
+// a spill (issue #9).
 func TestDeleteSpill(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, tableSetup(4096, 4800, "i", "1000"))
-	expectRefused(t, db, "DELETE FROM t WHERE a % 3 <> 0", "page cache")
+	setup := tableSetup(4096, 4800, "i", "1000")
+	runWriteCase(t, writeCase{setup: setup, stmts: []string{"DELETE FROM t WHERE a % 3 <> 0"}})
+	expectRefused(t, sqlitecli.NewDB(t, setup), "DELETE FROM t WHERE a % 5 < 3", "page cache")
 }
 
 // TestDeleteRefused: what is not built yet is refused, leaving the file.
