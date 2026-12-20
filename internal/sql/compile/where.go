@@ -16,14 +16,15 @@ import (
 
 // term is a WhereTerm.
 type term struct {
-	e        *parse.Expr
-	virtual  bool // added by analysis; coded only through its parent
-	parent   int  // index of the parent term, or -1
-	nChild   int  // children not yet disabled
-	coded    bool // TERM_CODED
-	usesTab  bool // prereqAll != 0
-	rowidOp  parse.Op
-	isRowidC bool // usable as a rowid constraint: rowid <op> <no table>
+	e       *parse.Expr
+	virtual bool // added by analysis; coded only through its parent
+	parent  int  // index of the parent term, or -1
+	nChild  int  // children not yet disabled
+	coded   bool // TERM_CODED
+	usesTab bool // prereqAll != 0
+	// equiv is WO_EQUIV: an = or IS between two columns that
+	// termIsEquivalence accepts, on the term and on its commuted copy.
+	equiv bool
 
 	// What exprAnalyze records for exprAnalyzeOrTerm, with the table being
 	// the only cursor:
@@ -36,9 +37,6 @@ type term struct {
 	likeOpt bool // TERM_LIKEOPT: a range term of the LIKE optimization
 	like    bool // TERM_LIKE: a LIKE (not GLOB) that has such terms
 
-	// rowidIN marks x IN (list) with the rowid as x: a WO_IN term the
-	// rowid loop may use.
-	rowidIN bool
 	// orWc is the OR clause of an OR term (u.pOrInfo->wc), and indexable
 	// whether every alternative offers a table constraint (WO_OR).
 	orWc      *whereClause
@@ -58,9 +56,6 @@ type whereClause struct {
 	// outer is pOuter: the clause the OR term of this AND clause is in,
 	// whose terms whereScanNext also visits.
 	outer *whereClause
-	// orSub marks the WHERE of one branch of an OR loop
-	// (WHERE_OR_SUBCLAUSE), which whereShortCut does not plan.
-	orSub bool
 }
 
 // woAll reports eOperator & WO_ALL != 0 for term i: a comparison with a
@@ -69,7 +64,7 @@ type whereClause struct {
 // gets when both sides read the table).
 func (w *whereClause) woAll(i int) bool {
 	t := &w.terms[i]
-	return t.single || t.orWc != nil || (t.leftCol && w.isEquivalence(i))
+	return t.single || t.orWc != nil || (t.leftCol && t.equiv)
 }
 
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
@@ -197,10 +192,6 @@ func (w *whereClause) add(e *parse.Expr, parent int) int {
 	return len(w.terms) - 1
 }
 
-func isRowidColumn(e *parse.Expr) bool {
-	return e != nil && e.Op == parse.OpColumn && e.ColIdx < 0
-}
-
 // commute is exprCommute.
 func (w *whereClause) commute(e *parse.Expr) {
 	c := w.c
@@ -240,14 +231,6 @@ func listUsesTable(list []*parse.Expr) bool {
 	return false
 }
 
-// rowidIN reports whether e is an IN of the rowid by a list that does not
-// read the table, which sqlite3 may plan as an IN loop of rowid seeks. A
-// rowid that constant propagation fixed is a constant there.
-func rowidIN(e *parse.Expr) bool {
-	l := skipCollate(e.Left)
-	return e.Op == parse.OpIn && isRowidColumn(l) && l.Fixed == nil && !listUsesTable(e.List)
-}
-
 // addVirtual adds a virtual term that only exprAnalyzeOrTerm looks at: one
 // sqlite3 would use only with an index (the x>NULL term of x IS NOT NULL).
 func (w *whereClause) addVirtual(parent int, leftCol bool) {
@@ -261,7 +244,7 @@ restart:
 	e := t.e
 	t.usesTab = usesTable(e)
 	t.leftCol, t.allowed, t.single, t.eq = false, allowedOp(e.Op), false, false
-	t.rowidIN, t.orWc, t.indexable = false, nil, false
+	t.equiv, t.orWc, t.indexable = false, nil, false
 	switch e.Op {
 	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull:
 		left, right := skipCollate(e.Left), skipCollate(e.Right)
@@ -272,30 +255,22 @@ restart:
 		leftCol := left.Op == parse.OpColumn
 		if leftCol {
 			t.leftCol, t.single, t.eq = true, opAll, opAll && e.Op == parse.OpEq
-			if left.ColIdx < 0 && e.Op != parse.OpIsNull {
-				// whereScanNext skips an = or IS whose right side is the
-				// rowid itself, even one constant propagation fixed
-				// (rowid = rowid AND rowid = 1).
-				self := (e.Op == parse.OpEq || e.Op == parse.OpIs) && e.Right != nil &&
-					e.Right.Op == parse.OpColumn && e.Right.ColIdx < 0
-				t.rowidOp, t.isRowidC = e.Op, !usesTable(e.Right) && !self
-			}
 		}
 		if right != nil && right.Op == parse.OpColumn && right.Fixed == nil {
 			n, dup := i, e
+			equiv := false
 			if leftCol {
 				dup = e.Copy()
 				w.terms[i].copied = true
+				equiv = w.c.termIsEquivalence(e)
+				w.terms[i].equiv = equiv
 				n = w.add(dup, i)
 			}
 			w.commute(dup)
 			nt := &w.terms[n]
 			nt.usesTab = usesTable(dup)
 			nt.leftCol, nt.allowed, nt.single, nt.eq = true, true, opAll, opAll && dup.Op == parse.OpEq
-			nt.isRowidC, nt.rowidOp = false, 0
-			if right.ColIdx < 0 {
-				nt.rowidOp, nt.isRowidC = dup.Op, !prereqLeft
-			}
+			nt.equiv = equiv
 		} else if e.Op == parse.OpIsNull && !canBeNull(left, w.c.tab) {
 			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
 			// eOperator 0: no longer a constraint on the column.
@@ -307,7 +282,6 @@ restart:
 		if skipCollate(e.Left).Op == parse.OpColumn {
 			t.leftCol, t.single = true, !(usesTable(e.Left) && listUsesTable(e.List))
 		}
-		t.rowidIN = rowidIN(e)
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
 			w.terms[i].nChild++
@@ -723,94 +697,4 @@ func (w *whereClause) disable(i int) {
 		}
 		i = p
 	}
-}
-
-// rowidByEquivalence reports whether sqlite3 might constrain the rowid
-// through a column equivalence (i = id): whereScanNext follows WO_EQUIV
-// terms, so an = or IS (whereShortCut), a range, or an OR on a column
-// equivalent to the rowid may become a rowid seek or range there, which
-// is not implemented. Without a direct rowid equality, any such constraint
-// is refused (some of them sqlite3 would not use: a refusal, not a wrong
-// plan).
-func (w *whereClause) rowidByEquivalence() bool {
-	if w.or || w.c.tab == nil || (!w.orSub && w.shortCut() >= 0) {
-		return false
-	}
-	// An equivalence inside an OR alternative ((i = id AND i = 3) OR
-	// id = 5): the alternative's terms are scanned with it too.
-	// Only within an AND alternative: alone, the comparison constrains
-	// nothing else.
-	var rowidEquiv func(e *parse.Expr, inAnd bool) bool
-	rowidEquiv = func(e *parse.Expr, inAnd bool) bool {
-		if e == nil {
-			return false
-		}
-		if inAnd && (e.Op == parse.OpEq || e.Op == parse.OpIs) {
-			l, r := skipCollate(e.Left), skipCollate(e.Right)
-			if l.Op == parse.OpColumn && r.Op == parse.OpColumn && l.Fixed == nil && r.Fixed == nil &&
-				(l.ColIdx < 0) != (r.ColIdx < 0) {
-				return true
-			}
-		}
-		inAnd = inAnd || e.Op == parse.OpAnd
-		return rowidEquiv(e.Left, inAnd) || rowidEquiv(e.Right, inAnd)
-	}
-	for _, t := range w.terms {
-		if t.e != nil && t.e.Op == parse.OpOr && rowidEquiv(t.e, false) {
-			return true
-		}
-	}
-	cls := map[int]bool{-1: true}
-	for changed := true; changed; {
-		changed = false
-		for i := range w.terms {
-			t := &w.terms[i]
-			if t.e == nil || !t.leftCol || !w.isEquivalence(i) {
-				continue
-			}
-			l, r := skipCollate(t.e.Left).ColIdx, skipCollate(t.e.Right).ColIdx
-			if cls[l] != cls[r] {
-				cls[l], cls[r], changed = true, true, true
-			}
-		}
-	}
-	if len(cls) == 1 {
-		return false
-	}
-	var mentions func(e *parse.Expr) bool
-	mentions = func(e *parse.Expr) bool {
-		if e == nil {
-			return false
-		}
-		if e.Op == parse.OpColumn && e.ColIdx >= 0 && cls[e.ColIdx] {
-			return true
-		}
-		if mentions(e.Left) || mentions(e.Right) {
-			return true
-		}
-		for _, x := range e.List {
-			if mentions(x) {
-				return true
-			}
-		}
-		return false
-	}
-	for i := range w.terms {
-		t := &w.terms[i]
-		e := t.e
-		if e == nil || w.isEquivalence(i) {
-			continue
-		}
-		switch e.Op {
-		case parse.OpEq, parse.OpIs, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
-			if l := skipCollate(e.Left); t.leftCol && l.Op == parse.OpColumn && l.ColIdx >= 0 && cls[l.ColIdx] && !usesTable(e.Right) {
-				return true
-			}
-		case parse.OpOr:
-			if mentions(e) {
-				return true
-			}
-		}
-	}
-	return false
 }
