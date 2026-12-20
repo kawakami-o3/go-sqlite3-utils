@@ -18,8 +18,12 @@ const (
 // to go on to the next row (cont), and the loop's Next.
 type whereLoop struct {
 	cur, brk, cont int
-	loopOp         vdbe.Opcode
-	loopStart      int
+	// The loop's end: Next or Prev on the table (P5 1), or for an OR loop
+	// Return to the body's start.
+	loopOp    vdbe.Opcode
+	loopP1    int
+	loopStart int
+	loopP5    uint16
 	// onePass is set when the loop opens the table for writing
 	// (WHERE_ONEPASS_DESIRED): onePassSingle for a rowid lookup
 	// (WHERE_ONEROW), else onePassMulti.
@@ -31,17 +35,29 @@ type whereLoop struct {
 	inTop int
 }
 
+// whereFlags are the wctrlFlags of sqlite3WhereBegin in scope.
+type whereFlags struct {
+	// desire is the one-pass loop asked for: onePassOff (none),
+	// onePassSingle (WHERE_ONEPASS_DESIRED: only for a single-row lookup)
+	// or onePassMulti (with WHERE_ONEPASS_MULTIROW: any loop).
+	desire int
+	// dupOK is WHERE_DUPLICATES_OK: an OR loop may visit a row twice.
+	dupOK bool
+	// orSub is WHERE_OR_SUBCLAUSE: one branch of an OR loop, with the
+	// table open.
+	orSub bool
+}
+
 // whereBegin codes the WHERE loop over c.tab (if any) after the terms of w
 // were analyzed and pl planned: the terms that read no table, the table
 // opened, the loop pl chose, and the other terms.
 //
-// desire is the one-pass loop asked for: onePassOff (none), onePassSingle
-// (WHERE_ONEPASS_DESIRED: only for a single-row lookup) or onePassMulti
-// (with WHERE_ONEPASS_MULTIROW: any loop). A one-pass loop opens the table
-// with OP_OpenWrite (P4 nColWrite), others with OP_OpenRead (P4 nColRead).
-func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, desire, nColRead, nColWrite int) *whereLoop {
+// A one-pass loop opens the table with OP_OpenWrite (P4 nColWrite),
+// others with OP_OpenRead (P4 nColRead).
+func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColRead, nColWrite int) *whereLoop {
 	const cur = 0
 	l := &whereLoop{cur: cur}
+	desire := f.desire
 	brk, cont := c.newLabel(), c.newLabel()
 
 	// The False-WHERE-Term-Bypass: terms that read no table are tested once.
@@ -60,15 +76,18 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, desire, nColRead, n
 		if w.rowidByEquivalence() {
 			c.setUnsupported(fmt.Errorf("unsupported: rowid constraint through a column equivalence"))
 		}
+		// An OR loop is one pass only when it may visit a row twice.
 		switch {
 		case lp.kind == loopEq && desire != onePassOff:
 			l.onePass = onePassSingle
-		case lp.kind != loopEq && desire == onePassMulti:
+		case lp.kind != loopEq && desire == onePassMulti && (lp.kind != loopOr || f.dupOK):
 			l.onePass = onePassMulti
 		}
-		if l.onePass != onePassOff {
+		switch {
+		case f.orSub:
+		case l.onePass != onePassOff:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(c.tab.Root), P4: nColWrite, Comment: c.tab.Name})
-		} else {
+		default:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColRead, Comment: c.tab.Name})
 		}
 		switch lp.kind {
@@ -95,10 +114,11 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, desire, nColRead, n
 			w.disable(lp.eq.i)
 			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: reg})
 			l.inCur, l.inOp, l.inTop = iTab, next, top
+		case loopOr:
+			c.orLoop(w, lp.eq.i, f.dupOK, brk, l)
 		default:
 			// A rowid range (wherecode.c Case 3) or a full scan (Case 6);
-			// backwards, the bounds swap. An OR loop is not implemented:
-			// the statement is refused, and a scan stands in for it.
+			// backwards, the bounds swap.
 			start, end := -1, -1
 			if lp.kind == loopRange {
 				if lp.btm.t != nil {
@@ -160,8 +180,93 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, desire, nColRead, n
 			t.coded = true
 		}
 	}
-	l.brk, l.cont, l.loopOp, l.loopStart = brk, cont, loopOp, loopStart
+	l.brk, l.cont = brk, cont
+	if loopOp != 0 {
+		l.loopOp, l.loopP1, l.loopStart, l.loopP5 = loopOp, cur, loopStart, 1
+	}
 	return l
+}
+
+// orLoop is wherecode.c Case 5 for the OR term i of w: each branch of the
+// OR (its alternative, with the other terms of w that a loop may use) is a
+// WHERE of its own (WHERE_OR_SUBCLAUSE), whose rows call the loop body as
+// a subroutine. Unless dupOK, a RowSet keeps a row found by an earlier
+// branch from being visited again. The loop ends with the Return that
+// whereEnd codes.
+func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLoop) {
+	const cur = 0
+	orWc := w.terms[i].orWc
+	c.nTab++ // iCovCur: the covering index an index loop could share
+	regReturn := c.newReg()
+	regRowset, regRowid := 0, 0
+	if !dupOK {
+		regRowset = c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: regRowset})
+		regRowid = c.newReg()
+	}
+	iRetInit := c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: regReturn})
+
+	// The other terms a loop may use, copied once for all branches
+	// (pAndExpr).
+	var and *parse.Expr
+	if len(w.terms) > 1 {
+		for k := range w.terms {
+			t := &w.terms[k]
+			if k == i || t.virtual || t.coded || !w.woAll(k) {
+				continue
+			}
+			x := t.e.Copy()
+			if and == nil {
+				and = x
+			} else {
+				and = &parse.Expr{Op: parse.OpAnd, Left: and, Right: x}
+			}
+		}
+	}
+
+	iLoopBody := c.newLabel()
+	for k := range orWc.terms {
+		ot := &orWc.terms[k]
+		if !ot.leftCol && ot.andWc == nil {
+			continue
+		}
+		if ot.e == nil {
+			// A virtual term without an expression (x>NULL of x IS NOT
+			// NULL) never offers a rowid constraint.
+			c.setUnsupported(fmt.Errorf("unsupported: an OR branch without an expression"))
+			continue
+		}
+		e := ot.e.Copy()
+		if and != nil {
+			e = &parse.Expr{Op: parse.OpAnd, Left: e, Right: and}
+		}
+		sub := &whereClause{c: c, top: true, orSub: true}
+		sub.split(e)
+		if err := sub.analyzeAll(); err != nil {
+			c.fail(err)
+			return
+		}
+		sl := c.whereBegin(sub, c.plan(sub, planReq{orSub: true}), whereFlags{orSub: true}, 0, 0)
+		jmp1 := -1
+		if !dupOK {
+			iSet := k
+			if k == len(orWc.terms)-1 {
+				iSet = -1
+			}
+			c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: regRowid})
+			jmp1 = c.emit(vdbe.Op{Opcode: vdbe.OpRowSetTest, P1: regRowset, P3: regRowid, P4: iSet})
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: regReturn, P2: iLoopBody})
+		if jmp1 >= 0 {
+			c.jumpHere(jmp1)
+		}
+		c.whereEnd(sl)
+	}
+	c.ops[iRetInit].P1 = c.addr()
+	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: brk})
+	c.resolveLabel(iLoopBody)
+	l.loopOp, l.loopP1, l.loopStart = vdbe.OpReturn, regReturn, c.addr()
+	w.disable(i)
 }
 
 // moveOps is aMoveOp of wherecode.c: the seek for the first row of a
@@ -171,11 +276,12 @@ var moveOps = map[parse.Op]vdbe.Opcode{
 	parse.OpLt: vdbe.OpSeekLT, parse.OpGe: vdbe.OpSeekGE,
 }
 
-// whereEnd is sqlite3WhereEnd: the continue label, Next, the break label.
+// whereEnd is sqlite3WhereEnd: the continue label, Next (or the OR
+// loop's Return), the break label.
 func (c *compiler) whereEnd(l *whereLoop) {
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {
-		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.cur, P2: l.loopStart, P5: 1})
+		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.loopP1, P2: l.loopStart, P5: l.loopP5})
 	}
 	if l.inOp != 0 {
 		c.emit(vdbe.Op{Opcode: l.inOp, P1: l.inCur, P2: l.inTop})

@@ -129,6 +129,9 @@ type planReq struct {
 	distinct []orderTerm // the result columns, for a DISTINCT
 	limit    *parse.Expr // LIMIT, for SF_FixedLimit
 	nCols    int         // result columns, for the sorting cost
+	// orSub is WHERE_OR_SUBCLAUSE: the clause is one branch of an OR
+	// loop, planned without whereShortCut.
+	orSub bool
 }
 
 // orCost is a WhereOrSet of one table: at most one entry.
@@ -207,7 +210,7 @@ func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 			p.useLimit, p.iLimit = true, logEst(uint64(n))
 		}
 	}
-	if i := w.shortCut(); i >= 0 {
+	if i := w.shortCut(); i >= 0 && !r.orSub {
 		pl.loop = &wloop{kind: loopEq, eq: lterm{&w.terms[i], i}, rRun: 33, nOut: 1}
 		pl.nOBSat = len(orderBy)
 		if want {
@@ -259,9 +262,6 @@ func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 		}
 	}
 	pl.loop = best
-	if best.kind == loopOr {
-		c.setUnsupported(fmt.Errorf("unsupported: OR of rowid constraints"))
-	}
 	return pl
 }
 

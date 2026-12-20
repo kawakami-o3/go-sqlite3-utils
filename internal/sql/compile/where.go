@@ -58,6 +58,18 @@ type whereClause struct {
 	// outer is pOuter: the clause the OR term of this AND clause is in,
 	// whose terms whereScanNext also visits.
 	outer *whereClause
+	// orSub marks the WHERE of one branch of an OR loop
+	// (WHERE_OR_SUBCLAUSE), which whereShortCut does not plan.
+	orSub bool
+}
+
+// woAll reports eOperator & WO_ALL != 0 for term i: a comparison with a
+// column on the left (WO_SINGLE), an OR term (WO_OR, indexable or not), or
+// an equivalence of two columns (WO_EQUIV, which the comparison itself
+// gets when both sides read the table).
+func (w *whereClause) woAll(i int) bool {
+	t := &w.terms[i]
+	return t.single || t.orWc != nil || (t.leftCol && w.isEquivalence(i))
 }
 
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
@@ -721,7 +733,7 @@ func (w *whereClause) disable(i int) {
 // is refused (some of them sqlite3 would not use: a refusal, not a wrong
 // plan).
 func (w *whereClause) rowidByEquivalence() bool {
-	if w.or || w.c.tab == nil || w.shortCut() >= 0 {
+	if w.or || w.c.tab == nil || (!w.orSub && w.shortCut() >= 0) {
 		return false
 	}
 	// An equivalence inside an OR alternative ((i = id AND i = 3) OR

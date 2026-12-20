@@ -117,6 +117,9 @@ const (
 	OpMove
 	OpSeekLT
 	OpSeekLE
+	OpGosub
+	OpRowSetTest
+	OpOpenDup
 )
 
 var opNames = [...]string{
@@ -218,6 +221,9 @@ var opNames = [...]string{
 	OpMove:          "Move",
 	OpSeekLT:        "SeekLT",
 	OpSeekLE:        "SeekLE",
+	OpGosub:         "Gosub",
+	OpRowSetTest:    "RowSetTest",
+	OpOpenDup:       "OpenDup",
 }
 
 func (o Opcode) String() string {
@@ -327,7 +333,8 @@ type VM struct {
 	cursors []*cursor
 	result  []record.Value
 	done    bool
-	once    map[int]bool // addresses of OP_Once already passed
+	once    map[int]bool    // addresses of OP_Once already passed
+	rowSets map[int]*rowSet // the RowSet objects of registers (OP_RowSetTest)
 	// format4 is false once a cursor is opened for writing on a database
 	// whose schema format is below 4 (minWriteFileFormat).
 	format4 bool
@@ -584,10 +591,34 @@ func (vm *VM) step() (bool, error) {
 			// it is entered by falling through (OP_BeginSubrtn is OP_Null).
 			vm.regs[op.P2] = null
 		case OpReturn:
-			// Back to the address in P1 when a Gosub set it; otherwise, the
-			// subroutine was entered by falling through, and so is left.
+			// To the instruction after the address in P1 (the Gosub that
+			// set it); otherwise, the subroutine was entered by falling
+			// through, and so is left.
 			if r := vm.regs[op.P1]; r.Type == record.Integer {
-				vm.pc = int(r.Int)
+				vm.pc = int(r.Int) + 1
+			}
+		case OpGosub:
+			vm.regs[op.P1] = intVal(int64(vm.pc - 1))
+			vm.pc = op.P2
+		case OpRowSetTest:
+			// A register that holds no RowSet gets an empty one (the BLOB
+			// marks it, as MEM_Blob does in sqlite3).
+			if vm.regs[op.P1].Type != record.Blob || vm.rowSets[op.P1] == nil {
+				if vm.rowSets == nil {
+					vm.rowSets = map[int]*rowSet{}
+				}
+				vm.rowSets[op.P1] = &rowSet{set: map[int64]int{}}
+				vm.regs[op.P1] = record.BlobValue(nil)
+			}
+			rs := vm.rowSets[op.P1]
+			iSet := op.P4.(int)
+			v := IntValue(vm.regs[op.P3])
+			if iSet != 0 && rs.test(iSet, v) {
+				vm.pc = op.P2
+				break
+			}
+			if iSet >= 0 {
+				rs.insert(v)
 			}
 		case OpNullRow:
 			// The cursor is on no row: its columns read as NULL until it

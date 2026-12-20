@@ -49,6 +49,13 @@ func TestDelete(t *testing.T) {
 		{name: "rowid IN", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"DELETE FROM t WHERE a IN (1, 2, 7, 1999, 5000)", "DELETE FROM t WHERE rowid IN (10, 20, 30) AND b > 0",
 				"DELETE FROM t WHERE a = 40 AND a IN (40, 41)", "DELETE FROM t WHERE a = 100 OR a = 200 OR a = 300", reuse}},
+		// One search per OR alternative, one pass with no RowSet
+		// (WHERE_DUPLICATES_OK): a row the alternatives share is deleted
+		// once.
+		{name: "rowid OR", setup: tableSetup(1024, 2000, "i", sizes),
+			stmts: []string{"DELETE FROM t WHERE a < 30 OR a > 1950", "DELETE FROM t WHERE a < 100 OR a < 200",
+				"DELETE FROM t WHERE a = 301 OR a = 303 OR a = 305 OR a = 307 OR a = 309 OR a = 311 OR a = 313 OR a = 315 OR a = 317 OR a = 319 OR a = 321",
+				"DELETE FROM t WHERE (a < 500 OR a > 1800) AND b % 3 = 0", reuse}},
 		{name: "all by WHERE", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"DELETE FROM t WHERE 1", reuse}},
 		{name: "shrink", setup: tableSetup(1024, 3000, "i", "100 + i % 50"),
@@ -109,8 +116,6 @@ func TestDeleteRefused(t *testing.T) {
 		"CREATE TABLE ix(a, b); CREATE INDEX ixa ON ix(a); INSERT INTO ix VALUES(1, 2);"+
 		"CREATE TABLE tr(a); CREATE TRIGGER trg AFTER INSERT ON tr BEGIN SELECT 1; END;")
 	for _, c := range []struct{ sql, want string }{
-		{"DELETE FROM t WHERE a = 1 OR a = 2 OR a = 3 OR a = 4 OR a = 5 OR a = 6 OR a = 7 OR a = 8 OR a = 9 OR a = 10 OR a = 11", "OR of rowid"},
-		{"DELETE FROM t WHERE a < 3 OR a > 40", "OR of rowid"},
 		{"DELETE FROM t WHERE a = (SELECT 1)", ""},
 		{"DELETE FROM t RETURNING a", "RETURNING"},
 		{"DELETE FROM t INDEXED BY x", "INDEXED BY"},

@@ -38,9 +38,10 @@ type compiler struct {
 	selBase int
 	// nTab is the number of cursors allocated (pParse->nTab).
 	nTab int
-	// codedIN holds the IN expressions coded (sqlite3's EP_Subrtn, which
-	// lasts as long as the Parse).
-	codedIN map[*parse.Expr]bool
+	// inSubrtn holds the subroutine coded for the list of each IN
+	// expression (sqlite3's EP_Subrtn and y.sub, which last as long as the
+	// Parse).
+	inSubrtn map[*parse.Expr]inSub
 	// unsupported is a refusal found while coding, returned once coding
 	// has found no error.
 	unsupported error
@@ -277,7 +278,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 			sort = nil
 		}
 	}
-	l := c.whereBegin(w, pl, onePassOff, nColUsed, 0)
+	l := c.whereBegin(w, pl, whereFlags{}, nColUsed, 0)
 
 	// selectInnerLoop.
 	if sort == nil && dist == nil {
@@ -504,7 +505,8 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpYield, vdbe.OpInitCoroutine, vdbe.OpNotExists, vdbe.OpMustBeInt,
 		vdbe.OpSorterSort, vdbe.OpSorterNext, vdbe.OpSort, vdbe.OpLast, vdbe.OpPrev,
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
-		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound:
+		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound, vdbe.OpGosub,
+		vdbe.OpRowSetTest:
 		return true
 	}
 	return false

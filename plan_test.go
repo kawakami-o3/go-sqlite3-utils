@@ -25,9 +25,8 @@ func orEq(n int) string {
 
 // TestRowidPlans compares queries whose loop sqlite3 chooses by cost among
 // a full scan, a rowid range, a rowid IN loop and one search per OR
-// alternative. Where sqlite3 searches per alternative (RowSetTest), which
-// is not implemented, the query must be refused; elsewhere it must agree
-// with sqlite3, opcodes included.
+// alternative, with sqlite3, opcodes included. Both the OR loop and the
+// others must occur.
 func TestRowidPlans(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -73,6 +72,23 @@ func TestRowidPlans(t *testing.T) {
 		"a = 1 OR c IS NOT NULL",
 		"b = 1 AND (a = 1 OR a = 2)",
 		"a = 3 OR a = 4 OR a = 5 OR a = 6 OR a > 50",
+		// The OR loop, with the other terms pushed into each branch.
+		"a < 3 OR a > 55",
+		"a < 10 OR a < 20",
+		"a < 3 OR a > 55 OR a = 30",
+		"(a < 3 OR a > 55) AND c IN ('x1', 'x2', 'x3')",
+		"(a < 3 OR a > 55) AND c IN ('x1', 'x2')",
+		"(a < 3 OR a > 55) AND c LIKE 'x1%'",
+		"(a < 3 OR a > 55) AND b BETWEEN 1 AND 4",
+		"(a < 3 OR a > 55) AND c IS NOT NULL",
+		"(a < 3 OR a > 55) AND b = c",
+		"(a < 3 OR a > 55) AND (b = 1 OR c = 'x2')",
+		"(a < 3 OR a > 55) AND a < 58",
+		"(a < 3 OR a > 55) AND b IN (1, 2, 3) AND c IN ('x1', 'x2', 'x3')",
+		"a < 3 OR a IN (7, 8, 9)",
+		"a < 3 OR (a > 50 AND b = 2)",
+		"a < 3 OR (a > 50 AND (a = 55 OR a > 57))",
+		"(a < 3 OR a > 55) AND 1",
 	} {
 		for _, m := range []string{"", " ORDER BY a", " ORDER BY a DESC", " ORDER BY b", " ORDER BY a NULLS LAST", " ORDER BY a DESC LIMIT 1"} {
 			queries = append(queries, "SELECT b FROM t WHERE "+w+m, "SELECT DISTINCT a, c FROM t WHERE "+w+m)
@@ -83,29 +99,29 @@ func TestRowidPlans(t *testing.T) {
 	queries = append(queries,
 		"SELECT b FROM t WHERE a > 25 AND b IN (1,2) AND (a = 115 OR a = 273 OR a = 278 OR a = 258 OR a = 169 OR a = 115 OR a = 100 OR a = 123 OR a = 206 OR a = 117 OR a = 103 OR a = 266 OR a = 253 OR a = 183 OR a = 15 OR a = 15 OR a = 144 OR a = 242) AND b IS NULL ORDER BY b",
 		"SELECT DISTINCT c FROM t WHERE (a = 105 OR a = 248 OR a = 1 OR a = 246 OR a = 177 OR a = 44 OR a = 62 OR a = 199 OR a = 103 OR a = 245 OR a = 92 OR a = 223 OR a = 171 OR a = 45 OR a = 203 OR a = 238 OR a = 206 OR a = 44) AND (a > 60 OR a < 3) AND b = 1 LIMIT 5")
-	var refused, agreed atomic.Int32
+	for _, m := range []string{" LIMIT 3", " LIMIT 2 OFFSET 3", " ORDER BY c LIMIT 2 OFFSET 1"} {
+		queries = append(queries, "SELECT b FROM t WHERE (a < 5 OR a > 55)"+m)
+	}
+	var multiOr, other atomic.Int32
 	t.Run("q", func(t *testing.T) {
 		for i, q := range queries {
 			t.Run(fmt.Sprintf("%03d", i), func(t *testing.T) {
 				t.Parallel()
 				want := cliQuery(t, db, q)
-				multiOr := false
+				or := false
 				for _, op := range want.ops {
-					multiOr = multiOr || op == "RowSetTest"
+					or = or || op == "RowSetTest"
 				}
-				if !multiOr {
-					agreed.Add(1)
-					diffQuery(t, db, q)
-					return
+				if or {
+					multiOr.Add(1)
+				} else {
+					other.Add(1)
 				}
-				refused.Add(1)
-				if _, _, err := query(t, db, q); err == nil || !strings.Contains(err.Error(), "unsupported: OR of rowid constraints") {
-					t.Errorf("%s: err = %v, want the OR refused", q, err)
-				}
+				diffQuery(t, db, q)
 			})
 		}
 	})
-	if refused.Load() == 0 || agreed.Load() == 0 {
-		t.Errorf("refused %d, agreed %d: both kinds of plan are expected", refused.Load(), agreed.Load())
+	if multiOr.Load() == 0 || other.Load() == 0 {
+		t.Errorf("OR loops %d, others %d: both kinds of plan are expected", multiOr.Load(), other.Load())
 	}
 }

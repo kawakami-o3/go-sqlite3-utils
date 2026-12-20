@@ -1,8 +1,6 @@
 package compile
 
 import (
-	"fmt"
-
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
@@ -17,16 +15,6 @@ const opflagTypeofArg = 0x80
 // (IN_INDEX_NOOP) when it has at most two elements or is not constant;
 // otherwise it is put once in an ephemeral index (IN_INDEX_EPH).
 func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
-	if c.codedIN[e] {
-		// sqlite3 would reuse the subroutine (EP_Subrtn: OP_Gosub and
-		// OP_OpenDup); this package codes each IN node once.
-		c.fail(fmt.Errorf("unsupported: an IN list coded twice"))
-		return
-	}
-	if c.codedIN == nil {
-		c.codedIN = map[*parse.Expr]bool{}
-	}
-	c.codedIN[e] = true
 	left := e.Left
 	// VdbeNoopComment "begin IN expr": an OP_Noop in a build with EXPLAIN
 	// comments.
@@ -127,9 +115,24 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 // codeRhsOfIN is sqlite3CodeRhsOfIN for a constant list: a subroutine,
 // run once, that fills the ephemeral index iTab with the list's values
 // under the left operand's affinity and collation.
+//
+// An expression coded before (EP_Subrtn: the same node, as the terms
+// pushed into each branch of an OR loop share it) calls that subroutine
+// and opens a second cursor on its index.
 func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int) {
+	if s, ok := c.inSubrtn[e]; ok {
+		addrOnce := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: s.regReturn, P2: s.iAddr})
+		c.emit(vdbe.Op{Opcode: vdbe.OpOpenDup, P1: iTab, P2: s.iTab})
+		c.jumpHere(addrOnce)
+		return
+	}
 	regReturn := c.newReg()
 	iAddr := c.emit(vdbe.Op{Opcode: vdbe.OpBeginSubrtn, P2: regReturn}) + 1
+	if c.inSubrtn == nil {
+		c.inSubrtn = map[*parse.Expr]inSub{}
+	}
+	c.inSubrtn[e] = inSub{regReturn: regReturn, iAddr: iAddr, iTab: iTab}
 	addrOnce := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
 	coll, err := lookupCollation(nnColl(c.collSeq(e.Left)))
 	if err != nil {
@@ -154,6 +157,10 @@ func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int) {
 	c.jumpHere(addrOnce)
 	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: regReturn, P2: iAddr, P3: 1})
 }
+
+// inSub is the subroutine of an IN list: its return register, its first
+// address (after OP_BeginSubrtn), and the ephemeral index it fills.
+type inSub struct{ regReturn, iAddr, iTab int }
 
 // inCollation is the collation sqlite3ExprCodeIN compares with: the left
 // operand's (sqlite3ExprCollSeq), none meaning BINARY.

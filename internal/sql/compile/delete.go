@@ -63,8 +63,8 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 	} else {
 		iRowSet := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: iRowSet})
-		// WHERE_ONEPASS_DESIRED | WHERE_ONEPASS_MULTIROW: the loop opens
-		// the table for writing. Constants are not propagated (that is
+		// WHERE_ONEPASS_DESIRED | WHERE_ONEPASS_MULTIROW |
+		// WHERE_DUPLICATES_OK: the loop opens the table for writing. Constants are not propagated (that is
 		// select.c's).
 		w := &whereClause{c: c, top: true}
 		w.split(where)
@@ -74,7 +74,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if c.err != nil {
 			return nil, c.err
 		}
-		l := c.whereBegin(w, c.plan(w, planReq{}), onePassMulti, 0, len(t.Columns))
+		l := c.whereBegin(w, c.plan(w, planReq{}), whereFlags{desire: onePassMulti, dupOK: true}, 0, len(t.Columns))
 		if l.onePass != onePassSingle {
 			c.multiWrite = true // sqlite3MultiWrite (delete.c 532)
 		}

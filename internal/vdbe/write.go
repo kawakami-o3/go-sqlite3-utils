@@ -231,10 +231,15 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// OP_OpenEphemeral: an index when P4 is a KeyInfo, else a rowid
 		// table.
 		if ki, ok := op.P4.(*KeyInfo); ok {
-			vm.cursors[op.P1] = &cursor{index: &index{ki: ki}}
+			vm.cursors[op.P1] = &cursor{index: newIndex(ki)}
 			break
 		}
 		vm.cursors[op.P1] = &cursor{eph: &ephemeral{}}
+	case OpOpenDup:
+		// OP_OpenDup: a second cursor on the ephemeral index of P2, on no
+		// row until it moves.
+		orig := vm.cursors[op.P2]
+		vm.cursors[op.P1] = &cursor{index: &index{indexData: orig.index.indexData}, nullRow: true}
 	case OpNoop:
 	default:
 		return false, nil

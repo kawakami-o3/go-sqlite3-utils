@@ -89,11 +89,19 @@ func (s *sorter) sort() {
 // none empty, so that an insertion or a deletion moves the records of one
 // block only.
 type index struct {
-	ki     *KeyInfo
-	blocks [][]entry
+	*indexData
 	// The current record is blocks[b][i]; b is len(blocks) at EOF.
 	b, i int
 }
+
+// indexData is the content of an index, which an OP_OpenDup cursor
+// shares with the cursor it duplicates.
+type indexData struct {
+	ki     *KeyInfo
+	blocks [][]entry
+}
+
+func newIndex(ki *KeyInfo) *index { return &index{indexData: &indexData{ki: ki}} }
 
 // blockSize is half the size at which a block is split (a variable for
 // the tests).
