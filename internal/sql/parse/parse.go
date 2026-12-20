@@ -582,3 +582,66 @@ func ParseCreateView(sql string) (*Select, error) {
 	}
 	return s.(*Select), nil
 }
+
+// ParseTriggerEvent reads the head of a `CREATE TRIGGER` statement as
+// stored in sqlite_schema: the statement the trigger fires on (DELETE,
+// INSERT or UPDATE) and the columns of UPDATE OF (nil without OF).
+func ParseTriggerEvent(sql string) (op string, cols []string, err error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := p.expectKeyword("CREATE"); err != nil {
+		return "", nil, err
+	}
+	if !p.acceptKeyword("TEMP") {
+		p.acceptKeyword("TEMPORARY")
+	}
+	if err := p.expectKeyword("TRIGGER"); err != nil {
+		return "", nil, err
+	}
+	if p.acceptKeyword("IF") {
+		if err := p.expectKeyword("NOT"); err != nil {
+			return "", nil, err
+		}
+		if err := p.expectKeyword("EXISTS"); err != nil {
+			return "", nil, err
+		}
+	}
+	if _, err := p.qualifiedName(); err != nil {
+		return "", nil, err
+	}
+	switch {
+	case p.acceptKeyword("BEFORE"), p.acceptKeyword("AFTER"):
+	case p.acceptKeyword("INSTEAD"):
+		if err := p.expectKeyword("OF"); err != nil {
+			return "", nil, err
+		}
+	}
+	switch t := p.peek(); {
+	case t.Keyword("DELETE"), t.Keyword("INSERT"):
+		p.pos++
+		op = UpperName(t.Text)
+	case t.Keyword("UPDATE"):
+		p.pos++
+		op = "UPDATE"
+		if p.acceptKeyword("OF") {
+			for {
+				c, err := p.name()
+				if err != nil {
+					return "", nil, err
+				}
+				cols = append(cols, c)
+				if !p.acceptPunct(",") {
+					break
+				}
+			}
+		}
+	default:
+		return "", nil, p.syntaxError()
+	}
+	if err := p.expectKeyword("ON"); err != nil {
+		return "", nil, err
+	}
+	return op, cols, nil
+}
