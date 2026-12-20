@@ -99,31 +99,30 @@ func (c *compiler) finishCoding(initAddr int) error {
 	return c.unsupported
 }
 
-// selectBody codes a SELECT from after Init to the end of its loop and
-// returns the result column names. With yield 0 each row is a ResultRow;
-// otherwise it goes to the co-routine whose return address is in register
-// yield (SRT_Coroutine), in the registers from dest (allocated if 0).
-func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest int) ([]string, error) {
+// resolveSelect is the name resolution of a SELECT (sqlite3SelectPrep
+// without the type information): the FROM table, the result columns with
+// * expanded, LIMIT, WHERE and ORDER BY.
+func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (cols []parse.ResultColumn, where *parse.Expr, terms []orderTerm, err error) {
 	if f := s.From; f != nil {
 		// The temp schema exists in every connection, holding no tables
 		// until one is created; it is not implemented.
 		switch n := parse.FoldName(f.Name); {
 		case n == "sqlite_temp_master" || n == "sqlite_temp_schema",
 			parse.EqualName(f.Schema, "temp") && (n == "sqlite_master" || n == "sqlite_schema"):
-			return nil, fmt.Errorf("unsupported: the temp schema")
+			return nil, nil, nil, fmt.Errorf("unsupported: the temp schema")
 		}
 		if f.Schema != "" && !parse.EqualName(f.Schema, "main") {
-			return nil, fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
+			return nil, nil, nil, fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
 		}
 		t, ok := sch.Table(f.Name)
 		if !ok {
 			if f.Schema != "" {
-				return nil, fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
+				return nil, nil, nil, fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
 			}
-			return nil, fmt.Errorf("no such table: %s", f.Name)
+			return nil, nil, nil, fmt.Errorf("no such table: %s", f.Name)
 		}
 		if t.Unsupported != nil {
-			return nil, t.Unsupported
+			return nil, nil, nil, t.Unsupported
 		}
 		c.tab, c.tabName = t, t.Name
 		if f.Alias != "" {
@@ -137,16 +136,16 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 
 	// Name resolution (resolveSelectStep): LIMIT and OFFSET, the result
 	// columns, WHERE, which may refer to their aliases, then ORDER BY.
-	cols, err := c.expandColumns(s.Columns)
+	cols, err = c.expandColumns(s.Columns)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	// selectExpander: SQLITE_MAX_COLUMN, after * is expanded.
 	if len(cols) > maxColumns {
-		return nil, fmt.Errorf("too many columns in result set")
+		return nil, nil, nil, fmt.Errorf("too many columns in result set")
 	}
 	if err := c.resolveLimit(s.Limit); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	// sqlite3ResolveExprNames and sqlite3ResolveExprListNames check each
 	// expression's height first (it matters for a CAST, whose height the
@@ -154,27 +153,38 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	res := &resolver{c: c}
 	for _, rc := range cols {
 		if rc.Expr.Height > maxExprDepth {
-			return nil, errTooDeep
+			return nil, nil, nil, errTooDeep
 		}
 		if err := res.resolve(rc.Expr); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 	}
-	where := s.Where
+	where = s.Where
 	if where != nil {
 		if where.Height > maxExprDepth {
-			return nil, errTooDeep
+			return nil, nil, nil, errTooDeep
 		}
 		wr := &resolver{c: c, inWhere: true, results: cols}
 		if err := wr.resolve(where); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 	}
-	var terms []orderTerm
 	if len(s.OrderBy) > 0 {
 		if terms, err = c.resolveOrderBy(s.OrderBy, cols); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
+	}
+	return cols, where, terms, nil
+}
+
+// selectBody codes a SELECT from after Init to the end of its loop and
+// returns the result column names. With yield 0 each row is a ResultRow;
+// otherwise it goes to the co-routine whose return address is in register
+// yield (SRT_Coroutine), in the registers from dest (allocated if 0).
+func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest int) ([]string, error) {
+	cols, where, terms, err := c.resolveSelect(s, sch)
+	if err != nil {
+		return nil, err
 	}
 	if err := c.checkIndexes(cols, where, terms, s.Distinct); err != nil {
 		return nil, err
