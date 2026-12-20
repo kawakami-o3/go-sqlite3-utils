@@ -26,6 +26,36 @@ const (
 	Real
 )
 
+// Trigger is what a trigger fires on: the statement (DELETE, INSERT or
+// UPDATE; "" for every statement) and, for UPDATE OF, the columns.
+type Trigger struct {
+	Op      string
+	Columns []string
+}
+
+// Fires reports whether the trigger fires on statement op, an UPDATE
+// changing columns changes (sqlite3TriggersExist: the op, then
+// checkColumnOverlap).
+func (tr Trigger) Fires(op string, changes []string) bool {
+	if tr.Op == "" {
+		return true
+	}
+	if tr.Op != op {
+		return false
+	}
+	if tr.Columns == nil {
+		return true
+	}
+	for _, c := range changes {
+		for _, k := range tr.Columns {
+			if parse.EqualName(c, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // AffinityOf returns the affinity of a column with declared type typ,
 // by the rules of datatype3.html section 3.1 (applied in order).
 func AffinityOf(typ string) Affinity {
@@ -76,6 +106,8 @@ type Table struct {
 	// What INSERT does not support yet: CHECK constraints,
 	// AUTOINCREMENT, STRICT, triggers on the table.
 	HasCheck, Autoincrement, Strict, HasTriggers bool
+	// Triggers are the table's triggers, by the statement they fire on.
+	Triggers []Trigger
 	// Conflict marks an ON CONFLICT clause other than ABORT on a column
 	// or table constraint (NOT NULL ON CONFLICT IGNORE skips the row, an
 	// INTEGER PRIMARY KEY ON CONFLICT REPLACE overwrites the other row).
@@ -150,7 +182,7 @@ func Load(p *pager.Pager) (*Schema, error) {
 		return nil, err
 	}
 	s.Cookie = binary.BigEndian.Uint32(h[40:])
-	triggers := map[string]bool{}
+	triggers := map[string][]Trigger{}
 	c, err := btree.OpenTable(p, 1, nil)
 	if err != nil {
 		return nil, err
@@ -191,7 +223,14 @@ func Load(p *pager.Pager) (*Schema, error) {
 			indexes = append(indexes, ci)
 			continue
 		case "trigger":
-			triggers[parse.FoldName(row[2].TextString())] = true
+			// A trigger whose event cannot be read fires on every
+			// statement (Op "").
+			var tr Trigger
+			if op, cols, err := parse.ParseTriggerEvent(row[4].TextString()); err == nil {
+				tr = Trigger{Op: op, Columns: cols}
+			}
+			name := parse.FoldName(row[2].TextString())
+			triggers[name] = append(triggers[name], tr)
 			continue
 		default:
 			continue
@@ -201,9 +240,10 @@ func Load(p *pager.Pager) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name := range triggers {
+	for name, trs := range triggers {
 		if t, ok := s.tables[name]; ok {
 			t.HasTriggers = true
+			t.Triggers = trs
 		}
 	}
 	// Index rows may come before their table's row.
