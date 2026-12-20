@@ -24,7 +24,13 @@ const cmpNotNull = 0x90
 //	           → Rewind(ephemeral) → Rowid → NotExists → [new rowid, new row,
 //	           checks] → MakeRecord → NotExists → Delete → Insert → Next …
 func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
+	coll, sole := soleUnknownCollation(u)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	prog, err := c.updateStmt(u, sch)
+	return c.settle(coll, sole, prog, err)
+}
+
+func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 
 	t, err := writeTable(u.Table.Schema, u.Table.Name, sch, "UPDATE")
@@ -79,6 +85,8 @@ func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 		}
 	}
 	switch {
+	case len(t.Indexes) > 0 && !(t.HasTriggers || t.HasCheck || t.Strict || t.Conflict):
+		c.refuseForIndexes(fmt.Errorf("unsupported: UPDATE of a table with indexes"))
 	case len(t.Indexes) > 0:
 		return nil, fmt.Errorf("unsupported: UPDATE of a table with indexes")
 	case t.HasTriggers:

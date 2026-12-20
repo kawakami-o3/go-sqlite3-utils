@@ -18,7 +18,13 @@ var affinityChar = map[schema.Affinity]byte{
 // sqlite3GenerateConstraintChecks and sqlite3CompleteInsertion for a table
 // with no indexes, triggers, CHECK constraints or AUTOINCREMENT.
 func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
+	coll, sole := soleUnknownCollation(ins)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	prog, err := c.insertStmt(ins, sch)
+	return c.settle(coll, sole, prog, err)
+}
+
+func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 
 	// A multi-row VALUES is coded as a co-routine while it is parsed
@@ -188,7 +194,14 @@ func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 		return nil, fmt.Errorf("unsupported: multi-row VALUES coded as a UNION ALL")
 	}
 	if err := insertUnsupported(t, ins, colMap, nColumn); err != nil {
-		return nil, err
+		// The indexes alone: coding goes on, for the errors sqlite3
+		// reports (settle).
+		noIndexes := *t
+		noIndexes.Indexes = nil
+		if len(t.Indexes) == 0 || insertUnsupported(&noIndexes, ins, colMap, nColumn) != nil {
+			return nil, err
+		}
+		c.refuseForIndexes(err)
 	}
 
 	// sqlite3OpenTableAndIndices.

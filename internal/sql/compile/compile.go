@@ -37,6 +37,9 @@ type compiler struct {
 	// unsupported is a refusal found while coding, returned once coding
 	// has found no error.
 	unsupported error
+	// indexRefusal is the refusal of a statement on a table with indexes,
+	// whose coding goes on as for a table without them; see settle.
+	indexRefusal error
 }
 
 // Select compiles a SELECT. The layout follows sqlite3Select for a simple
@@ -46,7 +49,13 @@ type compiler struct {
 //	→ [result columns] → ResultRow → [Next] → Halt → [Transaction]
 //	→ [factored constants] → Goto 1
 func Select(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
+	coll, sole := soleUnknownCollation(s)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	prog, err := c.selectStmt(s, sch)
+	return c.settle(coll, sole, prog, err)
+}
+
+func (c *compiler) selectStmt(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 	names, err := c.selectBody(s, sch, 0, 0)
 	if err != nil {
@@ -467,7 +476,8 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr, te
 			ordered = ordered || orderCols[parse.FoldName(n)]
 		}
 		if covering || mentioned || ordered {
-			return fmt.Errorf("unsupported: query on table %s that could use one of its indexes", c.tab.Name)
+			c.refuseForIndexes(fmt.Errorf("unsupported: query on table %s that could use one of its indexes", c.tab.Name))
+			return nil
 		}
 	}
 	return nil
