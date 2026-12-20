@@ -83,32 +83,119 @@ func (s *sorter) sort() {
 }
 
 // index is the ephemeral index an OP_OpenEphemeral with a KeyInfo opens
-// (the ORDER BY ... LIMIT priority queue): records in key order. Like the
-// rowid set of ephemeral.go it lives apart from the database file.
+// (the ORDER BY ... LIMIT priority queue, the DISTINCT set): records in
+// key order. Like the rowid set of ephemeral.go it lives apart from the
+// database file. The records are held in blocks of at most 2*blockSize,
+// none empty, so that an insertion or a deletion moves the records of one
+// block only.
 type index struct {
-	ki   *KeyInfo
-	recs []entry
-	idx  int // the current record; len(recs) at EOF
+	ki     *KeyInfo
+	blocks [][]entry
+	// The current record is blocks[b][i]; b is len(blocks) at EOF.
+	b, i int
+}
+
+// blockSize is half the size at which a block is split (a variable for
+// the tests).
+var blockSize = 256
+
+// search returns the position of the first record for which pred holds,
+// or EOF. pred must be monotonic over the records in order.
+func (x *index) search(pred func(vals []record.Value) bool) (b, i int) {
+	b = sort.Search(len(x.blocks), func(b int) bool {
+		blk := x.blocks[b]
+		return pred(blk[len(blk)-1].vals)
+	})
+	if b == len(x.blocks) {
+		return b, 0
+	}
+	i = sort.Search(len(x.blocks[b]), func(i int) bool { return pred(x.blocks[b][i].vals) })
+	return b, i
 }
 
 // insert is OP_IdxInsert: n fields compared as an index B-tree compares
-// them (sqlite3VdbeRecordCompare with default_rc 0).
+// them (sqlite3VdbeRecordCompare with default_rc 0), the record going
+// after those equal to it. The cursor is left on it.
 func (x *index) insert(e entry, n int) {
-	i := sort.Search(len(x.recs), func(i int) bool {
-		return recordCompare(x.recs[i].vals, e.vals, x.ki, n, 0) > 0
+	if len(x.blocks) == 0 {
+		x.blocks = [][]entry{{e}}
+		x.b, x.i = 0, 0
+		return
+	}
+	b, i := x.search(func(vals []record.Value) bool {
+		return recordCompare(vals, e.vals, x.ki, n, 0) > 0
 	})
-	x.recs = append(x.recs, entry{})
-	copy(x.recs[i+1:], x.recs[i:])
-	x.recs[i] = e
-	x.idx = i
+	if b == len(x.blocks) {
+		b = len(x.blocks) - 1
+		i = len(x.blocks[b])
+	}
+	blk := append(x.blocks[b], entry{})
+	copy(blk[i+1:], blk[i:])
+	blk[i] = e
+	x.blocks[b] = blk
+	if half := blockSize; len(blk) >= 2*half {
+		// The first half is capped so that growing it copies it instead of
+		// writing over the second.
+		x.blocks = append(x.blocks, nil)
+		copy(x.blocks[b+2:], x.blocks[b+1:])
+		x.blocks[b], x.blocks[b+1] = blk[:half:half], blk[half:]
+		if i >= half {
+			b, i = b+1, i-half
+		}
+	}
+	x.b, x.i = b, i
 }
 
-func (x *index) eof() bool { return x.idx >= len(x.recs) }
+// found is OP_Found: whether the index holds a record whose first n
+// fields equal key (sqlite3VdbeRecordCompare, default_rc 0).
+func (x *index) found(key []record.Value, n int) bool {
+	b, i := x.search(func(vals []record.Value) bool {
+		return recordCompare(vals, key, x.ki, n, 0) >= 0
+	})
+	return b < len(x.blocks) && recordCompare(x.blocks[b][i].vals, key, x.ki, n, 0) == 0
+}
+
+func (x *index) eof() bool { return x.b >= len(x.blocks) }
+
+// cur is the current record; the cursor must not be at EOF.
+func (x *index) cur() entry { return x.blocks[x.b][x.i] }
+
+// first moves to the first record (OP_Rewind), or EOF when there is none.
+func (x *index) first() { x.b, x.i = 0, 0 }
+
+// next moves to the record after the current one (OP_Next), or EOF.
+func (x *index) next() {
+	if x.eof() {
+		return
+	}
+	if x.i++; x.i >= len(x.blocks[x.b]) {
+		x.b, x.i = x.b+1, 0
+	}
+}
+
+// last moves to the last record (OP_Last), or EOF when there is none.
+func (x *index) last() {
+	if len(x.blocks) == 0 {
+		x.b, x.i = 0, 0
+		return
+	}
+	x.b = len(x.blocks) - 1
+	x.i = len(x.blocks[x.b]) - 1
+}
 
 // del is OP_Delete on the index: the current record goes, and the cursor
 // is left on the one after it.
 func (x *index) del() {
-	x.recs = append(x.recs[:x.idx], x.recs[x.idx+1:]...)
+	blk := append(x.blocks[x.b][:x.i], x.blocks[x.b][x.i+1:]...)
+	if len(blk) == 0 {
+		x.blocks = append(x.blocks[:x.b], x.blocks[x.b+1:]...)
+		x.i = 0
+		return
+	}
+	x.blocks[x.b] = blk
+	if x.i >= len(blk) {
+		x.b, x.i = x.b+1, 0
+	}
 }
 
 // decodeRow caches the fields of the row under c for OP_Column: the
@@ -120,7 +207,7 @@ func (vm *VM) decodeRow(c *cursor) error {
 	case c.index != nil:
 		c.row = nil
 		if !c.index.eof() {
-			c.row = c.index.recs[c.index.idx].vals
+			c.row = c.index.cur().vals
 		}
 	case c.pseudo != 0:
 		row, err := record.Decode(vm.regs[c.pseudo].Bytes)
@@ -185,11 +272,7 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		// record equal to it (sqlite3VdbeRecordCompare, default_rc 0).
 		x := vm.cursors[op.P1].index
 		n := op.P4.(int)
-		key := vm.regs[op.P3 : op.P3+n]
-		i := sort.Search(len(x.recs), func(i int) bool {
-			return recordCompare(x.recs[i].vals, key, x.ki, n, 0) >= 0
-		})
-		if i < len(x.recs) && recordCompare(x.recs[i].vals, key, x.ki, n, 0) == 0 {
+		if x.found(vm.regs[op.P3:op.P3+n], n) {
 			vm.pc = op.P2
 		}
 	case OpIdxLE:
@@ -198,7 +281,7 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		// record is at most the key.
 		x := vm.cursors[op.P1].index
 		n := op.P4.(int)
-		res := -recordCompare(x.recs[x.idx].vals, vm.regs[op.P3:op.P3+n], x.ki, n, -1)
+		res := -recordCompare(x.cur().vals, vm.regs[op.P3:op.P3+n], x.ki, n, -1)
 		if res > 0 {
 			vm.pc = op.P2
 		}
@@ -207,10 +290,8 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		c.invalidate()
 		empty := false
 		if c.index != nil {
-			c.index.idx = len(c.index.recs) - 1
-			if empty = len(c.index.recs) == 0; empty {
-				c.index.idx = 0
-			}
+			c.index.last()
+			empty = c.index.eof()
 		} else {
 			if err := c.bt.Last(); err != nil {
 				return true, err
