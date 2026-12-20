@@ -5,11 +5,16 @@
 package schema
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -154,32 +159,60 @@ func Load(p *pager.Pager) (*Schema, error) {
 		return nil, err
 	}
 	var indexes []*parse.CreateIndex
+	// What sqlite3InitCallback checks of each row (corruptSchema): the
+	// first failure is kept and the rows are read on.
+	var bad error
+	indexNames := map[string]bool{}
+	mxPage := p.PageCount()
 	for err = c.First(); err == nil && !c.Eof(); err = c.Next() {
-		payload, err := c.Payload()
-		if err != nil {
-			return nil, err
+		var row [5]record.Value
+		if row, err = readSchemaRow(c); err != nil {
+			break
 		}
-		row, err := record.Decode(payload)
-		if err != nil {
-			return nil, err
+		argv := make([]*string, 5)
+		for k, v := range row {
+			argv[k] = argText(v)
 		}
-		if len(row) < 5 {
+		fail := func(extra string) {
+			if bad == nil {
+				bad = corruptSchema(argv[1], extra)
+			}
+		}
+		if argv[1] != nil {
+			s.objects[parse.FoldName(*argv[1])] = row[0].TextString()
+		}
+		sql := argv[4]
+		switch {
+		case argv[3] == nil:
+			fail("")
+			continue
+		case sql != nil && len(*sql) >= 2 && lower((*sql)[0]) == 'c' && lower((*sql)[1]) == 'r':
+		case argv[1] == nil || sql != nil && *sql != "":
+			fail("")
+			continue
+		default:
+			// An index made for a PRIMARY KEY or UNIQUE constraint. Those
+			// are taken from the table's constraints; another name must
+			// be an index made before.
+			name := parse.FoldName(*argv[1])
+			if !strings.HasPrefix(name, "sqlite_autoindex_") && !indexNames[name] {
+				fail("orphan index")
+			}
 			continue
 		}
+		root, ok := getUInt32(*argv[3])
+		if !ok || root > mxPage && mxPage > 0 {
+			fail("invalid rootpage")
+		}
 		var t *Table
-		s.objects[parse.FoldName(row[1].TextString())] = row[0].TextString()
 		switch row[0].TextString() {
 		case "table":
-			t = tableFromRow(row)
+			t = tableFromRow(row[:], root)
 		case "view":
 			name := row[1].TextString()
 			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name), IsView: true}
 		case "index":
-			// Automatic indexes (sql NULL) are taken from the table's
-			// constraints instead.
-			if row[4].Type == record.Null {
-				continue
-			}
+			indexNames[parse.FoldName(row[1].TextString())] = true
 			ci, err := parse.ParseCreateIndex(row[4].TextString())
 			if err != nil {
 				ci = &parse.CreateIndex{Table: row[2].TextString(), Opaque: true}
@@ -194,6 +227,9 @@ func Load(p *pager.Pager) (*Schema, error) {
 			continue
 		}
 		s.tables[parse.FoldName(t.Name)] = t
+	}
+	if bad != nil {
+		return nil, bad
 	}
 	if err != nil {
 		return nil, err
@@ -212,8 +248,91 @@ func Load(p *pager.Pager) (*Schema, error) {
 	return s, nil
 }
 
-func tableFromRow(row []record.Value) *Table {
-	t := &Table{Name: row[1].TextString(), Root: uint32(row[3].Int), RowidAlias: -1}
+// readSchemaRow reads the five columns of the row of sqlite_schema at c as
+// OP_Column does; a missing column is NULL.
+func readSchemaRow(c *btree.Cursor) ([5]record.Value, error) {
+	var row [5]record.Value
+	payload, err := c.Payload()
+	if err != nil {
+		return row, err
+	}
+	first, err := c.PayloadFirst()
+	if err != nil {
+		return row, err
+	}
+	r := record.NewRow(payload, first)
+	for k := range row {
+		v, ok, err := r.Column(k)
+		if err != nil {
+			return row, err
+		}
+		if ok {
+			row[k] = v
+		}
+	}
+	return row, nil
+}
+
+// argText is the text sqlite3_exec passes for v: nil for NULL, an integer
+// or a real as sqlite3 turns it into text, and a string or BLOB up to its
+// first NUL.
+func argText(v record.Value) *string {
+	var s string
+	switch v.Type {
+	case record.Null:
+		return nil
+	case record.Integer:
+		s = strconv.FormatInt(v.Int, 10)
+	case record.Real:
+		s = fp.Format(v.Float)
+	default:
+		b := v.Bytes
+		if i := bytes.IndexByte(b, 0); i >= 0 {
+			b = b[:i]
+		}
+		s = string(b)
+	}
+	return &s
+}
+
+// corruptSchema is the error of corruptSchema for an object named name.
+func corruptSchema(name *string, extra string) error {
+	obj := "?"
+	if name != nil {
+		obj = *name
+	}
+	msg := "malformed database schema (" + obj + ")"
+	if extra != "" {
+		msg += " - " + extra
+	}
+	return errors.New(msg)
+}
+
+// getUInt32 is sqlite3GetUInt32: decimal digits only, at most 4294967295.
+func getUInt32(z string) (uint32, bool) {
+	var v uint64
+	i := 0
+	for ; i < len(z) && z[i] >= '0' && z[i] <= '9'; i++ {
+		v = v*10 + uint64(z[i]-'0')
+		if v > math.MaxUint32 {
+			return 0, false
+		}
+	}
+	if i == 0 || i != len(z) {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+func lower(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + 'a' - 'A'
+	}
+	return b
+}
+
+func tableFromRow(row []record.Value, root uint32) *Table {
+	t := &Table{Name: row[1].TextString(), Root: root, RowidAlias: -1}
 	ct, err := parse.ParseCreateTable(row[4].TextString())
 	if err != nil {
 		t.Unsupported = fmt.Errorf("table %s: %w", t.Name, err)

@@ -250,9 +250,11 @@ func (vm *VM) decodeRow(c *cursor) error {
 		if err != nil {
 			return err
 		}
-		if c.row, err = record.Decode(payload); err != nil {
+		first, err := c.bt.PayloadFirst()
+		if err != nil {
 			return err
 		}
+		c.row, c.rec = nil, record.NewRow(payload, first)
 	}
 	c.decoded = true
 	return nil
