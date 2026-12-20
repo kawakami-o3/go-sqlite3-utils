@@ -159,6 +159,11 @@ func (b *bt) copyNodeContent(pFrom, pTo *memPage) error {
 	iFromHdr := pFrom.hdrOffset
 	iToHdr := 0
 	if pTo.pgno == 1 {
+		// Not reached yet: only sqlite_schema has page 1 as its root, and
+		// this package only adds rows to it (CREATE TABLE), at the right
+		// end of the tree, which splits pages but never puts the root's
+		// children back on one page (balance_shallower). DROP TABLE will
+		// reach it; add a test against sqlite3 then.
 		iToHdr = 100
 	}
 	iData := get2(aFrom[iFromHdr+5:])
@@ -205,6 +210,9 @@ func rebuildPage(arr *cellArray, iFirst, nCell int, pPg *memPage) error {
 	pCellptr := pPg.cellOffset
 	j := get2(aData[hdr+5:])
 	if j > usable {
+		// Only for a corrupt content offset, which computeFreeSpace has
+		// already reported for the pages rebuilt here (tried on a file
+		// with reserved bytes: both engines stop there).
 		j = 0
 	}
 	pTmp := make([]byte, len(aData))
@@ -271,6 +279,8 @@ func pageInsertArray(pPg *memPage, pBegin int, pData *int, pCellptr, iFirst, nCe
 			pSlot = data
 		}
 		if !arr.pageSizeOK(i, sz) {
+			// A cell that runs past the end of its page: assert(CORRUPT_DB)
+			// in sqlite3, never for a sound file.
 			return false
 		}
 		copy(aData[pSlot:pSlot+sz], arr.apCell[i].bytes()[:sz])
@@ -323,6 +333,7 @@ func pageFreeArray(pPg *memPage, iFirst, nCell int, arr *cellArray) int {
 			aOfst[nFree] = iOfst
 			aAfter[nFree] = iAfter
 			if iAfter > pEnd {
+				// A cell past the end of the page, only in a corrupt file.
 				return 0
 			}
 			nFree++
@@ -350,6 +361,7 @@ func editPage(pPg *memPage, iOld, iNew, nNew int, arr *cellArray) error {
 		if iOld < iNew {
 			nShift := pageFreeArray(pPg, iOld, iNew-iOld, arr)
 			if nShift > nCell {
+				// NEVER(nShift>nCell) in sqlite3.
 				return false
 			}
 			memmove(aData, cellIdx, cellIdx+nShift*2, nCell*2)
@@ -411,6 +423,7 @@ func memmove(d []byte, dst, src, n int) {
 	}
 	end := min(src+n, len(d))
 	if src >= end || dst >= len(d) {
+		// Only for offsets past the page, which a sound page does not have.
 		return
 	}
 	copy(d[dst:], d[src:end])
@@ -482,6 +495,10 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 		}
 		i--
 		if pParent.nOverflow > 0 && i+nxDiv == pParent.aiOvfl[0] {
+			// Index B-trees only: the parent still holds an overflow cell
+			// when sqlite3BtreeDelete has replaced an interior cell (btree.c
+			// 8319). A table deletes from its leaves only, and balance fixes
+			// one level before it moves up. Add a test with indexes.
 			apDiv[i] = cellRef{pParent.apOvfl[0], 0}
 			pgno = get4(apDiv[i].bytes())
 			szNew[i] = pParent.cellSize(apDiv[i].bytes())
@@ -649,6 +666,9 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			r--
 			d--
 			if r < 0 {
+				// The left page gave its last cell away: corrupt, as the
+				// check below the loop reports (do … while( r>=0 ) in
+				// sqlite3).
 				break
 			}
 		}

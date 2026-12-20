@@ -317,6 +317,10 @@ func (p *Pager) Commit() error {
 	// nPage pages. The PENDING_BYTE page is never written.
 	nNew := p.nPages
 	if nNew == p.PendingPage() {
+		// Allocate skips the PENDING_BYTE page, so the count is that page
+		// only for a file written with another PENDING_BYTE, which already
+		// has that many pages: nothing is written below. sqlite3 does the
+		// same (sqlite3PagerCommitPhaseOne).
 		nNew--
 	}
 	st, err := p.f.Stat()
