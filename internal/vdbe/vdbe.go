@@ -101,6 +101,10 @@ const (
 	OpIdxInsert
 	OpIdxLE
 	OpFound
+	OpNotFound
+	OpNullRow
+	OpBeginSubrtn
+	OpReturn
 	OpLast
 	OpPrev
 	OpSort
@@ -198,6 +202,10 @@ var opNames = [...]string{
 	OpIdxInsert:     "IdxInsert",
 	OpIdxLE:         "IdxLE",
 	OpFound:         "Found",
+	OpNotFound:      "NotFound",
+	OpNullRow:       "NullRow",
+	OpBeginSubrtn:   "BeginSubrtn",
+	OpReturn:        "Return",
 	OpLast:          "Last",
 	OpPrev:          "Prev",
 	OpSort:          "Sort",
@@ -571,6 +579,22 @@ func (vm *VM) step() (bool, error) {
 			vm.regs[op.P2] = textVal([]byte(op.P4.(string)))
 		case OpBlob:
 			vm.regs[op.P2] = record.BlobValue(op.P4.([]byte))
+		case OpBeginSubrtn:
+			// The start of a subroutine: the return register is NULL when
+			// it is entered by falling through (OP_BeginSubrtn is OP_Null).
+			vm.regs[op.P2] = null
+		case OpReturn:
+			// Back to the address in P1 when a Gosub set it; otherwise, the
+			// subroutine was entered by falling through, and so is left.
+			if r := vm.regs[op.P1]; r.Type == record.Integer {
+				vm.pc = int(r.Int)
+			}
+		case OpNullRow:
+			// The cursor is on no row: its columns read as NULL until it
+			// moves (OP_NullRow).
+			c := vm.cursors[op.P1]
+			c.invalidate()
+			c.nullRow = true
 		case OpNull:
 			// A P1 marks the NULLs MEM_Cleared: they then differ from a
 			// NULL under SQLITE_NULLEQ (the first row of an ordered

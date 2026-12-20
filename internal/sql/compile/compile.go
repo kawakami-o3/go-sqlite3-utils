@@ -38,6 +38,9 @@ type compiler struct {
 	selBase int
 	// nTab is the number of cursors allocated (pParse->nTab).
 	nTab int
+	// codedIN holds the IN expressions coded (sqlite3's EP_Subrtn, which
+	// lasts as long as the Parse).
+	codedIN map[*parse.Expr]bool
 	// unsupported is a refusal found while coding, returned once coding
 	// has found no error.
 	unsupported error
@@ -495,7 +498,7 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpYield, vdbe.OpInitCoroutine, vdbe.OpNotExists, vdbe.OpMustBeInt,
 		vdbe.OpSorterSort, vdbe.OpSorterNext, vdbe.OpSort, vdbe.OpLast, vdbe.OpPrev,
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
-		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound:
+		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound:
 		return true
 	}
 	return false

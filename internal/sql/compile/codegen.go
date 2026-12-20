@@ -186,6 +186,14 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		c.emit(vdbe.Op{Opcode: vdbe.OpFunction, P2: r1, P3: target, P4: f, P5: uint16(n)})
 	case parse.OpBetween:
 		c.codeBetween(e, target, nil, 0)
+	case parse.OpIn:
+		destIfFalse, destIfNull := c.newLabel(), c.newLabel()
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
+		c.codeIN(e, destIfFalse, destIfNull)
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: target})
+		c.resolveLabel(destIfFalse)
+		c.emit(vdbe.Op{Opcode: vdbe.OpAddImm, P1: target})
+		c.resolveLabel(destIfNull)
 	case parse.OpCase:
 		c.codeCase(e, target)
 	default: // OpNull
@@ -462,6 +470,15 @@ func (c *compiler) ifTrue(e *parse.Expr, dest, jumpIfNull int) {
 		c.emit(vdbe.Op{Opcode: op, P1: r1, P2: dest})
 	case parse.OpBetween:
 		c.codeBetween(e, dest, c.ifTrue, jumpIfNull)
+	case parse.OpIn:
+		destIfFalse := c.newLabel()
+		destIfNull := destIfFalse
+		if jumpIfNull != 0 {
+			destIfNull = dest
+		}
+		c.codeIN(e, destIfFalse, destIfNull)
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: dest})
+		c.resolveLabel(destIfFalse)
 	default:
 		switch {
 		case e.AlwaysTrue():
@@ -525,6 +542,14 @@ func (c *compiler) ifFalse(e *parse.Expr, dest, jumpIfNull int) {
 		c.emit(vdbe.Op{Opcode: op, P1: r1, P2: dest})
 	case parse.OpBetween:
 		c.codeBetween(e, dest, c.ifFalse, jumpIfNull)
+	case parse.OpIn:
+		if jumpIfNull != 0 {
+			c.codeIN(e, dest, dest)
+		} else {
+			destIfNull := c.newLabel()
+			c.codeIN(e, dest, destIfNull)
+			c.resolveLabel(destIfNull)
+		}
 	default:
 		switch {
 		case e.AlwaysFalse():
