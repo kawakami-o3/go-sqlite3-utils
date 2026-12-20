@@ -129,11 +129,22 @@ func TestWriteWhileRunning(t *testing.T) {
 	s = prepare("SELECT a FROM t WHERE a = 0")
 	step(s)
 	write("finished", false)
-	// Stepped again after finishing: refused, and running until Close.
-	if err := step(s); !strings.HasPrefix(errString(err), "unsupported:") {
-		t.Errorf("stepped again: err = %v", err)
+	// Stepped again after finishing: it runs again, and stops running
+	// when it finishes again.
+	s.Close()
+	s = prepare("SELECT a FROM t")
+	for {
+		ok, err := s.Step()
+		if err != nil || !ok {
+			break
+		}
+	}
+	if ok, err := s.Step(); !ok || err != nil {
+		t.Errorf("stepped again: %v, %v", ok, err)
 	}
 	write("stepped again", true)
+	s.Reset()
+	write("reset", false)
 	s.Close()
 	write("closed", false)
 

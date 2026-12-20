@@ -32,7 +32,9 @@ type Conn struct {
 	pager  *pager.Pager
 	schema *schema.Schema
 	// active is the statements running, as sqlite3 counts them in
-	// db->nVdbeRead, or more (see Stmt.Step).
+	// db->nVdbeRead: a statement is added when it starts (sqlite3Step,
+	// READY to RUN) and removed when it halts (sqlite3VdbeHalt: it
+	// finished, failed, or was reset or closed while running).
 	active map[*Stmt]bool
 }
 
@@ -132,7 +134,7 @@ func (s *Stmt) compile(st parse.Stmt) error {
 	}
 	if explain {
 		s.explain = true
-		s.columns, s.rows, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), nil
+		s.columns, s.list, s.pos, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), 0, nil
 		return nil
 	}
 	vm := vdbe.New(prog, c.pager)
@@ -194,55 +196,88 @@ func (c *Conn) Exec(sql string) error {
 	return nil
 }
 
+// The states of a statement, as sqlite3's Vdbe.eVdbeState.
+const (
+	stateReady = iota // prepared or reset, not started
+	stateRun          // started, not halted
+	stateHalt         // finished or failed
+)
+
 // Stmt is a prepared statement.
 type Stmt struct {
-	conn *Conn
-	// explain is whether the statement is EXPLAIN; finished, whether its
-	// last Step returned false or an error.
-	explain  bool
-	finished bool
-	// closed is whether Close was called; a closed statement is not
-	// counted as running again.
+	conn    *Conn
+	explain bool // whether the statement is EXPLAIN
+	state   int
+	// err is the error the last Step returned, which Reset returns.
+	err error
+	// closed is whether Close was called; a closed statement does not run.
 	closed  bool
 	sql     string // the text of the statement, to compile it again
 	columns []string
 	vm      *vdbe.VM
-	// For EXPLAIN: the rows to return, and the current one.
-	rows [][]Value
+	// For EXPLAIN: the rows to return, and the next one.
+	list [][]Value
+	pos  int
 	cur  []Value
 }
 
 // Step advances to the next result row. It returns false when there are no
 // more rows.
 //
-// A statement is running, for the refusal in checkWrite, from its first
-// Step until Close, as sqlite3 counts it in db->nVdbeRead from its first
-// sqlite3_step, except that one other than EXPLAIN stops running when it
-// finishes (sqlite3VdbeHalt; sqlite3VdbeList returns its last row without
-// halting). sqlite3 resets a finished statement stepped again and runs it
-// again, which this package does not: that Step is refused, and the
-// statement counts as running until Close.
+// A statement stepped again after it finished or failed is reset and runs
+// again, as sqlite3_step does (the automatic reset of sqlite3Step): a
+// write is made again, and a query returns its rows from the first. An
+// EXPLAIN never halts (sqlite3VdbeList): past its last row it returns
+// false until it is reset, and it counts as running until then.
 func (s *Stmt) Step() (bool, error) {
 	if s.conn == nil {
 		return false, nil // an empty statement
 	}
-	if !s.closed {
+	if s.closed {
+		// SQLITE_MISUSE: sqlite3 has freed a finalized statement.
+		return false, errors.New("bad parameter or other API misuse")
+	}
+	if s.state == stateHalt {
+		s.reset()
+	}
+	if s.state == stateReady {
 		if s.conn.active == nil {
 			s.conn.active = map[*Stmt]bool{}
 		}
 		s.conn.active[s] = true
-	}
-	if s.finished {
-		return false, errors.New("unsupported: stepping a statement again after it finished (sqlite3 resets it and runs it again)")
+		s.state = stateRun
 	}
 	ok, err := s.step()
-	if !ok || err != nil {
-		s.finished = true
-		if !s.explain {
-			delete(s.conn.active, s)
-		}
+	if (!ok || err != nil) && !s.explain {
+		s.state = stateHalt
+		s.err = err
+		delete(s.conn.active, s)
 	}
 	return ok, err
+}
+
+// Reset is sqlite3_reset: the statement goes back to the start, and stops
+// running if it was. It returns the error of the last Step, if that Step
+// failed.
+func (s *Stmt) Reset() error {
+	if s.conn == nil || s.closed {
+		return nil
+	}
+	err := s.err
+	s.reset()
+	return err
+}
+
+// reset is sqlite3VdbeReset: a running statement halts (and is no longer
+// counted), and the program is ready to run from its start.
+func (s *Stmt) reset() {
+	if s.state == stateRun {
+		delete(s.conn.active, s)
+	}
+	if s.vm != nil {
+		s.vm.Reset()
+	}
+	s.pos, s.cur, s.err, s.state = 0, nil, nil, stateReady
 }
 
 // checkWrite refuses to begin writing while another statement on the
@@ -262,11 +297,12 @@ func (s *Stmt) checkWrite() error {
 
 func (s *Stmt) step() (bool, error) {
 	if s.vm == nil {
-		if len(s.rows) == 0 {
+		if s.pos >= len(s.list) {
 			s.cur = nil
 			return false, nil
 		}
-		s.cur, s.rows = s.rows[0], s.rows[1:]
+		s.cur = s.list[s.pos]
+		s.pos++
 		return true, nil
 	}
 	ok, err := s.vm.Step()

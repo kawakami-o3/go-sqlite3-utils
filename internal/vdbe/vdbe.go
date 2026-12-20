@@ -326,6 +326,25 @@ func (vm *VM) Close() {
 	}
 }
 
+// Reset is sqlite3VdbeReset followed by the start of a new run: a program
+// that has not halted is halted first (Close), then the registers, cursors
+// (with their ephemeral indexes and sorters) and the rest of the state are
+// as New made them. sqlite3 commits when it halts a statement reset
+// partway; only a read can stop partway here, as no write returns rows, so
+// that ends the read.
+func (vm *VM) Reset() {
+	vm.Close()
+	*vm = VM{
+		prog:        vm.prog,
+		pager:       vm.pager,
+		regs:        make([]record.Value, vm.prog.NumRegs+1),
+		cursors:     make([]*cursor, vm.prog.NumCursors),
+		format4:     true,
+		ParseSchema: vm.ParseSchema,
+		BeforeWrite: vm.BeforeWrite,
+	}
+}
+
 func (vm *VM) step() (bool, error) {
 	if vm.done {
 		return false, nil
