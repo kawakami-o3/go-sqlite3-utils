@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -446,10 +447,46 @@ func writeTable(schemaName, name string, sch *schema.Schema, verb string) (*sche
 		return nil, fmt.Errorf("table sqlite_master may not be modified")
 	}
 	if t.IsView {
+		// sqlite3ViewGetColumnNames comes before sqlite3IsReadOnly.
+		if err := viewError(t, sch, nil); err != nil {
+			return nil, err
+		}
 		if t.HasTriggers {
 			return nil, fmt.Errorf("unsupported: %s a view with triggers", verb)
 		}
 		return nil, fmt.Errorf("cannot modify %s because it is a view", t.Name)
 	}
 	return t, nil
+}
+
+// viewError is the error of sqlite3ViewGetColumnNames for view v: that of
+// resolving the names of its SELECT, as sqlite3ResultSetOfSelect does.
+// It is nil, as for a view without errors, when the SELECT is of a form
+// this package cannot resolve (sqlite3 may report an error in it).
+// seen holds the views being resolved, to stop at a view that reads
+// itself.
+func viewError(v *schema.Table, sch *schema.Schema, seen []*schema.Table) error {
+	s, err := parse.ParseCreateView(v.ViewSQL)
+	if err != nil {
+		return nil
+	}
+	if f := s.From; f != nil {
+		// The tables of a view are in the view's schema.
+		if f.Schema == "" {
+			f.Schema = "main"
+		}
+		if t, ok := sch.Table(f.Name); ok && t.IsView && parse.EqualName(f.Schema, "main") {
+			// selectExpander resolves a view in FROM first. Its columns
+			// are not known here, so the names of v are not resolved.
+			if slices.Contains(seen, t) || t == v {
+				return nil
+			}
+			return viewError(t, sch, append(seen, v))
+		}
+	}
+	c := &compiler{}
+	if _, _, _, err := c.resolveSelect(s, sch); err != nil && !strings.HasPrefix(err.Error(), "unsupported:") {
+		return err
+	}
+	return nil
 }

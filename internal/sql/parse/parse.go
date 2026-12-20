@@ -536,3 +536,49 @@ func (p *parser) skipParens() error {
 		}
 	}
 }
+
+// ParseCreateView parses a `CREATE VIEW` statement as stored in
+// sqlite_schema and returns its SELECT. A view with a column list is
+// refused.
+func ParseCreateView(sql string) (*Select, error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("CREATE"); err != nil {
+		return nil, err
+	}
+	if !p.acceptKeyword("TEMP") {
+		p.acceptKeyword("TEMPORARY")
+	}
+	if err := p.expectKeyword("VIEW"); err != nil {
+		return nil, err
+	}
+	if p.acceptKeyword("IF") {
+		p.acceptKeyword("NOT")
+		p.acceptKeyword("EXISTS")
+	}
+	if _, err := p.qualifiedName(); err != nil {
+		return nil, err
+	}
+	if p.peek().Is("(") {
+		return nil, unsupportedf("a view with a column list")
+	}
+	if err := p.expectKeyword("AS"); err != nil {
+		return nil, err
+	}
+	if !p.peek().Keyword("SELECT") {
+		return nil, unsupportedf("a view that is not a simple SELECT")
+	}
+	s, err := p.selectStmt()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.end(); err != nil {
+		return nil, err
+	}
+	if p.heightErr != nil {
+		return nil, p.heightErr
+	}
+	return s.(*Select), nil
+}

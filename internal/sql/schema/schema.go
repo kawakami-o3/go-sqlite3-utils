@@ -87,6 +87,8 @@ type Table struct {
 	Conflict bool
 	// IsView is set for a view.
 	IsView bool
+	// ViewSQL is the CREATE VIEW statement of a view.
+	ViewSQL string
 }
 
 // Index is an index on a table, described as far as needed to tell which
@@ -210,7 +212,8 @@ func Load(p *pager.Pager) (*Schema, error) {
 			t = tableFromRow(row[:], root)
 		case "view":
 			name := row[1].TextString()
-			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name), IsView: true}
+			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name), IsView: true,
+				ViewSQL: row[4].TextString()}
 		case "index":
 			indexNames[parse.FoldName(row[1].TextString())] = true
 			ci, err := parse.ParseCreateIndex(row[4].TextString())
