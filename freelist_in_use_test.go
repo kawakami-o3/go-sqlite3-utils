@@ -205,6 +205,17 @@ func TestFreelistInUse(t *testing.T) {
 		cases = append(cases, inUseCase{fmt.Sprintf("src's child is t's leaf %d", pg),
 			f.firstChild(f.pages["src"][0], pg), "INSERT INTO t(rowid, a) SELECT -rowid, " + mid + " FROM src"})
 	}
+	// Only balance's own check stops these: a row added after the last one
+	// goes on to balance_quick, which, unlike balance_nonroot, checks no
+	// references. src's cursor is still on the shared leaf then.
+	last := f.pages["t"][len(f.pages["t"])-1]
+	for _, s := range []struct{ name, sql string }{
+		{"new rowids", "INSERT INTO t SELECT " + mid + " FROM src"},
+		{"larger rowids", "INSERT INTO t(rowid, a) SELECT rowid + 1000, " + mid + " FROM src"},
+	} {
+		cases = append(cases, inUseCase{fmt.Sprintf("src's child is t's last leaf %d, %s", last, s.name),
+			f.firstChild(f.pages["src"][0], last), s.sql})
+	}
 	cases = append(cases,
 		inUseCase{"t's child is t's root, DELETE all", f.firstChild(f.pages["t"][0], f.pages["t"][0]), "DELETE FROM t"},
 		inUseCase{"t's child is src's root, DELETE all", f.firstChild(f.pages["t"][0], f.pages["src"][0]), "DELETE FROM t"})
