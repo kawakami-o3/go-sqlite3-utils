@@ -58,6 +58,16 @@ func Open(path string) (*Conn, error) {
 // Close closes the database.
 func (c *Conn) Close() error { return c.pager.Close() }
 
+// halted removes s from the statements running. When it was the last, the
+// read transaction ends (btreeEndTransaction with db->nVdbeRead == 1):
+// page 1 is given back.
+func (c *Conn) halted(s *Stmt) {
+	delete(c.running, s)
+	if len(c.running) == 0 {
+		c.pager.EndRead()
+	}
+}
+
 // Prepare compiles the first SQL statement in sql.
 func (c *Conn) Prepare(sql string) (*Stmt, error) {
 	s, _, err := c.PrepareTail(sql)
@@ -258,7 +268,7 @@ func (s *Stmt) Step() (bool, error) {
 	if (!ok || err != nil) && !s.explain {
 		s.state = stateHalt
 		s.err = err
-		delete(s.conn.running, s)
+		s.conn.halted(s)
 	}
 	return ok, err
 }
@@ -278,11 +288,11 @@ func (s *Stmt) Reset() error {
 // reset is sqlite3VdbeReset: a running statement halts (and is no longer
 // counted), and the program is ready to run from its start.
 func (s *Stmt) reset() {
-	if s.state == stateRun {
-		delete(s.conn.running, s)
-	}
 	if s.vm != nil {
 		s.vm.Reset()
+	}
+	if s.state == stateRun {
+		s.conn.halted(s)
 	}
 	s.pos, s.cur, s.err, s.state = 0, nil, nil, stateReady
 }
@@ -301,13 +311,7 @@ func (s *Stmt) reset() {
 // committing at this statement's halt: sqlite3VdbeHalt commits only when
 // db->nVdbeWrite==1, so the write would stay open until the EXPLAIN ends.
 // That is refused too.
-//
-// The pages the other statements' cursors hold stay in sqlite3's page
-// cache, so fewer changed pages fit before it spills (pager.SetPinned).
-// The count includes cursors on the table about to be written, which
-// SaveAll releases first: it errs low, refusing more.
 func (s *Stmt) checkWrite() error {
-	pinned := map[uint32]bool{}
 	for o := range s.conn.running {
 		if o == s {
 			continue
@@ -318,13 +322,7 @@ func (s *Stmt) checkWrite() error {
 		if o.writer {
 			return errors.New("unsupported: writing while an EXPLAIN of a write on the connection is running")
 		}
-		if o.vm != nil {
-			o.vm.EachCursor(func(c *btree.Cursor) {
-				c.HeldPages(func(p uint32) { pinned[p] = true })
-			})
-		}
 	}
-	s.conn.pager.SetPinned(len(pinned))
 	return nil
 }
 
@@ -382,12 +380,12 @@ func (s *Stmt) Column(i int) Value { return s.cur[i] }
 // Close releases the statement. A statement that has not run to its end
 // has its changes discarded.
 func (s *Stmt) Close() error {
-	if s.conn != nil {
-		delete(s.conn.running, s)
-		s.closed = true
-	}
 	if s.vm != nil {
 		s.vm.Close()
+	}
+	if s.conn != nil {
+		s.closed = true
+		s.conn.halted(s)
 	}
 	return nil
 }

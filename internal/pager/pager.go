@@ -1,14 +1,16 @@
 // Package pager reads and writes a database file page by page.
 //
-// Pages are read straight from the file. A write transaction keeps the
-// pages it reads, so that each page has one buffer until it is written,
-// and the changed pages, which it writes at commit; there is no journal and
-// no locking yet.
+// Pages are read through a page cache that follows sqlite3's (pcache.go,
+// refs.go). A write transaction changes them there; the pages sqlite3 would
+// write out early, when its cache fills, are kept in memory (Pager.spilled)
+// and reach the file at commit or rollback. There is no journal file and no
+// locking yet.
 //
 // See https://www.sqlite.org/fileformat2.html#the_database_header.
 package pager
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,29 +35,49 @@ type Pager struct {
 	usableSize int
 	nPages     uint32
 
-	// The write transaction: whether one is open, the changed and new
-	// pages, and the page count to go back to on rollback.
+	// The write transaction: whether one is open, and the page count to go
+	// back to on rollback.
 	writing bool
-	dirty   map[uint32][]byte
 	saved   uint32
-	// cache holds the unchanged pages read in the write transaction, so
-	// that a page keeps one buffer until it is changed. dontWrite marks
-	// changed pages not to write (sqlite3PagerDontWrite); hasContent is
-	// the pages freed in the transaction (btreeSetHasContent).
-	cache     map[uint32][]byte
-	dontWrite map[uint32]bool
-	// marked is whether DontWrite marked a page in this transaction.
-	marked bool
+	// hasContent is the pages freed in the transaction
+	// (btreeSetHasContent).
+	hasContent map[uint32]bool
 	// origPages is the file's page count when the transaction began
-	// (sqlite3's dbOrigSize); unjournaled is whether a page up to it was
-	// taken without its content while unchanged (WritableNoContent), which
-	// sqlite3 does not journal.
-	origPages   uint32
-	unjournaled bool
-	hasContent  map[uint32]bool
-	// pinned is the number of pages that other statements' cursors hold
-	// in sqlite3's page cache during this write (SetPinned).
-	pinned int
+	// (Pager.dbOrigSize), dbSize the count as sqlite3's pager has it now
+	// (Pager.dbSize): the file's, which can be more than the B-tree's
+	// count nPages, or the last page written.
+	origPages, dbSize uint32
+	// spilled is what the transaction has written to the file in sqlite3
+	// (pagerStress): the content of those pages as of then. The file itself
+	// is written only by Commit and Rollback, so that a statement this
+	// package refuses partway leaves it as it was (Abandon).
+	spilled map[uint32][]byte
+
+	// pc is the book of sqlite3's page cache, kept for the life of the
+	// connection (refs.go). dbFileVers is bytes 24 to 39 of page 1 as last
+	// read or written; a transaction that finds them changed empties the
+	// cache (pager_reset).
+	pc         *pcache
+	dbFileVers [16]byte
+	// The journal of the write transaction: the pages journaled
+	// (pInJournal, including those taken without content), and the records
+	// in order, of which the first syncedTo are synced (journalHdr).
+	// cachemod is whether a page was made writable (PAGER_WRITER_CACHEMOD
+	// or later), dbmod whether the file has been written since
+	// (PAGER_WRITER_DBMOD).
+	inJournal       map[uint32]bool
+	journal         []journalRecord
+	syncedTo        int
+	cachemod, dbmod bool
+	// page1Held is whether page 1 is referenced for the transaction
+	// (BeginRead).
+	page1Held bool
+}
+
+// journalRecord is a page in the journal: its content before the change.
+type journalRecord struct {
+	pgno uint32
+	data []byte
 }
 
 // Open opens the database file at path and checks its header. The file is
@@ -137,18 +159,26 @@ func (p *Pager) UsableSize() int { return p.usableSize }
 // PageCount returns the number of pages in the file.
 func (p *Pager) PageCount() uint32 { return p.nPages }
 
-// Page reads page pgno (1-based). Page 1 includes the 100-byte file header.
-// In a write transaction a changed page is returned as changed; the caller
-// must not modify it (see Writable).
+// Page returns page pgno (1-based) without a reference: from the page cache
+// when it is there, else from the file, without caching it. Page 1 includes
+// the 100-byte file header. The caller must not modify it (see Writable).
 func (p *Pager) Page(pgno uint32) ([]byte, error) {
 	if pgno < 1 || pgno > p.nPages {
 		return nil, fmt.Errorf("pager: page %d out of range (1..%d)", pgno, p.nPages)
 	}
-	if d, ok := p.dirty[pgno]; ok {
-		return d, nil
+	if p.pc != nil {
+		if e := p.pc.pages[pgno]; e != nil {
+			return e.data, nil
+		}
 	}
-	if d, ok := p.cache[pgno]; ok {
-		return d, nil
+	return p.FilePage(pgno)
+}
+
+// FilePage reads page pgno from the file as sqlite3 would have it now, with
+// the pages written out early in this transaction, past the page cache.
+func (p *Pager) FilePage(pgno uint32) ([]byte, error) {
+	if d, ok := p.spilled[pgno]; ok {
+		return bytes.Clone(d), nil
 	}
 	// A page past the end of the file, in part or whole, reads as zeros
 	// there (readDbPage takes SQLITE_IOERR_SHORT_READ as success, the
@@ -156,9 +186,6 @@ func (p *Pager) Page(pgno uint32) ([]byte, error) {
 	buf := make([]byte, p.pageSize)
 	if _, err := p.f.ReadAt(buf, int64(pgno-1)*int64(p.pageSize)); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
-	}
-	if p.writing {
-		p.cache[pgno] = buf
 	}
 	return buf, nil
 }
@@ -178,7 +205,22 @@ func (p *Pager) Refresh() error {
 	if err != nil {
 		return err
 	}
+	if np.pageSize != p.pageSize {
+		p.pc = nil
+	}
 	p.pageSize, p.usableSize, p.nPages = np.pageSize, np.usableSize, np.nPages
+	// pagerSharedLock: a new lock (no page referenced) checks dbFileVers.
+	if p.pc != nil && p.pc.refs() == 0 {
+		var v [16]byte
+		if p.nPages > 0 {
+			if _, err := p.f.ReadAt(v[:], 24); err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+		}
+		if v != p.dbFileVers {
+			p.pc.truncate(0) // pager_reset
+		}
+	}
 	return nil
 }
 

@@ -162,7 +162,17 @@ func TestWriteWhileReading(t *testing.T) {
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200) " +
 		"INSERT INTO t SELECT i * 10, printf('%040d', i) FROM c; CREATE TABLE u(x);"
 	long := strings.Repeat("x", 200)
+	// Writes that spill while a reader holds pages of another table, or of
+	// the one written, which it then reads again.
+	wide := tableSetup(4096, 3000, "i", "1000")
 	cases := []interleaveCase{
+		{"spill beside a reader", wide, lines(
+			[]string{"prepare r SELECT k FROM src WHERE k > 1500"}, read(2),
+			[]string{"exec DELETE FROM t WHERE a % 5 < 3", "exec UPDATE t SET b = b || b WHERE a % 5 = 4"}, read(9))},
+		{"spill under a reader", wide, lines(
+			[]string{"prepare r SELECT a, b FROM t WHERE a > 1500"}, read(2),
+			[]string{"exec DELETE FROM t WHERE a % 5 < 3"}, read(3),
+			[]string{"exec UPDATE t SET b = 'x' || b || b WHERE a % 5 = 4"}, read(3))},
 		{"insert after", small, lines(
 			[]string{"prepare r SELECT a, b FROM t"}, read(1),
 			[]string{"exec INSERT INTO t VALUES(4, 'four')", "exec INSERT INTO t VALUES(9, 'nine')"}, read(6))},

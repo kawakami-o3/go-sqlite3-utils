@@ -610,6 +610,77 @@ func TestRowidOr(t *testing.T) {
 	})
 }
 
+// TestRowidEquivalence compares rowid constraints that whereScanNext
+// reaches through column equivalences (i = id): rows, column names and
+// EXPLAIN opcodes.
+func TestRowidEquivalence(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	db := sqlitecli.NewDB(t, valuesSetup+`;
+		CREATE TABLE w(id INTEGER PRIMARY KEY, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT,
+			c7 INT, c8 INT, c9 INT, c10 INT, c11 INT, c12 INT);
+		INSERT INTO w VALUES (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1), (2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2)`)
+	diffQueries(t, db, []string{
+		// Equalities (whereShortCut, WHERE_TRANSCONS keeps i = id).
+		"SELECT t FROM v WHERE i IS 3 AND i = id",
+		"SELECT t FROM v WHERE id = i AND 3 IS i",
+		"SELECT t FROM v WHERE i IS id AND i IS 20",
+		"SELECT t FROM v WHERE n IS 3 AND n = i AND i = id",
+		"SELECT t FROM v WHERE i = n AND n = id AND n IS '3'",
+		"SELECT t FROM v WHERE r IS 1 AND r = id",
+		"SELECT t FROM v WHERE nn IS 4 AND nn IS id",
+		"SELECT t FROM v WHERE i IS 3 AND id = 5 AND i = id",
+		"SELECT t FROM v WHERE i = 3 AND i = id",
+		"SELECT t FROM v WHERE i = 3 AND i IN (3, 4) AND i = id",
+		// The term found is itself an equivalence (its left side fixed by
+		// propagation), so it stays as a filter.
+		"SELECT t FROM v WHERE n = 3 AND n = i AND i = id",
+		"SELECT t FROM v WHERE r = 1 AND i = r AND id = i",
+		"SELECT t FROM v WHERE nn = 3 AND nn = i AND id = i",
+		// Ranges and IN.
+		"SELECT t FROM v WHERE i > 3 AND i = id",
+		"SELECT t FROM v WHERE 10 > i AND id = i",
+		"SELECT t FROM v WHERE i >= 2 AND i <= 6 AND i = id",
+		"SELECT t FROM v WHERE i BETWEEN 1 AND 5 AND i = id",
+		"SELECT t FROM v WHERE i > 3 AND id < 10 AND i = id",
+		"SELECT t FROM v WHERE i IN (1, 3, 5, 20) AND i = id",
+		"SELECT t FROM v WHERE i IN (2) AND id = i",
+		"SELECT t FROM v WHERE i IN (1, 3) AND i = id ORDER BY id DESC",
+		// Not an equivalence: affinity, collation, or no rowid constraint.
+		"SELECT t FROM v WHERE t IS '3' AND t = id",
+		"SELECT t FROM v WHERE c IS '3' AND c = id",
+		"SELECT t FROM v WHERE x IS 3 AND x = id",
+		"SELECT t FROM v WHERE i IS 3 AND i = id COLLATE binary",
+		"SELECT t FROM v WHERE i IS NULL AND i = id",
+		"SELECT t FROM v WHERE i IS NOT NULL AND i = id",
+		"SELECT t FROM v WHERE i = t AND i = id",
+		"SELECT t FROM v WHERE i LIKE '1%' AND i = id",
+		// OR: an equivalence inside an alternative, or outside the OR.
+		"SELECT t FROM v WHERE (i = 1 OR id = 5) AND i = id",
+		"SELECT t FROM v WHERE (i = 1 OR i = 3) AND i = id",
+		"SELECT t FROM v WHERE ((i = id AND i = 3) OR id = 5)",
+		"SELECT t FROM v WHERE ((i = id AND i > 3) OR id < 2)",
+		"SELECT t FROM v WHERE (n = 1 OR i > 10) AND n = i AND i = id",
+		"SELECT t FROM v WHERE (id = 5 OR (nn IS rowid AND nn IS 3))",
+		"SELECT t FROM v WHERE (i = 1 OR id = 5) AND i = id ORDER BY t",
+		// DISTINCT, ORDER BY and LIMIT.
+		"SELECT DISTINCT t FROM v WHERE i IS 3 AND i = id",
+		"SELECT DISTINCT t FROM v WHERE i > 3 AND i = id",
+		"SELECT t FROM v WHERE i IS 3 AND id = i ORDER BY t",
+		"SELECT t FROM v WHERE i > 3 AND i = id ORDER BY id DESC",
+		"SELECT t FROM v WHERE i < 10 AND i = id ORDER BY t LIMIT 2",
+		// The term on the rowid is coded only as the seek: no collation is
+		// looked up, unlike when it stays as a filter.
+		"SELECT t FROM v WHERE i IS 3 COLLATE x1 AND i = id",
+		"SELECT t FROM v WHERE i IS 3 COLLATE x1",
+		// At most ten columns are followed from the rowid.
+		"SELECT c1 FROM w WHERE id = c1 AND c1 = c2 AND c2 = c3 AND c3 = c4 AND c4 = c5 AND c5 = c6 AND c6 = c7 AND c7 = c8 AND c8 = c9 AND c9 = c10 AND c10 IS 2",
+		"SELECT c1 FROM w WHERE id = c1 AND c1 = c2 AND c2 = c3 AND c3 = c4 AND c4 = c5 AND c5 = c6 AND c6 = c7 AND c7 = c8 AND c8 = c9 AND c9 = c10 AND c10 = c11 AND c11 IS 2",
+		"SELECT c1 FROM w WHERE id = c1 AND c1 = c2 AND c2 = c3 AND c3 = c4 AND c4 = c5 AND c5 = c6 AND c6 = c7 AND c7 = c8 AND c8 = c9 AND c9 = c10 AND c10 = c11 AND c11 > 1",
+		"SELECT c1 FROM w WHERE c12 IN (1, 2) AND id = c1 AND c1 = c2 AND c2 = c3 AND c3 = c4 AND c4 = c5 AND c5 = c6 AND c6 = c7 AND c7 = c8 AND c8 = c9 AND c9 = c10 AND c10 = c11 AND c11 = c12",
+	})
+}
+
 // TestUnsupported checks that what is left for later features fails with
 // an "unsupported" error instead of a wrong result.
 func TestUnsupported(t *testing.T) {

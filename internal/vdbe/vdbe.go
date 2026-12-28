@@ -7,7 +7,6 @@ package vdbe
 import (
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
@@ -307,6 +306,10 @@ type cursor struct {
 	// seek back to its row after another write moved it
 	// (handleMovedCursor): its columns and rowid are NULL until it moves.
 	nullRow bool
+	// seekResult is VdbeCursor.seekResult: nonzero after OP_NotExists or
+	// OP_SeekRowid did not find the row, for OP_Insert with
+	// OPFLAG_USESEEKRESULT.
+	seekResult int
 }
 
 func (c *cursor) invalidate() { c.row, c.rec, c.decoded, c.nullRow = nil, nil, false, false }
@@ -383,6 +386,24 @@ func (vm *VM) EachCursor(f func(*btree.Cursor)) {
 	}
 }
 
+// setCursor puts c in slot i, closing the cursor there
+// (sqlite3VdbeFreeCursor in allocateCursor and OP_Close): a B-tree cursor
+// gives back the pages it holds.
+func (vm *VM) setCursor(i int, c *cursor) {
+	if old := vm.cursors[i]; old != nil && old.bt != nil {
+		old.bt.Close()
+	}
+	vm.cursors[i] = c
+}
+
+// closeCursors is closeAllCursors, as sqlite3VdbeHalt does before it
+// commits or rolls back: in slot order.
+func (vm *VM) closeCursors() {
+	for i := range vm.cursors {
+		vm.setCursor(i, nil)
+	}
+}
+
 // Row returns the current result row. It is valid until the next Step.
 func (vm *VM) Row() []record.Value { return vm.result }
 
@@ -392,11 +413,12 @@ func (vm *VM) Step() (bool, error) {
 	row, err := vm.step()
 	if err != nil {
 		vm.done = true
-		// sqlite3's rollback may leave pages it did not journal changed
-		// (pager.RollbackMayDiffer); this package's leaves the file as it
-		// was, so it does not report the error as sqlite3's.
-		if !strings.HasPrefix(err.Error(), "unsupported:") && vm.pager.RollbackMayDiffer() {
-			err = fmt.Errorf("unsupported: a statement that failed after changing more pages than sqlite3's page cache may hold, whose rollback sqlite3 may leave partly written (statement failed: %w)", err)
+		vm.closeCursors()
+		// Where this package stops and sqlite3 goes on, the file is left
+		// as it was; sqlite3's own rollback may leave pages changed.
+		undo := vm.pager.Rollback
+		if strings.HasPrefix(err.Error(), "unsupported:") {
+			undo = vm.pager.Abandon
 		}
 		// sqlite3BtreeRollback with SQLITE_OK saves every cursor, which
 		// then seeks its row again in the content rolled back to.
@@ -405,16 +427,19 @@ func (vm *VM) Step() (bool, error) {
 				err = errors.Join(err, serr)
 			}
 		}
-		vm.pager.Rollback()
+		if uerr := undo(); uerr != nil {
+			err = errors.Join(err, uerr)
+		}
 	}
 	return row, err
 }
 
 // Close ends the program, discarding its changes if it did not finish.
 func (vm *VM) Close() {
+	vm.closeCursors()
 	if !vm.done {
 		vm.done = true
-		vm.pager.Rollback()
+		_ = vm.pager.Abandon()
 	}
 }
 
@@ -454,9 +479,14 @@ func (vm *VM) step() (bool, error) {
 				return false, haltError(op)
 			}
 			vm.done = true
+			vm.closeCursors()
 			return false, vm.pager.Commit()
 		case OpTransaction:
 			if err := vm.pager.Refresh(); err != nil {
+				return false, err
+			}
+			// sqlite3BtreeBeginTrans: lockBtree takes page 1.
+			if err := vm.pager.BeginRead(); err != nil {
 				return false, err
 			}
 			if op.P2 != 0 {
@@ -755,7 +785,9 @@ func (vm *VM) step() (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			c.seekResult = 0
 			if !found {
+				c.seekResult = 1
 				vm.pc = op.P2
 			}
 		case OpSeekGE, OpSeekGT:
@@ -766,14 +798,11 @@ func (vm *VM) step() (bool, error) {
 				vm.pc = op.P2
 				break
 			}
+			seek := c.bt.SeekGE
 			if gt {
-				if key == math.MaxInt64 {
-					vm.pc = op.P2
-					break
-				}
-				key++
+				seek = c.bt.SeekGT
 			}
-			if err := c.bt.SeekGE(key); err != nil {
+			if err := seek(key); err != nil {
 				return false, err
 			}
 			if c.bt.Eof() {

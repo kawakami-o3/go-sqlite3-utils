@@ -42,35 +42,7 @@ func expectRefused(t *testing.T, db, sql, want string) {
 	}
 }
 
-// TestSpillRollback: a failing statement that reused freelist leaves and
-// changed many pages is refused, keeping the statement's error.
-func TestSpillRollback(t *testing.T) {
-	t.Parallel()
-	requirePinned(t)
-	db := sqlitecli.NewDB(t, spillRollbackSetup)
-	expectRefused(t, db, "INSERT INTO t SELECT k, v FROM src", "UNIQUE constraint failed: t.a")
-}
-
-// TestSpillRollbackTail: pages past the header's page count but within the
-// file are not journaled by sqlite3 either, and the rollback does not
-// truncate them.
-func TestSpillRollbackTail(t *testing.T) {
-	t.Parallel()
-	requirePinned(t)
-	db := sqlitecli.NewDB(t, "PRAGMA page_size=4096; CREATE TABLE t(a INTEGER PRIMARY KEY, b); "+
-		"INSERT INTO t VALUES(1, 'x'); CREATE TABLE src(k INTEGER, v TEXT); "+
-		"WITH RECURSIVE c(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM c WHERE i < 2000) "+
-		"INSERT INTO src SELECT i, printf('%01000d', i) FROM c; INSERT INTO src VALUES(1, 'dup');")
-	f, err := os.OpenFile(db, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.Write(bytes.Repeat([]byte("A"), 700*4096))
-	f.Close()
-	expectRefused(t, db, "INSERT INTO t SELECT k, v FROM src", "UNIQUE constraint failed: t.a")
-}
-
-// TestSmallRollback: below the bound the statement's own error is kept.
+// TestSmallRollback: a failing statement that spills nothing.
 func TestSmallRollback(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)

@@ -312,18 +312,15 @@ func (w *whereClause) eqTerm(col int) *term {
 	return isNull
 }
 
-// isEquivalence reports WO_EQUIV on term i: an = or IS between two columns
-// of the table that termIsEquivalence accepts.
+// isEquivalence reports WO_EQUIV on term i.
 func (w *whereClause) isEquivalence(i int) bool {
-	// exprAnalyze sets the flag on a term whose left and right are both
-	// columns (the right one not fixed by constant propagation), the term
-	// then copied with its operands commuted, and on the copy.
-	orig := &w.terms[i]
-	if p := orig.parent; orig.virtual && p >= 0 && w.terms[p].copied {
-		orig = &w.terms[p]
-	}
-	e := orig.e
-	if !orig.copied || (e.Op != parse.OpEq && e.Op != parse.OpIs) {
+	return w.terms[i].equiv
+}
+
+// termIsEquivalence is termIsEquivalence for e, an = or IS whose sides
+// are columns of the table.
+func (c *compiler) termIsEquivalence(e *parse.Expr) bool {
+	if e.Op != parse.OpEq && e.Op != parse.OpIs {
 		return false
 	}
 	if hasCollate(e) {
@@ -334,7 +331,7 @@ func (w *whereClause) isEquivalence(i int) bool {
 	if aff1 != aff2 && (!numeric(aff1) || !numeric(aff2)) {
 		return false
 	}
-	return parse.EqualName(nnColl(w.c.collSeq(e.Left)), nnColl(w.c.collSeq(e.Right)))
+	return parse.EqualName(nnColl(c.collSeq(e.Left)), nnColl(c.collSeq(e.Right)))
 }
 
 // sortCtx is SortCtx.

@@ -45,6 +45,11 @@ func TestUpdate(t *testing.T) {
 			stmts: []string{"UPDATE t SET b = b || 'o' WHERE a < 30 OR a > 1950", "UPDATE t SET b = b || 'p' WHERE a < 100 OR a < 200",
 				"UPDATE t SET b = 'q' WHERE (a < 500 OR a > 1800) AND a IN (3, 7, 1900, 1999)",
 				"UPDATE t SET a = a + 5000 WHERE a < 5 OR a > 1990", reuse}},
+		// A rowid constraint through a column equivalence.
+		{name: "rowid equivalence", setup: tableSetup(1024, 2000, "i", sizes) + equivSetup,
+			stmts: []string{"UPDATE e SET b = b || 'q' WHERE i IS 3 AND i = id", "UPDATE e SET b = 'r' WHERE i <= 300 AND id = i",
+				"UPDATE e SET id = id + 5000 WHERE i >= 1990 AND i = id", "UPDATE e SET i = i + 1 WHERE i IN (6, 9, 12) AND i = id",
+				"UPDATE e SET b = 's' WHERE (i = 30 OR id = 31) AND i = id"}},
 		{name: "shrink", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"UPDATE t SET b = 'y' WHERE a % 2 = 0", "UPDATE t SET b = NULL WHERE a < 1000", reuse}},
 		{name: "overflow", setup: tableSetup(1024, 300, "i", "3000"),
@@ -152,15 +157,6 @@ func TestUpdateRefused(t *testing.T) {
 	}
 }
 
-// updateSpillSizes are the row sizes of TestUpdateSpill, from a few bytes
+// updateSpillSizes are row sizes for TestSpill, from a few bytes
 // to several overflow pages.
 const updateSpillSizes = "CASE i % 5 WHEN 0 THEN 10 WHEN 1 THEN 200 WHEN 2 THEN 1500 WHEN 3 THEN 4000 ELSE 40 + i % 300 END"
-
-// TestUpdateSpill: an UPDATE that frees a changed page after changing more
-// pages than sqlite3's page cache may hold is refused (issue #9).
-func TestUpdateSpill(t *testing.T) {
-	t.Parallel()
-	requirePinned(t)
-	db := sqlitecli.NewDB(t, strings.Replace(tableSetup(1024, 2000, "i", updateSpillSizes), "\n", "\n.filectrl reserve_bytes 33\n", 1))
-	expectRefused(t, db, "UPDATE t SET b = b || b WHERE a % 3 <> 0", "page cache")
-}
