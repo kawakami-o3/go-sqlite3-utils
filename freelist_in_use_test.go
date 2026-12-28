@@ -201,9 +201,24 @@ func TestFreelistInUse(t *testing.T) {
 	// first child is t's root (clearDatabasePage) or src's root.
 	f = newInUseFile(t, "PRAGMA page_size=1024; CREATE TABLE src(a); CREATE TABLE t(a);"+
 		fmt.Sprintf(rows, 40, "src")+fmt.Sprintf(rows, 40, "t"), "src", "t")
+	// With LIMIT the statement ends after the first leaf splits with that
+	// leaf as a sibling: only balance_nonroot's check stops it there.
 	for _, pg := range f.pages["t"][1:] {
-		cases = append(cases, inUseCase{fmt.Sprintf("src's child is t's leaf %d", pg),
-			f.firstChild(f.pages["src"][0], pg), "INSERT INTO t(rowid, a) SELECT -rowid, " + mid + " FROM src"})
+		for _, limit := range []string{"", " LIMIT 3"} {
+			cases = append(cases, inUseCase{fmt.Sprintf("src's child is t's leaf %d%s", pg, limit),
+				f.firstChild(f.pages["src"][0], pg), "INSERT INTO t(rowid, a) SELECT -rowid, " + mid + " FROM src" + limit})
+		}
+	}
+	// Only balance's own check stops these: a row added after the last one
+	// goes on to balance_quick, which, unlike balance_nonroot, checks no
+	// references. src's cursor is still on the shared leaf then.
+	last := f.pages["t"][len(f.pages["t"])-1]
+	for _, s := range []struct{ name, sql string }{
+		{"new rowids", "INSERT INTO t SELECT " + mid + " FROM src"},
+		{"larger rowids", "INSERT INTO t(rowid, a) SELECT rowid + 1000, " + mid + " FROM src"},
+	} {
+		cases = append(cases, inUseCase{fmt.Sprintf("src's child is t's last leaf %d, %s", last, s.name),
+			f.firstChild(f.pages["src"][0], last), s.sql})
 	}
 	cases = append(cases,
 		inUseCase{"t's child is t's root, DELETE all", f.firstChild(f.pages["t"][0], f.pages["t"][0]), "DELETE FROM t"},
