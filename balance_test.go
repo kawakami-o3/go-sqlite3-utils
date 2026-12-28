@@ -290,68 +290,6 @@ func TestBalanceShallower(t *testing.T) {
 	}
 }
 
-// TestBalanceSpill covers a statement that changes more pages than
-// sqlite3's page cache holds, then frees a changed page as a freelist leaf.
-// sqlite3 may have written that page out early (cache spill), leaving its
-// content of that time in the file, which this package does not model:
-// the statement is refused and the file is unchanged.
-func TestBalanceSpill(t *testing.T) {
-	t.Parallel()
-	requirePinned(t)
-	db := sqlitecli.NewDB(t, "PRAGMA page_size=4096; CREATE TABLE t(a INTEGER PRIMARY KEY, b); "+
-		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 6000) "+
-		"INSERT INTO t SELECT i * 10, printf('%0700d', i) FROM c; "+
-		"DELETE FROM t WHERE ((rowid / 10 - 1) / 5) % 3 <> 1 AND ((rowid / 10 - 1) % 5) >= 2; "+
-		"CREATE TABLE src(k INTEGER, v TEXT); INSERT INTO src VALUES(265, 'small'); "+
-		"WITH RECURSIVE g(n) AS (SELECT 9 UNION ALL SELECT n + 1 FROM g WHERE n < 1199) "+
-		"INSERT INTO src SELECT (5 * n + 1) * 10 + 5, 'small' FROM g WHERE n % 3 <> 1; "+
-		"INSERT INTO src VALUES(225, printf('%01000d', 225)); CREATE TABLE z(x); DROP TABLE z;")
-	before, err := os.ReadFile(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = goExec(db, "INSERT INTO t SELECT k, v FROM src")
-	if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {
-		t.Errorf("err = %v, want unsupported:", err)
-	}
-	after, _ := os.ReadFile(db)
-	if !bytes.Equal(before, after) {
-		t.Errorf("the file changed")
-	}
-}
-
-// TestBalanceSpillLate is TestBalanceSpill with the page freed early in
-// the statement, while few pages have changed: sqlite3 may spill it later,
-// and read it back from the file when it reuses it. The statement is
-// refused once it changes enough pages.
-func TestBalanceSpillLate(t *testing.T) {
-	t.Parallel()
-	requirePinned(t)
-	db := sqlitecli.NewDB(t, "PRAGMA page_size=4096; CREATE TABLE t(a INTEGER PRIMARY KEY, b); "+
-		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 6000) "+
-		"INSERT INTO t SELECT i * 10, printf('%0700d', i) FROM c; "+
-		"DELETE FROM t WHERE ((rowid / 10 - 1) / 5) % 3 <> 1 AND ((rowid / 10 - 1) % 5) >= 2; "+
-		"CREATE TABLE src(k INTEGER, v TEXT); INSERT INTO src VALUES(265, 'small'); "+
-		"INSERT INTO src VALUES(225, printf('%01000d', 225)); "+
-		"WITH RECURSIVE g(n) AS (SELECT 9 UNION ALL SELECT n + 1 FROM g WHERE n < 1199) "+
-		"INSERT INTO src SELECT (5 * n + 1) * 10 + 5, 'small' FROM g WHERE n % 3 <> 1; "+
-		"WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 4) "+
-		"INSERT INTO src SELECT 60000 + n * 10, printf('%0700d', n) FROM g; "+
-		"CREATE TABLE z(x); DROP TABLE z;")
-	before, err := os.ReadFile(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = goExec(db, "INSERT INTO t SELECT k, v FROM src")
-	if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {
-		t.Errorf("err = %v, want unsupported:", err)
-	}
-	after, _ := os.ReadFile(db)
-	if !bytes.Equal(before, after) {
-		t.Errorf("the file changed")
-	}
-}
-
 // TestBalanceFree64K frees a changed page as a freelist leaf with 64 KiB
 // pages, where sqlite3's page cache holds only about 30 pages: a small
 // statement is not refused.

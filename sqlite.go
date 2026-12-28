@@ -311,13 +311,7 @@ func (s *Stmt) reset() {
 // committing at this statement's halt: sqlite3VdbeHalt commits only when
 // db->nVdbeWrite==1, so the write would stay open until the EXPLAIN ends.
 // That is refused too.
-//
-// The pages the other statements' cursors hold stay in sqlite3's page
-// cache, so fewer changed pages fit before it spills (pager.SetPinned).
-// The count includes cursors on the table about to be written, which
-// SaveAll releases first: it errs low, refusing more.
 func (s *Stmt) checkWrite() error {
-	pinned := map[uint32]bool{}
 	for o := range s.conn.running {
 		if o == s {
 			continue
@@ -328,13 +322,7 @@ func (s *Stmt) checkWrite() error {
 		if o.writer {
 			return errors.New("unsupported: writing while an EXPLAIN of a write on the connection is running")
 		}
-		if o.vm != nil {
-			o.vm.EachCursor(func(c *btree.Cursor) {
-				c.HeldPages(func(p uint32) { pinned[p] = true })
-			})
-		}
 	}
-	s.conn.pager.SetPinned(len(pinned))
 	return nil
 }
 

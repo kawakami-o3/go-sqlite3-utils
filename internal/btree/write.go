@@ -874,9 +874,7 @@ func (b *bt) freePage(pg *memPage, iPage uint32) error {
 			put4(trunk.data[4:], nLeaf+1)
 			put4(trunk.data[8+nLeaf*4:], iPage)
 			if pg != nil {
-				if err := b.p.DontWrite(iPage); err != nil {
-					return err
-				}
+				b.p.DontWrite(iPage)
 			}
 			b.p.SetHasContent(iPage)
 			return nil

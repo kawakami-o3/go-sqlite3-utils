@@ -414,11 +414,11 @@ func (vm *VM) Step() (bool, error) {
 	if err != nil {
 		vm.done = true
 		vm.closeCursors()
-		// sqlite3's rollback may leave pages it did not journal changed
-		// (pager.RollbackMayDiffer); this package's leaves the file as it
-		// was, so it does not report the error as sqlite3's.
-		if !strings.HasPrefix(err.Error(), "unsupported:") && vm.pager.RollbackMayDiffer() {
-			err = fmt.Errorf("unsupported: a statement that failed after changing more pages than sqlite3's page cache may hold, whose rollback sqlite3 may leave partly written (statement failed: %w)", err)
+		// Where this package stops and sqlite3 goes on, the file is left
+		// as it was; sqlite3's own rollback may leave pages changed.
+		undo := vm.pager.Rollback
+		if strings.HasPrefix(err.Error(), "unsupported:") {
+			undo = vm.pager.Abandon
 		}
 		// sqlite3BtreeRollback with SQLITE_OK saves every cursor, which
 		// then seeks its row again in the content rolled back to.
@@ -427,7 +427,9 @@ func (vm *VM) Step() (bool, error) {
 				err = errors.Join(err, serr)
 			}
 		}
-		vm.pager.Rollback()
+		if uerr := undo(); uerr != nil {
+			err = errors.Join(err, uerr)
+		}
 	}
 	return row, err
 }
@@ -437,7 +439,7 @@ func (vm *VM) Close() {
 	vm.closeCursors()
 	if !vm.done {
 		vm.done = true
-		vm.pager.Rollback()
+		_ = vm.pager.Abandon()
 	}
 }
 

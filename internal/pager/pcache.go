@@ -3,9 +3,10 @@ package pager
 // pcache keeps the book of sqlite3's page cache (pcache.c and pcache1.c of
 // 3.54.1) for one connection: which pages are cached, how many references
 // each has, the changed pages in the order sqlite3 keeps them, and the
-// unchanged pages it may evict. It holds no page content. From it follow
-// the pages sqlite3 writes out early when the cache fills (pagerStress)
-// and the counters sqlite3_db_status reports (SQLITE_DBSTATUS_CACHE_HIT,
+// unchanged pages it may evict. The content of a cached page lives in its
+// entry, and goes when the entry does. From the book follow the pages
+// sqlite3 writes out early when the cache fills (pagerStress) and the
+// counters sqlite3_db_status reports (SQLITE_DBSTATUS_CACHE_HIT,
 // _MISS, _WRITE and _SPILL).
 type pcache struct {
 	pages map[uint32]*pgEntry
@@ -31,6 +32,11 @@ type CacheStats struct {
 type pgEntry struct {
 	pgno uint32
 	nRef int
+	// data is the page's content (PgHdr.pData). A clean page's can differ
+	// from the file's: DontWrite pages are made clean without being
+	// written, and a rollback leaves the pages it did not journal as they
+	// are. The buffer is not used again for another page.
+	data []byte
 	// PGHDR_DIRTY (clean otherwise), PGHDR_NEED_SYNC, PGHDR_DONT_WRITE and
 	// PGHDR_WRITEABLE.
 	dirty, needSync, dontWrite, writeable bool
@@ -239,7 +245,8 @@ func (pc *pcache) clearSyncFlags() {
 }
 
 // truncate is sqlite3PcacheTruncate: the pages after pgno are dropped,
-// the changed ones made clean first (pcache1TruncateUnsafe drops them all).
+// the changed ones made clean first (pcache1TruncateUnsafe drops them
+// all). With pgno 0 a referenced page 1 stays, zeroed.
 func (pc *pcache) truncate(pgno uint32) {
 	for e := pc.dirtyHead; e != nil; {
 		next := e.dirtyNext
@@ -247,6 +254,10 @@ func (pc *pcache) truncate(pgno uint32) {
 			pc.makeClean(e)
 		}
 		e = next
+	}
+	if e := pc.pages[1]; pgno == 0 && e != nil && e.nRef > 0 {
+		clear(e.data)
+		pgno = 1
 	}
 	for n, e := range pc.pages {
 		if n > pgno {

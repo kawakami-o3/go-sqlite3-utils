@@ -1,6 +1,7 @@
 package record
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 )
@@ -170,6 +171,11 @@ func (r *Row) Column(i int) (Value, bool, error) {
 	switch {
 	case uint64(len(r.payload)) >= r.offsets[p2+1]:
 		b = r.payload[r.offsets[p2]:r.offsets[p2+1]]
+		if r.read != nil && t >= 12 {
+			// A page's buffer, which a later write changes in place:
+			// OP_Column copies a string or blob out of it too.
+			b = bytes.Clone(b)
+		}
 	case typeLen(t) == 0:
 	case typeLen(t) > 4000 && r.bigCol == i:
 		b = r.big

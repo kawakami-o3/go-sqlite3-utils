@@ -104,7 +104,7 @@ INSERT INTO w SELECT i, printf('%0*d', 2000 + i, i), i, printf('%0*d', 2000, i),
 		cases = append(cases, cacheStatsCase{fmt.Sprintf("writes, %d", size), srcSetup(size, 500, "i", sizes), writes})
 	}
 	// Spills: inserts that change more pages than the cache holds, and
-	// free none (this package refuses freeing a page then, issue #9).
+	// free none; TestSpill has the ones that free pages.
 	cases = append(cases,
 		cacheStatsCase{"spill, INSERT", srcSetup(1024, 3000, "i", "1500"), []string{
 			"INSERT INTO t SELECT k, v FROM src",
@@ -147,26 +147,31 @@ func goCacheStats(t *testing.T, path string, stmts []string) [][4]int {
 	if err := os.WriteFile(cp, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	conn, err := sqlite.Open(cp)
+	res, _ := goCacheStatsIn(t, cp, stmts)
+	return res
+}
+
+// goCacheStatsIn is goCacheStats on the database at path itself. It also
+// returns each statement's error, "" for none.
+func goCacheStatsIn(t *testing.T, path string, stmts []string) (res [][4]int, errs []string) {
+	t.Helper()
+	conn, err := sqlite.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	var res [][4]int
 	for _, s := range stmts {
 		st, err := conn.Prepare(s)
 		if err == nil {
-			for {
-				ok, err := st.Step()
-				if err != nil || !ok {
-					break
-				}
+			for ok := true; ok && err == nil; {
+				ok, err = st.Step()
 			}
 			st.Close()
-		} else if strings.HasPrefix(err.Error(), "unsupported:") {
+		}
+		if strings.HasPrefix(errString(err), "unsupported:") {
 			t.Fatalf("%s: %v", s, err)
 		}
-		res = append(res, sqlite.CacheStats(conn))
+		res, errs = append(res, sqlite.CacheStats(conn)), append(errs, errString(err))
 	}
-	return res
+	return res, errs
 }

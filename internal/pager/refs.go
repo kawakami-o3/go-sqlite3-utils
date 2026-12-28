@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 )
@@ -34,8 +35,8 @@ func (p *Pager) Get(pgno uint32) ([]byte, error) {
 }
 
 // GetNoContent is Get with PAGER_GET_NOCONTENT: the page is not read, and
-// a page up to the original page count counts as journaled. The caller
-// zeroes it (WritableNoContent).
+// a page up to the original page count counts as journaled. It is zeroed
+// even when it is cached.
 func (p *Pager) GetNoContent(pgno uint32) error {
 	_, err := p.get(pgno, true)
 	return err
@@ -47,50 +48,55 @@ func (p *Pager) get(pgno uint32, noContent bool) ([]byte, error) {
 	}
 	pc := p.cachebook()
 	e, isNew := pc.fetch(pgno, p.stress)
-	if isNew || noContent {
-		if isNew && p.pageSize > 0 && pgno == p.PendingPage() {
-			// sqlite3PcacheDrop of the new page.
-			delete(pc.pages, pgno)
-			return nil, errCorrupt
-		}
-		switch {
-		case noContent:
-			if p.writing && pgno <= p.origPages {
-				p.inJournal[pgno] = true
-			}
-		case pgno <= p.nPages:
-			pc.stat.Miss++
-		}
-	} else {
+	if !isNew && !noContent {
 		pc.stat.Hit++
+		return e.data, nil
 	}
-	if noContent || pgno > p.nPages {
-		return nil, nil
+	if isNew && p.pageSize > 0 && pgno == p.PendingPage() {
+		// sqlite3PcacheDrop of the new page.
+		delete(pc.pages, pgno)
+		return nil, errCorrupt
 	}
-	d, err := p.Page(pgno)
+	size := p.nPages
+	if p.writing {
+		size = p.dbSize
+	}
+	if noContent || pgno > size {
+		if noContent && p.writing && pgno <= p.origPages {
+			p.inJournal[pgno] = true
+		}
+		if isNew {
+			n := p.pageSize
+			if n == 0 {
+				n = defaultPageSize
+			}
+			e.data = make([]byte, n)
+		} else {
+			clear(e.data)
+		}
+		return e.data, nil
+	}
+	pc.stat.Miss++
+	d, err := p.FilePage(pgno)
 	if err != nil {
-		p.Unref(pgno)
+		delete(pc.pages, pgno) // sqlite3PcacheDrop
 		return nil, err
 	}
-	if isNew && pgno == 1 {
+	e.data = d
+	if pgno == 1 {
 		copy(p.dbFileVers[:], d[24:40])
 	}
-	_ = e
 	return d, nil
 }
 
 // Lookup returns page pgno with one more reference if it is in the page
 // cache (sqlite3PagerLookup).
 func (p *Pager) Lookup(pgno uint32) ([]byte, bool) {
-	if p.cachebook().lookup(pgno) == nil {
+	e := p.cachebook().lookup(pgno)
+	if e == nil {
 		return nil, false
 	}
-	d, err := p.Page(pgno)
-	if err != nil {
-		p.Unref(pgno)
-		return nil, false
-	}
-	return d, true
+	return e.data, true
 }
 
 // Ref adds a reference to a referenced page (sqlite3PagerRef).
@@ -134,16 +140,20 @@ func (p *Pager) CacheStats() CacheStats {
 // The journal is synced first when the page needs it or nothing has been
 // written to the file yet (PAGER_WRITER_CACHEMOD), which clears every
 // page's PGHDR_NEED_SYNC. A page marked DontWrite, or past the end of the
-// database, is made clean without being written (pager_write_pagelist).
+// database, is made clean without being written (pager_write_pagelist): the
+// file keeps what it had. Page 1 is never written here: the transaction
+// holds it (BeginRead).
 func (p *Pager) stress(e *pgEntry) {
 	pc := p.pc
 	pc.stat.Spill++
 	if e.needSync || !p.dbmod {
 		pc.clearSyncFlags()
 		p.dbmod = true
+		p.syncedTo = len(p.journal)
 	}
-	if !e.dontWrite && e.pgno <= p.nPages {
+	if !e.dontWrite && e.pgno <= p.dbSize {
 		pc.stat.Write++
+		p.spilled[e.pgno] = bytes.Clone(e.data)
 	}
 	pc.makeClean(e)
 }
@@ -157,28 +167,30 @@ func (p *Pager) referenced(pgno uint32) (*pgEntry, error) {
 	return e, nil
 }
 
-// pagerWrite is the book of sqlite3PagerWrite: nothing for a page already
-// writable, otherwise pager_write.
-func (p *Pager) pagerWrite(pgno uint32) error {
+// pagerWrite is sqlite3PagerWrite: nothing for a page already writable,
+// otherwise pager_write. It returns the page's buffer, to change in place.
+func (p *Pager) pagerWrite(pgno uint32) ([]byte, error) {
 	e, err := p.referenced(pgno)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if e.writeable && pgno <= p.nPages {
-		return nil
+	if e.writeable && pgno <= p.dbSize {
+		return e.data, nil
 	}
+	p.cachemod = true
 	p.pc.makeDirty(e)
 	if !p.inJournal[pgno] {
 		if pgno <= p.origPages {
 			p.inJournal[pgno] = true
-			p.journal = append(p.journal, pgno)
+			p.journal = append(p.journal, journalRecord{pgno, bytes.Clone(e.data)})
 			e.needSync = true
 		} else if !p.dbmod {
 			e.needSync = true
 		}
 	}
 	e.writeable = true
-	return nil
+	p.dbSize = max(p.dbSize, pgno)
+	return e.data, nil
 }
 
 // BeginRead takes page 1 for the transaction, as lockBtree does

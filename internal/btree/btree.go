@@ -115,7 +115,7 @@ type Cursor struct {
 	stack []frame
 	eof   bool
 	// positioned is set once the cursor has moved to a row or to EOF, from
-	// when it holds at least its root (see heldPages).
+	// when it holds at least its root.
 	positioned bool
 	// skipNext is sqlite3's BtCursor.skipNext (CURSOR_SKIPNEXT): when
 	// positive, the next Next stays where the cursor is (after Delete,
@@ -752,7 +752,7 @@ func (c *Cursor) ReadPayload(offset, amt uint64) ([]byte, error) {
 		} else {
 			a := min(amt, ovflSize-offset)
 			if offset == 0 && pos >= 4 && c.p.DirectReadOk() {
-				d, err := c.p.Page(next)
+				d, err := c.p.FilePage(next)
 				if err != nil {
 					return nil, err
 				}
