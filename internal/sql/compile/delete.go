@@ -25,7 +25,7 @@ func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 
-	t, err := writeTable(d.Table.Schema, d.Table.Name, sch, "DELETE from")
+	t, err := writeTable(d.Table.Schema, d.Table.Name, sch, "DELETE from", nil)
 	if err != nil {
 		return nil, err
 	}
