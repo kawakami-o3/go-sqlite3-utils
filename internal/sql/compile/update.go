@@ -84,13 +84,22 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		if where.Height > maxExprDepth {
 			return nil, errTooDeep
 		}
-		if err := (&resolver{c: c}).resolve(where); err != nil {
+		if t.IsView {
+			// Resolved by materializeView, after the view's own SELECT.
+		} else if err := (&resolver{c: c}).resolve(where); err != nil {
+			return nil, err
+		}
+	}
+	if t.IsView {
+		if err := c.materializeView(t, where, sch, "UPDATE"); err != nil {
 			return nil, err
 		}
 	}
 	switch {
+	case t.IsView:
+		c.refuseAfterErrors(errViewTriggers("UPDATE"))
 	case len(t.Indexes) > 0 && !(t.HasTriggers || t.HasCheck || t.Strict || t.Conflict):
-		c.refuseForIndexes(fmt.Errorf("unsupported: UPDATE of a table with indexes"))
+		c.refuseAfterErrors(fmt.Errorf("unsupported: UPDATE of a table with indexes"))
 	case len(t.Indexes) > 0:
 		return nil, fmt.Errorf("unsupported: UPDATE of a table with indexes")
 	case t.HasTriggers:
