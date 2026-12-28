@@ -17,6 +17,10 @@ func tableSetup(pageSize, n int, key, size string) string {
 	return srcSetup(pageSize, n, key, size) + insertAll + ";\n"
 }
 
+// equivSetup adds e, whose i equals the rowid on every third row.
+const equivSetup = "CREATE TABLE e(id INTEGER PRIMARY KEY, i INT, b);\n" +
+	"INSERT INTO e SELECT a, CASE WHEN a % 3 = 0 THEN a ELSE a + 1 END, b FROM t;\n"
+
 // TestDelete deletes rows from tables of one page and of several levels,
 // with and without overflow pages, by rowid, rowid range, other columns
 // and without WHERE (OP_Clear), on several page sizes. Each statement's
@@ -56,6 +60,13 @@ func TestDelete(t *testing.T) {
 			stmts: []string{"DELETE FROM t WHERE a < 30 OR a > 1950", "DELETE FROM t WHERE a < 100 OR a < 200",
 				"DELETE FROM t WHERE a = 301 OR a = 303 OR a = 305 OR a = 307 OR a = 309 OR a = 311 OR a = 313 OR a = 315 OR a = 317 OR a = 319 OR a = 321",
 				"DELETE FROM t WHERE (a < 500 OR a > 1800) AND b % 3 = 0", reuse}},
+		// A rowid constraint through a column equivalence: one pass, the
+		// equivalence itself left as a filter.
+		{name: "rowid equivalence", setup: tableSetup(1024, 2000, "i", sizes) + equivSetup,
+			stmts: []string{"DELETE FROM e WHERE i IS 300 AND i = id", "DELETE FROM e WHERE i > 1500 AND i = id",
+				"DELETE FROM e WHERE i IN (3, 6, 7, 9) AND id = i", "DELETE FROM e WHERE i <= 300 AND id = i",
+				"DELETE FROM e WHERE ((i = id AND b > '1') OR id = 5) AND i > 3",
+				"DELETE FROM e WHERE i IS 3 AND i = id", "DELETE FROM e WHERE i > 3 AND i = id"}},
 		{name: "all by WHERE", setup: tableSetup(1024, 2000, "i", sizes),
 			stmts: []string{"DELETE FROM t WHERE 1", reuse}},
 		{name: "shrink", setup: tableSetup(1024, 3000, "i", "100 + i % 50"),
