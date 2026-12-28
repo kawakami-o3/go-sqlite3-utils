@@ -536,3 +536,88 @@ func (p *parser) skipParens() error {
 		}
 	}
 }
+
+// ParseObjectHead reads the head of a CREATE statement as stored in
+// sqlite_schema: the kind of object ("table", "view", "index" or
+// "trigger"), its name and, for an index or a trigger, the name of its
+// table (the name itself for a table or a view). A name qualified by a
+// schema other than main is an error.
+func ParseObjectHead(sql string) (kind, name, table string, err error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := p.expectKeyword("CREATE"); err != nil {
+		return "", "", "", err
+	}
+	if !p.acceptKeyword("TEMP") {
+		p.acceptKeyword("TEMPORARY")
+	}
+	unique := p.acceptKeyword("UNIQUE")
+	switch t := p.peek(); {
+	case t.Keyword("TABLE") && !unique, t.Keyword("VIEW") && !unique, t.Keyword("INDEX"), t.Keyword("TRIGGER") && !unique:
+		p.pos++
+		kind = strings.ToLower(t.Text)
+	default:
+		return "", "", "", p.syntaxError()
+	}
+	if p.acceptKeyword("IF") {
+		if err := p.expectKeyword("NOT"); err != nil {
+			return "", "", "", err
+		}
+		if err := p.expectKeyword("EXISTS"); err != nil {
+			return "", "", "", err
+		}
+	}
+	qname := func() (string, error) {
+		n, err := p.name()
+		if err != nil {
+			return "", err
+		}
+		if p.acceptPunct(".") {
+			if !EqualName(n, "main") {
+				return "", unsupportedf("schema %s", n)
+			}
+			return p.name()
+		}
+		return n, nil
+	}
+	if name, err = qname(); err != nil {
+		return "", "", "", err
+	}
+	switch kind {
+	case "table", "view":
+		return kind, name, name, nil
+	case "trigger":
+		switch {
+		case p.acceptKeyword("BEFORE"), p.acceptKeyword("AFTER"):
+		case p.acceptKeyword("INSTEAD"):
+			if err := p.expectKeyword("OF"); err != nil {
+				return "", "", "", err
+			}
+		}
+		switch {
+		case p.acceptKeyword("DELETE"), p.acceptKeyword("INSERT"):
+		case p.acceptKeyword("UPDATE"):
+			if p.acceptKeyword("OF") {
+				for {
+					if _, err := p.name(); err != nil {
+						return "", "", "", err
+					}
+					if !p.acceptPunct(",") {
+						break
+					}
+				}
+			}
+		default:
+			return "", "", "", p.syntaxError()
+		}
+	}
+	if err := p.expectKeyword("ON"); err != nil {
+		return "", "", "", err
+	}
+	if table, err = qname(); err != nil {
+		return "", "", "", err
+	}
+	return kind, name, table, nil
+}
