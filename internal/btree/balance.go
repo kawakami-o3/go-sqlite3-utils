@@ -46,28 +46,31 @@ func (b *cellArray) pageSizeOK(i, sz int) bool {
 // balance is balance (81889): starting from the cursor's leaf, it splits
 // or merges pages until no page on the path to the root has overflow cells
 // and none is less than a third full. pages are the cursor's pages from
-// the root, idxs the child index taken on each.
-func (b *bt) balance(pages []*memPage, idxs []int) error {
+// the root, idxs the child index taken on each; the cursor holds them. It
+// returns the pages the cursor holds when it ends, the root first: it gives
+// back each page it has balanced (releasePage, pCur->iPage--).
+func (b *bt) balance(pages []*memPage, idxs []int) ([]*memPage, error) {
 	iPage := len(pages) - 1
 	for {
 		pPage := pages[iPage]
 		if pPage.nFree < 0 {
 			if err := pPage.computeFreeSpace(); err != nil {
-				return err
+				return pages[:iPage+1], err
 			}
 		}
 		if pPage.nOverflow == 0 && pPage.nFree*3 <= b.usable*2 {
-			return nil
+			return pages[:iPage+1], nil
 		}
 		if iPage == 0 {
 			if pPage.nOverflow == 0 {
-				return nil
+				return pages[:1], nil
 			}
 			child, err := b.balanceDeeper(pPage)
 			if err != nil {
-				return err
+				return pages[:1], err
 			}
-			b.hold(child.pgno) // the cursor's apPage[1]
+			// The new child, with the reference allocate took, is the
+			// cursor's apPage[1].
 			pages = []*memPage{pPage, child}
 			idxs = []int{0, 0}
 			iPage = 1
@@ -76,16 +79,16 @@ func (b *bt) balance(pages []*memPage, idxs []int) error {
 		// A page other than the root with another reference is one of its
 		// own ancestors, or in another cursor's path.
 		if b.refs(pPage.pgno) > 1 {
-			return corruptf("page %d to balance is in use", pPage.pgno)
+			return pages[:iPage+1], corruptf("page %d to balance is in use", pPage.pgno)
 		}
 		pParent := pages[iPage-1]
 		iIdx := idxs[iPage-1]
 		if err := pParent.write(); err != nil {
-			return err
+			return pages[:iPage+1], err
 		}
 		if pParent.nFree < 0 {
 			if err := pParent.computeFreeSpace(); err != nil {
-				return err
+				return pages[:iPage+1], err
 			}
 		}
 		var err error
@@ -96,7 +99,7 @@ func (b *bt) balance(pages []*memPage, idxs []int) error {
 			err = b.balanceNonroot(pParent, iIdx, iPage == 1)
 		}
 		if err != nil {
-			return err
+			return pages[:iPage+1], err
 		}
 		pPage.nOverflow = 0
 		b.release(pPage.pgno) // releasePage(pPage); pCur->iPage--
@@ -114,7 +117,6 @@ func (b *bt) balanceQuick(pParent, pPage *memPage) error {
 	if err != nil {
 		return err
 	}
-	b.hold(pNew.pgno)
 	defer b.release(pNew.pgno)
 	pCell := pPage.apOvfl[0]
 	szCell := pPage.cellSize(pCell)
@@ -483,7 +485,6 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 		if err != nil {
 			return err
 		}
-		b.hold(pg.pgno)
 		apOld[i] = pg
 		if pg.nFree < 0 {
 			if err := pg.computeFreeSpace(); err != nil {
@@ -707,7 +708,6 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			if err != nil {
 				return err
 			}
-			b.hold(pNew.pgno)
 			apNew[i] = pNew
 			nNew++
 			pgno = pNew.pgno
@@ -731,7 +731,6 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 				return err
 			}
 			// The references move with the pages (sqlite3PagerRekey).
-			b.held[pgnoA], b.held[pgnoB] = b.held[pgnoB], b.held[pgnoA]
 			apNew[i].pgno, apNew[iB].pgno = pgnoB, pgnoA
 			b.pages[pgnoA], b.pages[pgnoB] = apNew[iB], apNew[i]
 		}
@@ -815,12 +814,12 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 		if err := b.copyNodeContent(apNew[0], pParent); err != nil {
 			return err
 		}
-		if err := b.freePage(apNew[0]); err != nil {
+		if err := b.freePage(apNew[0], apNew[0].pgno); err != nil {
 			return err
 		}
 	}
 	for i := nNew; i < nOld; i++ {
-		if err := b.freePage(apOld[i]); err != nil {
+		if err := b.freePage(apOld[i], apOld[i].pgno); err != nil {
 			return err
 		}
 	}

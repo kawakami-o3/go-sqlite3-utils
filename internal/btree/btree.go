@@ -126,26 +126,125 @@ type Cursor struct {
 	skipNext    int8
 	requireSeek bool
 	savedKey    int64
+	// rootHeld: the stack is empty but the cursor still references its
+	// root, as sqlite3's does at EOF (iPage 0, CURSOR_INVALID). Every page
+	// on the stack holds a reference too (pager.Get).
+	rootHeld bool
+	// validNKey and atLast are sqlite3's BTCF_ValidNKey (the cell under
+	// the cursor has been parsed, so its rowid is known) and BTCF_AtLast
+	// (the cursor is on the last row of the table, from Last), set and
+	// cleared where btree.c does: they let a seek or an append stay put.
+	validNKey, atLast bool
+	// validOvfl and aOverflow are BTCF_ValidOvfl and BtCursor.aOverflow:
+	// the overflow page numbers of the row's cell learned so far, 0 where
+	// not yet known (accessPayload).
+	validOvfl bool
+	aOverflow []uint32
 }
 
 // OpenTable opens a cursor on the table B-tree rooted at page root.
 // The cursor is positioned nowhere until First is called. peers, which
 // may be nil, are the statement's cursors, this one among them once it is
 // open: a write through any of them checks the pages the others hold.
+//
+// The root is read to check its type without a reference: sqlite3's
+// OP_OpenRead takes no page, the first move does (moveToRoot).
 func OpenTable(p *pager.Pager, root uint32, peers Peers) (*Cursor, error) {
 	c := &Cursor{p: p, root: root, peers: peers, eof: true}
-	if _, err := c.load(root); err != nil {
+	if _, err := c.frameAt(root); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-// load reads page pgno and checks that it is a table B-tree page.
+// Close gives back the pages the cursor holds (sqlite3BtreeCloseCursor).
+func (c *Cursor) Close() { c.releaseAll() }
+
+// load reads page pgno with a reference (getAndInitPage) and checks that
+// it is a table B-tree page.
 func (c *Cursor) load(pgno uint32) (frame, error) {
 	// getAndInitPage: a page past the end of the database is corrupt.
 	if pgno == 0 || pgno > c.p.PageCount() {
 		return frame{}, corruptf("page %d of %d", pgno, c.p.PageCount())
 	}
+	if _, err := c.p.Get(pgno); err != nil {
+		return frame{}, err
+	}
+	f, err := c.frameAt(pgno)
+	if err != nil {
+		c.p.Unref(pgno)
+	}
+	return f, err
+}
+
+// pop gives back the page at the top of the stack (moveToParent).
+func (c *Cursor) pop() {
+	c.validNKey, c.validOvfl = false, false
+	c.p.Unref(c.stack[len(c.stack)-1].pgno)
+	c.stack = c.stack[:len(c.stack)-1]
+}
+
+// releaseAll is btreeReleaseAllCursorPages: the root first, the leaf last.
+func (c *Cursor) releaseAll() {
+	c.validNKey, c.validOvfl, c.atLast = false, false, false
+	for _, f := range c.stack {
+		c.p.Unref(f.pgno)
+	}
+	c.stack = c.stack[:0]
+	if c.rootHeld {
+		c.rootHeld = false
+		c.p.Unref(c.root)
+	}
+}
+
+// toRoot is moveToRoot: a cursor holding its root keeps it, giving back the
+// pages below it from the leaf up; one holding nothing takes the root.
+func (c *Cursor) toRoot() error {
+	c.validNKey, c.validOvfl, c.atLast = false, false, false
+	c.eof = false
+	c.skipNext, c.requireSeek = 0, false
+	c.positioned = true
+	if c.rootHeld || len(c.stack) > 0 {
+		for len(c.stack) > 1 {
+			c.pop()
+		}
+		if c.rootHeld {
+			c.stack = append(c.stack[:0], frame{})
+			c.rootHeld = false
+		}
+		// The root's buffer and cells may have changed since it was read.
+		f, err := c.frameAt(c.root)
+		if err != nil {
+			return err
+		}
+		c.stack[0] = f
+		return nil
+	}
+	f, err := c.load(c.root)
+	if err != nil {
+		return err
+	}
+	c.stack = append(c.stack, f)
+	return nil
+}
+
+// up leaves the top page for its parent; at the root, the cursor keeps
+// the root and is at EOF (btreeNext and btreePrevious with iPage 0). It
+// reports whether it went up.
+func (c *Cursor) up() bool {
+	if len(c.stack) == 1 {
+		c.stack = c.stack[:0]
+		c.rootHeld = true
+		c.eof = true
+		return false
+	}
+	c.pop()
+	return true
+}
+
+// frameAt reads page pgno without a reference and checks that it is a
+// table B-tree page.
+func (c *Cursor) frameAt(pgno uint32) (frame, error) {
 	page, err := c.p.Page(pgno)
 	if err != nil {
 		return frame{}, err
@@ -169,6 +268,7 @@ func (c *Cursor) load(pgno uint32) (frame, error) {
 
 // descend pushes page pgno and its left-most descendants down to a leaf.
 func (c *Cursor) descend(pgno uint32) error {
+	c.validNKey, c.validOvfl = false, false
 	for {
 		if len(c.stack) >= maxDepth {
 			return corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
@@ -190,8 +290,7 @@ func (c *Cursor) descend(pgno uint32) error {
 // nextLeaf moves from the current leaf to the first cell of the next leaf,
 // or to EOF.
 func (c *Cursor) nextLeaf() error {
-	c.stack = c.stack[:len(c.stack)-1]
-	for len(c.stack) > 0 {
+	for c.up() {
 		top := &c.stack[len(c.stack)-1]
 		top.idx++
 		if top.idx <= top.nCells {
@@ -201,9 +300,7 @@ func (c *Cursor) nextLeaf() error {
 			}
 			return c.descend(child)
 		}
-		c.stack = c.stack[:len(c.stack)-1]
 	}
-	c.eof = true
 	return nil
 }
 
@@ -223,18 +320,24 @@ func (c *Cursor) settle() error {
 
 // First moves to the first row.
 func (c *Cursor) First() error {
-	c.stack = c.stack[:0]
-	c.eof = false
-	c.skipNext, c.requireSeek = 0, false
-	c.positioned = true
-	if err := c.descend(c.root); err != nil {
+	if err := c.toRoot(); err != nil {
 		return err
+	}
+	if top := &c.stack[0]; !top.leaf {
+		child, err := top.child(0)
+		if err != nil {
+			return err
+		}
+		if err := c.descend(child); err != nil {
+			return err
+		}
 	}
 	return c.settle()
 }
 
 // Next moves to the next row.
 func (c *Cursor) Next() error {
+	c.validNKey, c.validOvfl = false, false
 	if c.requireSeek {
 		if _, err := c.Restore(); err != nil {
 			return err
@@ -254,8 +357,22 @@ func (c *Cursor) Next() error {
 
 // SeekGE moves to the first row whose rowid is at least key, or to EOF.
 func (c *Cursor) SeekGE(key int64) error {
-	if err := c.moveTo(key); err != nil {
+	if _, err := c.tableMoveto(key); err != nil {
 		return err
+	}
+	return c.settle()
+}
+
+// SeekGT moves to the first row whose rowid is greater than key, or to EOF
+// (OP_SeekGT: sqlite3BtreeTableMoveto to key, then sqlite3BtreeNext from
+// the row it finds).
+func (c *Cursor) SeekGT(key int64) error {
+	found, err := c.tableMoveto(key)
+	if err != nil {
+		return err
+	}
+	if found {
+		return c.Next()
 	}
 	return c.settle()
 }
@@ -263,19 +380,11 @@ func (c *Cursor) SeekGE(key int64) error {
 // moveTo descends to the leaf where key is or would be, leaving the leaf's
 // idx on the first cell whose rowid is at least key (possibly nCells).
 func (c *Cursor) moveTo(key int64) error {
-	c.stack = c.stack[:0]
-	c.eof = false
-	c.skipNext, c.requireSeek = 0, false
-	c.positioned = true
-	pgno := c.root
+	if err := c.toRoot(); err != nil {
+		return err
+	}
 	for {
-		if len(c.stack) >= maxDepth {
-			return corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
-		}
-		f, err := c.load(pgno)
-		if err != nil {
-			return err
-		}
+		f := &c.stack[len(c.stack)-1]
 		// Find the first cell whose key is >= key. On an interior page the
 		// cell's key is the largest rowid in its left child.
 		lo, hi := 0, f.nCells
@@ -292,48 +401,72 @@ func (c *Cursor) moveTo(key int64) error {
 			}
 		}
 		f.idx = lo
-		c.stack = append(c.stack, f)
 		if f.leaf {
 			return nil
 		}
-		if pgno, err = f.child(lo); err != nil {
+		if err := c.child(lo); err != nil {
 			return err
 		}
 	}
+}
+
+// child pushes child i of the interior page at the top of the stack
+// (moveToChild).
+func (c *Cursor) child(i int) error {
+	c.validNKey, c.validOvfl = false, false
+	if len(c.stack) >= maxDepth {
+		return corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
+	}
+	pgno, err := c.stack[len(c.stack)-1].child(i)
+	if err != nil {
+		return err
+	}
+	f, err := c.load(pgno)
+	if err != nil {
+		return err
+	}
+	c.stack = append(c.stack, f)
+	return nil
 }
 
 // Last moves to the last row (sqlite3BtreeLast), or to EOF when the table
 // is empty.
 func (c *Cursor) Last() error {
-	c.stack = c.stack[:0]
-	c.eof = false
-	c.skipNext, c.requireSeek = 0, false
-	c.positioned = true
-	pgno := c.root
+	if c.valid() && c.atLast {
+		return nil
+	}
+	if err := c.toRoot(); err != nil {
+		return err
+	}
 	for {
-		if len(c.stack) >= maxDepth {
-			return corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
-		}
-		f, err := c.load(pgno)
-		if err != nil {
-			return err
-		}
-		if f.leaf {
-			f.idx = f.nCells
-			c.stack = append(c.stack, f)
-			return c.settleBack()
-		}
+		f := &c.stack[len(c.stack)-1]
 		f.idx = f.nCells
-		c.stack = append(c.stack, f)
-		if pgno, err = f.child(f.nCells); err != nil {
+		if f.leaf {
+			if err := c.settleBack(); err != nil || c.eof {
+				return err
+			}
+			c.atLast = true
+			return nil
+		}
+		if err := c.child(f.nCells); err != nil {
 			return err
 		}
 	}
 }
 
+// valid is eState == CURSOR_VALID: on a row, not saved or skipping.
+func (c *Cursor) valid() bool {
+	if c.eof || c.requireSeek || c.skipNext != 0 || len(c.stack) == 0 {
+		return false
+	}
+	leaf := &c.stack[len(c.stack)-1]
+	return leaf.leaf && leaf.idx < leaf.nCells
+}
+
 // Prev moves to the previous row (sqlite3BtreePrevious), or to EOF before
 // the first one. It is used by read-only scans only.
 func (c *Cursor) Prev() error {
+	c.validNKey, c.validOvfl, c.atLast = false, false, false
 	if c.requireSeek {
 		if _, err := c.Restore(); err != nil {
 			return err
@@ -360,10 +493,8 @@ func (c *Cursor) settleBack() error {
 			return nil
 		}
 		// Up to the first ancestor with a child on the left of the path.
-		c.stack = c.stack[:len(c.stack)-1]
 		for {
-			if len(c.stack) == 0 {
-				c.eof = true
+			if !c.up() {
 				return nil
 			}
 			top := &c.stack[len(c.stack)-1]
@@ -371,7 +502,6 @@ func (c *Cursor) settleBack() error {
 				top.idx--
 				break
 			}
-			c.stack = c.stack[:len(c.stack)-1]
 		}
 		// Down the right-most path of that child.
 		top := &c.stack[len(c.stack)-1]
@@ -427,13 +557,60 @@ func (c *Cursor) seekBack(key int64, orEqual bool) error {
 }
 
 // SeekRowid moves to the row with the given rowid and reports whether it
-// exists. When it does not, the cursor is left on the next row or at EOF.
+// exists (sqlite3BtreeTableMoveto). When it does not, the cursor is left
+// on the leaf where the row would go, at the cell after it, which may be
+// past the leaf's last cell.
 func (c *Cursor) SeekRowid(key int64) (bool, error) {
-	if err := c.SeekGE(key); err != nil || c.eof {
+	return c.tableMoveto(key)
+}
+
+// tableMoveto is sqlite3BtreeTableMoveto. A cursor on a row whose rowid it
+// knows stays there for the same rowid, stays on the last row for a larger
+// one, and moves to the next row for the next rowid; otherwise it seeks
+// from the root. The cursor is left as SeekRowid says.
+func (c *Cursor) tableMoveto(key int64) (bool, error) {
+	if c.valid() && c.validNKey {
+		k, err := c.Rowid()
+		if err != nil {
+			return false, err
+		}
+		if k == key {
+			return true, nil
+		}
+		if k < key {
+			if c.atLast {
+				c.stack[len(c.stack)-1].idx++
+				c.validNKey, c.validOvfl = false, false
+				return false, nil
+			}
+			if k+1 == key {
+				if err := c.Next(); err != nil {
+					return false, err
+				}
+				if c.valid() {
+					k, err := c.Rowid()
+					if err != nil || k == key {
+						return err == nil, err
+					}
+				}
+			}
+		}
+	}
+	if err := c.moveTo(key); err != nil {
 		return false, err
 	}
-	r, err := c.Rowid()
-	return r == key, err
+	leaf := &c.stack[len(c.stack)-1]
+	if leaf.idx < leaf.nCells {
+		k, err := leaf.key(leaf.idx)
+		if err != nil {
+			return false, err
+		}
+		if k == key {
+			c.validNKey = true
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Eof reports whether the cursor is past the last row.
@@ -445,6 +622,7 @@ func (c *Cursor) cell() (rowid int64, size uint64, rest []byte, err error) {
 		return 0, 0, nil, errors.New("btree: cursor is not on a row")
 	}
 	leaf := &c.stack[len(c.stack)-1]
+	c.validNKey = true // getCellInfo
 	off, err := leaf.cellOffset(leaf.idx)
 	if err != nil {
 		return 0, 0, nil, err
@@ -460,17 +638,6 @@ func (c *Cursor) cell() (rowid int64, size uint64, rest []byte, err error) {
 		return 0, 0, nil, corruptf("page %d: bad cell", leaf.pgno)
 	}
 	return int64(r), size, b[n:], nil
-}
-
-// PayloadFirst returns the byte at the start of the current row's payload
-// on the page, which sqlite3 reads as the record's header size even when
-// the payload is empty; 0 when the cell ends the page.
-func (c *Cursor) PayloadFirst() (byte, error) {
-	_, _, b, err := c.cell()
-	if err != nil || len(b) == 0 {
-		return 0, err
-	}
-	return b[0], nil
 }
 
 // Rowid returns the rowid of the current row.
@@ -494,39 +661,121 @@ func localSize(u int, p uint64) int {
 	return m
 }
 
-// Payload returns the record of the current row, following overflow pages
-// if it does not fit in the cell.
-func (c *Cursor) Payload() ([]byte, error) {
+// Record returns the record of the current row to read as OP_Column does
+// (record.Row): from the part in the cell (sqlite3BtreePayloadFetch), and
+// the rest through ReadPayload.
+func (c *Cursor) Record() (*record.Row, error) {
+	_, size, b, err := c.cell()
+	if err != nil {
+		return nil, err
+	}
+	local := localSize(c.p.UsableSize(), size)
+	first := byte(0)
+	if len(b) > 0 {
+		first = b[0]
+	}
+	if local > len(b) {
+		local = len(b)
+	}
+	return record.NewRowReader(size, b[:local], first, c.ReadPayload), nil
+}
+
+// ReadPayload returns amt bytes of the current row's payload from offset:
+// accessPayload (79855) for reading. Overflow pages before the range are
+// skipped through aOverflow where their numbers are known, and otherwise
+// fetched for the next number (getOverflowPage). An overflow page read
+// from its start, with at least 4 bytes read before it, is read from the
+// file without the page cache when no page is changed
+// (SQLITE_DIRECT_OVERFLOW_READ, sqlite3PagerDirectReadOk).
+func (c *Cursor) ReadPayload(offset, amt uint64) ([]byte, error) {
+	if c.eof || len(c.stack) == 0 {
+		return nil, errors.New("btree: cursor is not on a row")
+	}
+	leaf := &c.stack[len(c.stack)-1]
+	if leaf.idx >= leaf.nCells {
+		return nil, corruptf("page %d: cell %d", leaf.pgno, leaf.idx)
+	}
+	// sqlite3VdbeMemFromBtree: the range must be within the file.
+	if uint64(c.p.PageSize())*uint64(c.p.PageCount()) < offset+amt {
+		return nil, corruptf("payload range past the file")
+	}
 	_, size, b, err := c.cell()
 	if err != nil {
 		return nil, err
 	}
 	u := c.p.UsableSize()
-	local := localSize(u, size)
-	if uint64(local) == size {
-		if local > len(b) {
-			return nil, corruptf("payload out of page")
-		}
-		return b[:local], nil
+	nLocal := uint64(localSize(u, size))
+	payloadAt := len(leaf.page) - len(b)
+	if uint64(payloadAt) > uint64(u)-nLocal {
+		return nil, corruptf("page %d: payload out of page", leaf.pgno)
 	}
-	if local+4 > len(b) {
-		return nil, corruptf("payload out of page")
+	out := make([]byte, amt)
+	pos := uint64(0)
+	if offset < nLocal {
+		a := min(amt, nLocal-offset)
+		copy(out, b[offset:offset+a])
+		pos, amt, offset = a, amt-a, 0
+	} else {
+		offset -= nLocal
 	}
-	out := make([]byte, size)
-	copy(out, b[:local])
-	next := binary.BigEndian.Uint32(b[local:])
-	// Each overflow page holds U-4 bytes after its 4-byte next pointer.
-	// The loop ends because every page fills at least one more byte.
-	for filled := local; filled < len(out); {
-		if next == 0 {
-			return nil, corruptf("overflow chain ends after %d of %d bytes", filled, size)
-		}
-		page, err := c.p.Page(next)
-		if err != nil {
-			return nil, corruptf("overflow page: %v", err)
-		}
-		filled += copy(out[filled:], page[4:u])
-		next = binary.BigEndian.Uint32(page)
+	if amt == 0 {
+		return out, nil
 	}
-	return out, nil
+	ovflSize := uint64(u - 4)
+	next := binary.BigEndian.Uint32(b[nLocal:])
+	iIdx := uint64(0)
+	if !c.validOvfl {
+		n := (size - nLocal + ovflSize - 1) / ovflSize
+		c.aOverflow = make([]uint32, n+1)
+		c.validOvfl = true
+	} else if k := offset / ovflSize; k < uint64(len(c.aOverflow)) && c.aOverflow[k] != 0 {
+		iIdx, next, offset = k, c.aOverflow[k], offset%ovflSize
+	}
+	for next != 0 {
+		if next > c.p.PageCount() || iIdx >= uint64(len(c.aOverflow)) {
+			return nil, corruptf("overflow page %d", next)
+		}
+		c.aOverflow[iIdx] = next
+		if offset >= ovflSize {
+			if iIdx+1 < uint64(len(c.aOverflow)) && c.aOverflow[iIdx+1] != 0 {
+				next = c.aOverflow[iIdx+1]
+			} else {
+				d, err := c.p.Get(next)
+				if err != nil {
+					return nil, err
+				}
+				pg := next
+				next = binary.BigEndian.Uint32(d)
+				c.p.Unref(pg)
+			}
+			offset -= ovflSize
+		} else {
+			a := min(amt, ovflSize-offset)
+			if offset == 0 && pos >= 4 && c.p.DirectReadOk() {
+				d, err := c.p.Page(next)
+				if err != nil {
+					return nil, err
+				}
+				next = binary.BigEndian.Uint32(d)
+				copy(out[pos:], d[4:4+a])
+			} else {
+				d, err := c.p.Get(next)
+				if err != nil {
+					return nil, err
+				}
+				pg := next
+				next = binary.BigEndian.Uint32(d)
+				copy(out[pos:], d[offset+4:offset+4+a])
+				c.p.Unref(pg)
+				offset = 0
+			}
+			amt -= a
+			pos += a
+			if amt == 0 {
+				return out, nil
+			}
+		}
+		iIdx++
+	}
+	return nil, corruptf("overflow chain ends before the payload")
 }

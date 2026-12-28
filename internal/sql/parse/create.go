@@ -16,9 +16,13 @@ type CreateTable struct {
 	Columns             []ColumnDef
 	PrimaryKey          []string   // columns of a table-constraint PRIMARY KEY
 	Unique              [][]string // columns of each table-constraint UNIQUE
-	WithoutRowid        bool
-	Strict              bool
-	HasCheck            bool // has a CHECK constraint
+	// PrimaryKeyCollate and UniqueCollate are the COLLATE of each of
+	// those columns, or "".
+	PrimaryKeyCollate []string
+	UniqueCollate     [][]string
+	WithoutRowid      bool
+	Strict            bool
+	HasCheck          bool // has a CHECK constraint
 	// Conflict is set when a constraint has an ON CONFLICT clause other
 	// than ABORT, the default, which changes how writes resolve it.
 	Conflict      bool
@@ -799,7 +803,7 @@ func (p *parser) tcons(st *ctState) error {
 		if err := p.onconfSyntax(); err != nil {
 			return err
 		}
-		ct.PrimaryKey = cols.names
+		ct.PrimaryKey, ct.PrimaryKeyCollate = cols.names, cols.colls
 		return p.addPrimaryKey(st, cols.names, conflict, cols.autoinc, false)
 	case t.Keyword("UNIQUE"):
 		if !p.peek().Is("(") {
@@ -813,6 +817,7 @@ func (p *parser) tcons(st *ctState) error {
 			return err
 		}
 		ct.Unique = append(ct.Unique, cols.names)
+		ct.UniqueCollate = append(ct.UniqueCollate, cols.colls)
 		if st.live {
 			return unsupportedf("UNIQUE constraints")
 		}
@@ -877,6 +882,7 @@ func (p *parser) tcons(st *ctState) error {
 
 type sortCols struct {
 	names   []string // the column names ("" for an expression)
+	colls   []string // the outermost COLLATE of each term, or ""
 	autoinc bool
 }
 
@@ -910,7 +916,10 @@ func (p *parser) sortlist(pk bool) (sortCols, error) {
 			}
 			x = nil
 		}
-		name := ""
+		name, coll := "", ""
+		if x != nil && x.Op == OpCollate {
+			coll = x.Text
+		}
 		for x != nil && x.Op == OpCollate {
 			x = x.Left
 		}
@@ -921,6 +930,7 @@ func (p *parser) sortlist(pk bool) (sortCols, error) {
 			}
 		}
 		sc.names = append(sc.names, name)
+		sc.colls = append(sc.colls, coll)
 		if !p.acceptKeyword("ASC") {
 			p.acceptKeyword("DESC")
 		}

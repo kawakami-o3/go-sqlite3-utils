@@ -248,3 +248,51 @@ func NewDB(t testing.TB, sql string) string {
 	Run(t, path, sql)
 	return path
 }
+
+// CacheStats runs the statements one after another on a copy of the
+// database at path, on one connection, with sqlite3's statistics on, and
+// returns for each the page cache hits, misses, writes and spills (the
+// "Page cache" lines of .stats, which the shell resets after each
+// statement). A statement that fails still reports its counters.
+func CacheStats(t testing.TB, path string, stmts []string) [][4]int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := filepath.Join(t.TempDir(), "stats.db")
+	if err := os.WriteFile(cp, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := ".stats on\n"
+	for _, s := range stmts {
+		script += s + ";\n"
+	}
+	cmd := exec.Command(Bin(t), "-batch", cp)
+	cmd.Stdin = strings.NewReader(script)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	_ = cmd.Run()
+	var res [][4]int
+	for _, line := range strings.Split(out.String(), "\n") {
+		for i, name := range []string{"hits", "misses", "writes", "spills"} {
+			rest, ok := strings.CutPrefix(line, "Page cache "+name+":")
+			if !ok {
+				continue
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(rest))
+			if err != nil {
+				t.Fatalf("sqlite3 .stats: %q: %v", line, err)
+			}
+			if i == 0 {
+				res = append(res, [4]int{})
+			}
+			res[len(res)-1][i] = n
+		}
+	}
+	if len(res) != len(stmts) {
+		t.Fatalf("sqlite3 .stats printed %d counts for %d statements\n%s", len(res), len(stmts), out.String())
+	}
+	return res
+}

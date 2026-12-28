@@ -50,9 +50,7 @@ type bt struct {
 	pageSize, usable int
 	maxLeaf, minLeaf int
 	pages            map[uint32]*memPage
-	// The references counted by refs: the pages the operation holds, the
-	// cursor that writes and the table it writes, and the other cursors.
-	held   map[uint32]int
+	// The cursor that writes, the table it writes and the other cursors.
 	writer *Cursor
 	root   uint32
 	peers  Peers
@@ -67,7 +65,6 @@ func newBt(p *pager.Pager) *bt {
 		maxLeaf:  u - 35,
 		minLeaf:  (u-12)*32/255 - 23,
 		pages:    map[uint32]*memPage{},
-		held:     map[uint32]int{},
 	}
 }
 
@@ -115,13 +112,30 @@ func (b *bt) page(pgno uint32, data []byte) *memPage {
 	return pg
 }
 
-// getPage is btreeGetPage (without PAGER_GET_NOCONTENT).
+// getPage is btreeGetPage (without PAGER_GET_NOCONTENT): the page with a
+// reference, which the caller gives back (release).
 func (b *bt) getPage(pgno uint32) (*memPage, error) {
-	d, err := b.p.Page(pgno)
+	d, err := b.p.Get(pgno)
 	if err != nil {
 		return nil, err
 	}
 	return b.page(pgno, d), nil
+}
+
+// release is releasePage.
+func (b *bt) release(pgno uint32) { b.p.Unref(pgno) }
+
+// refs is sqlite3PagerPageRefcount.
+func (b *bt) refs(pgno uint32) int { return b.p.Refcount(pgno) }
+
+// lookup is btreePageLookup: the page with a reference if it is in the
+// page cache, else nil.
+func (b *bt) lookup(pgno uint32) *memPage {
+	d, ok := b.p.Lookup(pgno)
+	if !ok {
+		return nil
+	}
+	return b.page(pgno, d)
 }
 
 // getAndInitPage is getAndInitPage without a cursor.
@@ -135,10 +149,37 @@ func (b *bt) getAndInitPage(pgno uint32) (*memPage, error) {
 	}
 	if !pg.isInit {
 		if err := pg.init(); err != nil {
+			b.release(pgno)
 			return nil, err
 		}
 	}
 	return pg, nil
+}
+
+// pathPage is the memPage of a page on the writing cursor's path, which
+// the cursor already holds (pCur->apPage).
+func (b *bt) pathPage(pgno uint32) (*memPage, error) {
+	d, err := b.p.Page(pgno)
+	if err != nil {
+		return nil, err
+	}
+	pg := b.page(pgno, d)
+	if !pg.isInit {
+		if err := pg.init(); err != nil {
+			return nil, err
+		}
+	}
+	return pg, nil
+}
+
+// unused is the check of btreeGetUnusedPage on a page just taken: no
+// other reference.
+func (b *bt) unused(pgno uint32) error {
+	if b.refs(pgno) > 1 {
+		b.release(pgno)
+		return corruptf("page %d to allocate is in use", pgno)
+	}
+	return nil
 }
 
 // write is sqlite3PagerWrite on the page. The pager hands back the buffer
@@ -702,29 +743,30 @@ func (b *bt) allocate(nearby uint32) (*memPage, error) {
 		return nil, corruptf("freelist trunk %d", iTrunk)
 	}
 	// The trunk is fetched as an unused page too, and held while a leaf is
-	// taken from it. The page returned is the caller's to hold.
-	if err := b.unused(iTrunk); err != nil {
-		return nil, err
-	}
+	// taken from it. The page returned holds a reference for the caller.
 	trunk, err := b.getPage(iTrunk)
 	if err != nil {
 		return nil, err
 	}
-	b.hold(iTrunk)
-	defer b.release(iTrunk)
+	if err := b.unused(iTrunk); err != nil {
+		return nil, err
+	}
 	trunk.isInit = false
 	k := get4(trunk.data[4:])
 	switch {
 	case k == 0:
 		// The trunk has no leaves: use the trunk page itself.
 		if err := trunk.write(); err != nil {
+			b.release(iTrunk)
 			return nil, err
 		}
 		copy(p1[32:36], trunk.data[0:4])
 		return trunk, nil
 	case k > uint32(b.usable/4-2):
+		b.release(iTrunk)
 		return nil, corruptf("freelist trunk %d has %d leaves", iTrunk, k)
 	}
+	defer b.release(iTrunk)
 	a := trunk.data
 	closest := uint32(0)
 	if nearby > 0 {
@@ -746,17 +788,20 @@ func (b *bt) allocate(nearby uint32) (*memPage, error) {
 		copy(a[8+closest*4:8+closest*4+4], a[4+k*4:4+k*4+4])
 	}
 	put4(a[4:], k-1)
-	if err := b.unused(iPage); err != nil {
-		return nil, err
-	}
 	var d []byte
 	if b.p.HasContent(iPage) {
-		if _, err := b.p.Page(iPage); err != nil {
+		if _, err := b.p.Get(iPage); err != nil {
+			return nil, err
+		}
+		if err := b.unused(iPage); err != nil {
 			return nil, err
 		}
 		d, err = b.p.Writable(iPage)
 	} else {
 		d, err = b.p.WritableNoContent(iPage)
+		if err == nil {
+			err = b.unused(iPage)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -779,13 +824,30 @@ func absInt32(x int32) int32 {
 
 // freePage is freePage2 (79595) without secure_delete or autovacuum: the
 // page becomes a leaf of the first freelist trunk when it has room,
-// otherwise the new first trunk.
-func (b *bt) freePage(pg *memPage) error {
-	iPage := pg.pgno
+// otherwise the new first trunk. pg is the page, held by the caller, or
+// nil when the caller has not fetched it (the last overflow page of a
+// cell): then it is looked up in the page cache, and fetched only to
+// become the new trunk.
+func (b *bt) freePage(pg *memPage, iPage uint32) error {
 	if iPage < 2 || iPage > b.p.PageCount() {
 		return corruptf("freeing page %d", iPage)
 	}
-	defer func() { pg.isInit = false }()
+	if pg != nil {
+		b.p.Ref(iPage)
+	} else {
+		pg = b.lookup(iPage)
+	}
+	var trunk *memPage
+	// freepage_out: the page, then the trunk.
+	defer func() {
+		if pg != nil {
+			pg.isInit = false
+			b.release(pg.pgno)
+		}
+		if trunk != nil {
+			b.release(trunk.pgno)
+		}
+	}()
 	p1, err := b.p.Writable(1)
 	if err != nil {
 		return err
@@ -798,8 +860,7 @@ func (b *bt) freePage(pg *memPage) error {
 		if iTrunk > b.p.PageCount() || iTrunk == 0 {
 			return corruptf("freelist trunk %d", iTrunk)
 		}
-		trunk, err := b.getPage(iTrunk)
-		if err != nil {
+		if trunk, err = b.getPage(iTrunk); err != nil {
 			return err
 		}
 		nLeaf := get4(trunk.data[4:])
@@ -812,11 +873,18 @@ func (b *bt) freePage(pg *memPage) error {
 			}
 			put4(trunk.data[4:], nLeaf+1)
 			put4(trunk.data[8+nLeaf*4:], iPage)
-			if err := b.p.DontWrite(iPage); err != nil {
-				return err
+			if pg != nil {
+				if err := b.p.DontWrite(iPage); err != nil {
+					return err
+				}
 			}
 			b.p.SetHasContent(iPage)
 			return nil
+		}
+	}
+	if pg == nil {
+		if pg, err = b.getPage(iPage); err != nil {
+			return err
 		}
 	}
 	if err := pg.write(); err != nil {
@@ -879,7 +947,6 @@ func (b *bt) fillInCell(pg *memPage, rowid int64, payload []byte) ([]byte, error
 				b.release(toRelease)
 			}
 			toRelease = ovfl.pgno
-			b.hold(toRelease)
 			pgnoOvfl = ovfl.pgno
 			put4(prior, pgnoOvfl)
 			prior = ovfl.data
@@ -900,29 +967,42 @@ func CreateTable(p *pager.Pager) (uint32, error) {
 		return 0, err
 	}
 	pg.zeroPage(ptfIntKey | ptfLeafData | ptfLeaf)
+	b.release(pg.pgno)
 	return pg.pgno, nil
+}
+
+// InsertFlags are what OP_Insert passes to sqlite3BtreeInsert besides the
+// row: BTREE_APPEND (Append), BTREE_SAVEPOSITION (SavePosition), and the
+// seekResult of OPFLAG_USESEEKRESULT: nonzero when the cursor was left
+// where the row goes by a seek that did not find it (SeekRowid).
+type InsertFlags struct {
+	Append, SavePosition bool
+	SeekResult           int
 }
 
 // Insert writes the row (rowid, payload) into the table, replacing a row
 // with the same rowid: the table branch of sqlite3BtreeInsert (9441). The
-// cursor is left on the row, so that Next goes to the one after it (with
-// or without OPFLAG_SAVEPOSITION, as a balance makes sqlite3 seek the
-// rowid again).
-func (c *Cursor) Insert(rowid int64, payload []byte) error {
+// cursor is left on the row; after a balance, it is left nowhere, or with
+// SavePosition saved to seek the row again.
+func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 	// saveAllCursors(pBt, pCur->pgnoRoot, pCur) (sqlite3BtreeInsert).
 	if err := SaveAll(c.peers, c.root, c); err != nil {
 		return err
 	}
+	if c.requireSeek {
+		// eState >= CURSOR_REQUIRESEEK: moveToRoot.
+		if err := c.toRoot(); err != nil {
+			return err
+		}
+		c.eof = true
+	}
+	loc := fl.SeekResult
 	b := newBtFor(c)
-	onRow := false
-	if c.onRow(rowid) {
+	if c.validNKey && c.onRow(rowid) {
 		// BTCF_ValidNKey with the same key: the cursor is on the row to
 		// overwrite. A payload of the same size is written in place.
-		for i := range c.stack {
-			b.hold(c.stack[i].pgno)
-		}
 		leaf := &c.stack[len(c.stack)-1]
-		pg, err := b.getAndInitPage(leaf.pgno)
+		pg, err := b.pathPage(leaf.pgno)
 		if err != nil {
 			return err
 		}
@@ -934,35 +1014,25 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 		if info.nPayload == uint32(len(payload)) {
 			return b.overwriteCell(pg, off, info, payload)
 		}
-		onRow = true
-		for i := range c.stack {
-			b.release(c.stack[i].pgno)
-		}
-	} else if err := c.moveTo(rowid); err != nil {
-		return err
-	}
-	// The cursor's path, held while the row goes in and through balance.
-	pages := make([]*memPage, len(c.stack))
-	idxs := make([]int, len(c.stack))
-	for i := range c.stack {
-		pg, err := b.getAndInitPage(c.stack[i].pgno)
+		loc = 0
+	} else if loc == 0 {
+		found, err := c.tableMoveto(rowid)
 		if err != nil {
 			return err
 		}
-		pages[i], idxs[i] = pg, c.stack[i].idx
-		b.hold(pg.pgno)
+		if !found {
+			loc = -1
+		}
+	}
+	// The cursor's path, which it holds while the row goes in and through
+	// balance.
+	pages, idxs, err := b.path(c)
+	if err != nil {
+		return err
 	}
 	leaf := &c.stack[len(c.stack)-1]
 	pg := pages[len(pages)-1]
 	idx := leaf.idx
-	loc := !onRow // a new row, not the one under the cursor
-	if !onRow && idx < pg.nCell {
-		k, err := leaf.key(idx)
-		if err != nil {
-			return err
-		}
-		loc = k != rowid
-	}
 	if pg.nFree < 0 {
 		if err := pg.computeFreeSpace(); err != nil {
 			return err
@@ -974,7 +1044,7 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 	if err != nil {
 		return err
 	}
-	if !loc {
+	if loc == 0 {
 		if idx >= pg.nCell {
 			return corruptf("page %d", pg.pgno)
 		}
@@ -986,27 +1056,85 @@ func (c *Cursor) Insert(rowid int64, payload []byte) error {
 		if err != nil {
 			return err
 		}
+		c.validOvfl = false // invalidateOverflowCache
 		if info.nSize == len(cell) && uint32(info.nLocal) == info.nPayload {
 			// The same cell size: the new cell over the old one.
 			if oldCell < pg.hdrOffset+10 || oldCell+len(cell) > b.pageSize {
 				return corruptf("page %d", pg.pgno)
 			}
 			copy(pg.data[oldCell:], cell)
-			return c.reseek(rowid)
+			return nil
 		}
 		if err := pg.dropCell(idx, info.nSize); err != nil {
 			return err
 		}
+	} else {
+		c.validNKey, c.validOvfl = false, false
 	}
 	if err := pg.insertCell(idx, cell, 0); err != nil {
 		return err
 	}
-	if pg.nOverflow > 0 {
-		if err := b.balance(pages, idxs); err != nil {
+	if pg.nOverflow == 0 {
+		// The cursor stays on the new row.
+		f, err := c.frameAt(pg.pgno)
+		if err != nil {
 			return err
 		}
+		f.idx = idx
+		*leaf = f
+		c.eof = false
+		return nil
 	}
-	return c.reseek(rowid)
+	c.validNKey, c.validOvfl = false, false
+	held, err := b.balance(pages, idxs)
+	c.adopt(held)
+	if err != nil {
+		return err
+	}
+	// CURSOR_INVALID; with BTREE_SAVEPOSITION, CURSOR_REQUIRESEEK.
+	c.eof = true
+	if fl.SavePosition {
+		c.releaseAll()
+		c.requireSeek = true
+		c.savedKey = rowid
+		c.skipNext = 0
+	}
+	return nil
+}
+
+// path returns the memPages of the cursor's path, from the root, and the
+// index taken on each (pCur->apPage and aiIdx). The cursor holds them.
+func (b *bt) path(c *Cursor) ([]*memPage, []int, error) {
+	pages := make([]*memPage, len(c.stack))
+	idxs := make([]int, len(c.stack))
+	for i := range c.stack {
+		pg, err := b.pathPage(c.stack[i].pgno)
+		if err != nil {
+			return nil, nil, err
+		}
+		pages[i], idxs[i] = pg, c.stack[i].idx
+	}
+	return pages, idxs, nil
+}
+
+// adopt makes the pages the cursor's path after balance, which leaves the
+// cursor holding them (CURSOR_INVALID): the root and the pages down to
+// where balance stopped.
+func (c *Cursor) adopt(pages []*memPage) {
+	old := c.stack
+	c.stack = make([]frame, 0, len(pages))
+	for i, pg := range pages {
+		f, err := c.frameAt(pg.pgno)
+		if err != nil {
+			// A page balance left corrupt: keep the reference on a frame
+			// that only names the page.
+			f = frame{pgno: pg.pgno, page: pg.data}
+		}
+		if i < len(old) && old[i].pgno == pg.pgno {
+			f.idx = old[i].idx
+		}
+		c.stack = append(c.stack, f)
+	}
 }
 
 // onRow reports whether the cursor is on the row with this rowid
@@ -1046,15 +1174,16 @@ func (b *bt) overwriteCell(pg *memPage, off int, info cellInfo, payload []byte) 
 		if ovflPgno < 2 || ovflPgno > b.p.PageCount() {
 			return corruptf("overflow page %d", ovflPgno)
 		}
-		// The page must have no other reference. sqlite3 also refuses a
-		// page initialized as a B-tree page (isInit), which this package
-		// does not track (issue #30).
-		if b.refs(ovflPgno) > 0 {
-			return corruptf("overflow page %d is in use", ovflPgno)
-		}
 		ovfl, err := b.getPage(ovflPgno)
 		if err != nil {
 			return err
+		}
+		// The page must have no other reference. sqlite3 also refuses a
+		// page initialized as a B-tree page (isInit), which this package
+		// does not track (issue #30).
+		if b.refs(ovflPgno) != 1 {
+			b.release(ovflPgno)
+			return corruptf("overflow page %d is in use", ovflPgno)
 		}
 		n := ovflPageSize
 		if iOffset+n < len(payload) {
@@ -1062,7 +1191,9 @@ func (b *bt) overwriteCell(pg *memPage, off int, info cellInfo, payload []byte) 
 		} else {
 			n = len(payload) - iOffset
 		}
-		if err := overwriteContent(ovfl, ovfl.data[4:4+n], payload[iOffset:iOffset+n]); err != nil {
+		err = overwriteContent(ovfl, ovfl.data[4:4+n], payload[iOffset:iOffset+n])
+		b.release(ovfl.pgno)
+		if err != nil {
 			return err
 		}
 		iOffset += n
@@ -1081,44 +1212,4 @@ func overwriteContent(pg *memPage, dest, src []byte) error {
 	}
 	copy(dest, src)
 	return nil
-}
-
-// reseek reloads the cursor's pages after a change and moves it to rowid.
-func (c *Cursor) reseek(rowid int64) error {
-	_, err := c.SeekRowid(rowid)
-	return err
-}
-
-// LastRowid returns the largest rowid in the table, or 0 when it is empty
-// (for OP_NewRowid).
-func (c *Cursor) LastRowid() (int64, bool, error) {
-	c.stack = c.stack[:0]
-	c.eof = false
-	c.skipNext, c.requireSeek = 0, false
-	c.positioned = true
-	pgno := c.root
-	for {
-		if len(c.stack) >= maxDepth {
-			return 0, false, corruptf("B-tree rooted at page %d is deeper than %d levels", c.root, maxDepth)
-		}
-		f, err := c.load(pgno)
-		if err != nil {
-			return 0, false, err
-		}
-		if f.leaf {
-			if f.nCells == 0 {
-				c.eof = true
-				return 0, false, nil
-			}
-			f.idx = f.nCells - 1
-			c.stack = append(c.stack, f)
-			k, err := f.key(f.idx)
-			return k, true, err
-		}
-		f.idx = f.nCells
-		c.stack = append(c.stack, f)
-		if pgno, err = f.child(f.nCells); err != nil {
-			return 0, false, err
-		}
-	}
 }
