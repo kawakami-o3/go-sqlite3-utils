@@ -56,6 +56,22 @@ type Pager struct {
 	// pinned is the number of pages that other statements' cursors hold
 	// in sqlite3's page cache during this write (SetPinned).
 	pinned int
+
+	// pc is the book of sqlite3's page cache, kept for the life of the
+	// connection (refs.go). dbFileVers is bytes 24 to 39 of page 1 as last
+	// read or written; a transaction that finds them changed empties the
+	// cache (pager_reset).
+	pc         *pcache
+	dbFileVers [16]byte
+	// The journal of the write transaction: the pages journaled
+	// (pInJournal, including those taken without content) and in which
+	// order, and whether the file has been written (PAGER_WRITER_DBMOD).
+	inJournal map[uint32]bool
+	journal   []uint32
+	dbmod     bool
+	// page1Held is whether page 1 is referenced for the transaction
+	// (BeginRead).
+	page1Held bool
 }
 
 // Open opens the database file at path and checks its header. The file is
@@ -178,7 +194,17 @@ func (p *Pager) Refresh() error {
 	if err != nil {
 		return err
 	}
+	if np.pageSize != p.pageSize {
+		p.pc = nil
+	}
 	p.pageSize, p.usableSize, p.nPages = np.pageSize, np.usableSize, np.nPages
+	// pagerSharedLock: a new lock (no page referenced) checks dbFileVers.
+	if p.pc != nil && p.pc.refs() == 0 {
+		var v [16]byte
+		if _, err := p.f.ReadAt(v[:], 24); err == nil && v != p.dbFileVers {
+			p.pc.truncate(0)
+		}
+	}
 	return nil
 }
 

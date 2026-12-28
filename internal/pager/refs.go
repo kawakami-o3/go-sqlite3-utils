@@ -1,0 +1,212 @@
+package pager
+
+import (
+	"errors"
+	"fmt"
+)
+
+// The page references of sqlite3's pager. A page is read through Get and
+// given back through Unref, at the places sqlite3 calls sqlite3PagerGet
+// and sqlite3PagerUnref, so that the book of the page cache (pcache) is
+// sqlite3's: which pages are cached, which are referenced, and in which
+// order the changed ones were last released.
+
+// errCorrupt is SQLITE_CORRUPT from the pager.
+var errCorrupt = errors.New("database disk image is malformed")
+
+// cache returns the book of the page cache, made for the page size.
+func (p *Pager) cachebook() *pcache {
+	if p.pc == nil {
+		size := p.pageSize
+		if size == 0 {
+			size = defaultPageSize
+		}
+		p.pc = newPcache(size)
+	}
+	return p.pc
+}
+
+// Get returns page pgno with one more reference (sqlite3PagerGet). A page
+// past the end of the database reads as zeros and is not a cache miss
+// (getPageNormal with dbSize < pgno).
+func (p *Pager) Get(pgno uint32) ([]byte, error) {
+	return p.get(pgno, false)
+}
+
+// GetNoContent is Get with PAGER_GET_NOCONTENT: the page is not read, and
+// a page up to the original page count counts as journaled. The caller
+// zeroes it (WritableNoContent).
+func (p *Pager) GetNoContent(pgno uint32) error {
+	_, err := p.get(pgno, true)
+	return err
+}
+
+func (p *Pager) get(pgno uint32, noContent bool) ([]byte, error) {
+	if pgno == 0 {
+		return nil, errCorrupt
+	}
+	pc := p.cachebook()
+	e, isNew := pc.fetch(pgno, p.stress)
+	if isNew || noContent {
+		if isNew && p.pageSize > 0 && pgno == p.PendingPage() {
+			// sqlite3PcacheDrop of the new page.
+			delete(pc.pages, pgno)
+			return nil, errCorrupt
+		}
+		switch {
+		case noContent:
+			if p.writing && pgno <= p.origPages {
+				p.inJournal[pgno] = true
+			}
+		case pgno <= p.nPages:
+			pc.stat.Miss++
+		}
+	} else {
+		pc.stat.Hit++
+	}
+	if noContent || pgno > p.nPages {
+		return nil, nil
+	}
+	d, err := p.Page(pgno)
+	if err != nil {
+		p.Unref(pgno)
+		return nil, err
+	}
+	if isNew && pgno == 1 {
+		copy(p.dbFileVers[:], d[24:40])
+	}
+	_ = e
+	return d, nil
+}
+
+// Lookup returns page pgno with one more reference if it is in the page
+// cache (sqlite3PagerLookup).
+func (p *Pager) Lookup(pgno uint32) ([]byte, bool) {
+	if p.cachebook().lookup(pgno) == nil {
+		return nil, false
+	}
+	d, err := p.Page(pgno)
+	if err != nil {
+		p.Unref(pgno)
+		return nil, false
+	}
+	return d, true
+}
+
+// Ref adds a reference to a referenced page (sqlite3PagerRef).
+func (p *Pager) Ref(pgno uint32) {
+	if e := p.cachebook().pages[pgno]; e != nil && e.nRef > 0 {
+		e.nRef++
+		return
+	}
+	panic(fmt.Sprintf("pager: Ref of page %d with no reference", pgno))
+}
+
+// Unref gives back a reference (sqlite3PagerUnref).
+func (p *Pager) Unref(pgno uint32) {
+	pc := p.cachebook()
+	e := pc.pages[pgno]
+	if e == nil || e.nRef == 0 {
+		panic(fmt.Sprintf("pager: Unref of page %d with no reference", pgno))
+	}
+	pc.release(e)
+}
+
+// Refcount is the number of references to page pgno
+// (sqlite3PagerPageRefcount).
+func (p *Pager) Refcount(pgno uint32) int {
+	if e := p.cachebook().pages[pgno]; e != nil {
+		return e.nRef
+	}
+	return 0
+}
+
+// CacheStats returns the counters of the page cache since the last call,
+// and sets them to zero (sqlite3_db_status with resetFlag).
+func (p *Pager) CacheStats() CacheStats {
+	pc := p.cachebook()
+	s := pc.stat
+	pc.stat = CacheStats{}
+	return s
+}
+
+// stress is pagerStress: the page is written out early and made clean.
+// The journal is synced first when the page needs it or nothing has been
+// written to the file yet (PAGER_WRITER_CACHEMOD), which clears every
+// page's PGHDR_NEED_SYNC. A page marked DontWrite, or past the end of the
+// database, is made clean without being written (pager_write_pagelist).
+func (p *Pager) stress(e *pgEntry) {
+	pc := p.pc
+	pc.stat.Spill++
+	if e.needSync || !p.dbmod {
+		pc.clearSyncFlags()
+		p.dbmod = true
+	}
+	if !e.dontWrite && e.pgno <= p.nPages {
+		pc.stat.Write++
+	}
+	pc.makeClean(e)
+}
+
+// referenced returns the entry of a page the caller holds.
+func (p *Pager) referenced(pgno uint32) (*pgEntry, error) {
+	e := p.cachebook().pages[pgno]
+	if e == nil || e.nRef == 0 {
+		return nil, fmt.Errorf("pager: page %d written without a reference", pgno)
+	}
+	return e, nil
+}
+
+// pagerWrite is the book of sqlite3PagerWrite: nothing for a page already
+// writable, otherwise pager_write.
+func (p *Pager) pagerWrite(pgno uint32) error {
+	e, err := p.referenced(pgno)
+	if err != nil {
+		return err
+	}
+	if e.writeable && pgno <= p.nPages {
+		return nil
+	}
+	p.pc.makeDirty(e)
+	if !p.inJournal[pgno] {
+		if pgno <= p.origPages {
+			p.inJournal[pgno] = true
+			p.journal = append(p.journal, pgno)
+			e.needSync = true
+		} else if !p.dbmod {
+			e.needSync = true
+		}
+	}
+	e.writeable = true
+	return nil
+}
+
+// BeginRead takes page 1 for the transaction, as lockBtree does
+// (BtShared.pPage1), unless it is held already. An empty file's page 1 is
+// past the end of the database and reads as zeros.
+func (p *Pager) BeginRead() error {
+	if p.page1Held {
+		return nil
+	}
+	if _, err := p.Get(1); err != nil {
+		return err
+	}
+	p.page1Held = true
+	return nil
+}
+
+// DirectReadOk is sqlite3PagerDirectReadOk on a file of the unix VFS
+// (SQLITE_IOCAP_SUBPAGE_READ) without WAL: no page is changed.
+func (p *Pager) DirectReadOk() bool { return p.pc == nil || p.pc.dirtyHead == nil }
+
+// InRead reports whether a read or write transaction holds page 1.
+func (p *Pager) InRead() bool { return p.page1Held }
+
+// EndRead gives back page 1 when the transaction has ended and no cursor
+// is open (unlockBtreeIfUnused).
+func (p *Pager) EndRead() {
+	if p.page1Held && !p.writing {
+		p.page1Held = false
+		p.Unref(1)
+	}
+}

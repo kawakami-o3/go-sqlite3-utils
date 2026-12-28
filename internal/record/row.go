@@ -10,9 +10,22 @@ import (
 // A field past a corrupt part of the header can be unreadable while the
 // fields before it read fine.
 type Row struct {
+	// payload is the part of the record OP_Column reads from directly
+	// (VdbeCursor.aRow): the whole record, or the part in the B-tree cell.
+	// size is the record's size (payloadSize) and read reads a range of it
+	// (sqlite3BtreePayload) when the part is not enough.
 	payload []byte
+	size    uint64
+	read    func(offset, amt uint64) ([]byte, error)
+	// hdr is the header when it is not all in payload (aRow is 0): read
+	// for each parse of more of the header, as OP_Column does.
+	hdr     []byte
 	first   byte // the header size byte of an empty payload
 	started bool
+	// big is the last field longer than 4000 bytes read
+	// (VdbeTxtBlbCache): read again only for another field.
+	bigCol  int
+	big     []byte
 	hdrSize uint64   // aOffset[0]
 	iHdr    uint64   // iHdrOffset: the next header byte to parse
 	types   []uint64 // aType of the fields parsed
@@ -23,7 +36,13 @@ type Row struct {
 // first is the byte at the payload's place on the page, which sqlite3 reads
 // as the header size when the payload is empty (0 at the end of the page).
 func NewRow(payload []byte, first byte) *Row {
-	return &Row{payload: payload, first: first}
+	return &Row{payload: payload, size: uint64(len(payload)), first: first, bigCol: -1}
+}
+
+// NewRowReader returns a Row for a record of size bytes whose first part,
+// local, is in the B-tree cell, and whose ranges read reads.
+func NewRowReader(size uint64, local []byte, first byte, read func(offset, amt uint64) ([]byte, error)) *Row {
+	return &Row{payload: local, size: size, read: read, first: first, bigCol: -1}
 }
 
 // maxHeader is the largest header sqlite3 accepts: a 3-byte type for each
@@ -33,6 +52,12 @@ const maxHeader = 32768*3 + 3
 // at is the payload byte at i; past the payload sqlite3 reads bytes it
 // does not use, given here as 0.
 func (r *Row) at(i uint64) byte {
+	if r.hdr != nil {
+		if i < uint64(len(r.hdr)) {
+			return r.hdr[i]
+		}
+		return 0
+	}
 	if i < uint64(len(r.payload)) {
 		return r.payload[i]
 	}
@@ -74,7 +99,7 @@ func corrupt(format string, args ...any) error {
 // column's default or NULL).
 func (r *Row) Column(i int) (Value, bool, error) {
 	p2 := uint64(i)
-	size := uint64(len(r.payload))
+	size := r.size
 	parse := false
 	if !r.started {
 		r.started = true
@@ -83,14 +108,32 @@ func (r *Row) Column(i int) (Value, bool, error) {
 			r.hdrSize, r.iHdr = r.varint32(0)
 		}
 		r.offsets = []uint64{r.hdrSize}
+		// sqlite3 checks this when the header is not all in the cell; a
+		// header in a cell is within both bounds unless the record is
+		// shorter than it says, which the parse below finds as corrupt.
 		if r.hdrSize > size || r.hdrSize > maxHeader {
 			return Value{}, false, corrupt("record header of %d bytes", r.hdrSize)
 		}
-		// The first read parses even when the header holds no type
-		// (a header size of 0 or 1).
+		if uint64(len(r.payload)) < r.hdrSize {
+			// The header is not all in the cell (aRow = 0).
+			r.payload = nil
+		} else {
+			// The first read parses even when the header holds no type
+			// (a header size of 0 or 1).
+			parse = true
+		}
+	}
+	if !parse && uint64(len(r.types)) <= p2 && r.iHdr < r.hdrSize {
 		parse = true
-	} else if uint64(len(r.types)) <= p2 && r.iHdr < r.hdrSize {
-		parse = true
+		if r.payload == nil {
+			// sqlite3VdbeMemFromBtreeZeroOffset: the header, read again.
+			h, err := r.read(0, r.hdrSize)
+			if err != nil {
+				return Value{}, false, err
+			}
+			r.hdr = h
+			defer func() { r.hdr = nil }()
+		}
 	}
 	if parse && uint64(len(r.types)) <= p2 {
 		k := uint64(len(r.types))
@@ -123,7 +166,23 @@ func (r *Row) Column(i int) (Value, bool, error) {
 		return Value{}, false, nil
 	}
 	t := r.types[p2]
-	b := r.payload[r.offsets[p2]:r.offsets[p2+1]]
+	var b []byte
+	switch {
+	case uint64(len(r.payload)) >= r.offsets[p2+1]:
+		b = r.payload[r.offsets[p2]:r.offsets[p2+1]]
+	case typeLen(t) == 0:
+	case typeLen(t) > 4000 && r.bigCol == i:
+		b = r.big
+	default:
+		// vdbeColumnFromOverflow.
+		var err error
+		if b, err = r.read(r.offsets[p2], typeLen(t)); err != nil {
+			return Value{}, false, err
+		}
+		if typeLen(t) > 4000 {
+			r.bigCol, r.big = i, b
+		}
+	}
 	switch {
 	case t == 10 || t == 11:
 		return Value{}, true, nil

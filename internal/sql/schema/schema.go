@@ -143,15 +143,29 @@ var schemaTable = Table{
 	RowidAlias: -1,
 }
 
-// Load reads the schema of the database behind p.
+// Load reads the schema of the database behind p. As sqlite3InitOne, it
+// opens a read transaction for the read unless one is open, and ends it
+// after: page 1 is held meanwhile, and the scan of sqlite_schema takes and
+// gives back its pages.
 func Load(p *pager.Pager) (*Schema, error) {
 	s := &Schema{tables: map[string]*Table{}, objects: map[string]string{}}
 	st := schemaTable
 	s.tables["sqlite_schema"] = &st
 	s.tables["sqlite_master"] = &st
+	// lockBtree takes page 1 even when the file is empty.
+	if !p.InRead() {
+		if err := p.BeginRead(); err != nil {
+			return nil, err
+		}
+		defer p.EndRead()
+	}
 	if p.PageCount() == 0 {
 		return s, nil
 	}
+	return load(p, s)
+}
+
+func load(p *pager.Pager, s *Schema) (*Schema, error) {
 	h, err := p.Page(1)
 	if err != nil {
 		return nil, err
@@ -162,6 +176,7 @@ func Load(p *pager.Pager) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer c.Close()
 	var indexes []*parse.CreateIndex
 	// What sqlite3InitCallback checks of each row (corruptSchema): the
 	// first failure is kept and the rows are read on.
@@ -310,15 +325,10 @@ func Load(p *pager.Pager) (*Schema, error) {
 // OP_Column does; a missing column is NULL.
 func readSchemaRow(c *btree.Cursor) ([5]record.Value, error) {
 	var row [5]record.Value
-	payload, err := c.Payload()
+	r, err := c.Record()
 	if err != nil {
 		return row, err
 	}
-	first, err := c.PayloadFirst()
-	if err != nil {
-		return row, err
-	}
-	r := record.NewRow(payload, first)
 	for k := range row {
 		v, ok, err := r.Column(k)
 		if err != nil {
