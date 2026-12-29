@@ -90,7 +90,10 @@ func (c *Cursor) Delete(savePosition bool) error {
 		// already names the next cell (skipNext 1), or is past the last
 		// cell (skipNext -1, then Next moves to the next leaf).
 		leaf.nCells--
-		c.skipNext = 1
+		c.skipNext, c.oldSkip = 1, 1
+		if leaf.idx >= leaf.nCells {
+			c.oldSkip = -1
+		}
 		return nil
 	}
 	// moveToRoot; with bPreserve, btreeReleaseAllCursorPages and
@@ -183,7 +186,7 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 	if freePageFlag>>1 > maxDepth {
 		return corruptf("B-tree at page %d is deeper than %d levels", pgno, maxDepth)
 	}
-	pg, err := b.getAndInitPage(pgno)
+	pg, err := b.getTablePage(pgno)
 	if err != nil {
 		return err
 	}

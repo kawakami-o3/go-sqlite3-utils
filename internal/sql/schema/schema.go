@@ -206,10 +206,7 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 	}
 	s.Cookie = binary.BigEndian.Uint32(h[40:])
 	triggers := map[string][]Trigger{}
-	c, err := btree.OpenTable(p, 1, nil)
-	if err != nil {
-		return nil, err
-	}
+	c := btree.OpenTable(p, 1, nil)
 	defer c.Close()
 	var indexes []*parse.CreateIndex
 	// What sqlite3InitCallback checks of each row (corruptSchema): the

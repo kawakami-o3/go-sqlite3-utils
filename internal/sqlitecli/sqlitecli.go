@@ -176,18 +176,37 @@ func RunErr(t testing.TB, path, sql string) (stdout, errMsg string) {
 		return out, ""
 	}
 	line, _, _ := strings.Cut(errOut, "\n")
+	msg, ok := errorMessage(line)
+	if !ok {
+		t.Fatalf("sqlite3 %s: %v: unrecognized stderr: %s\nsql:\n%s", path, err, errOut, sql)
+	}
+	return out, msg
+}
+
+// errorMessage takes the message out of a line the shell reports an error
+// with.
+func errorMessage(line string) (string, bool) {
 	for _, prefix := range []string{"Parse error near line ", "Error near line ", "Runtime error near line "} {
 		if rest, ok := strings.CutPrefix(line, prefix); ok {
 			if _, msg, ok := strings.Cut(rest, ": "); ok {
-				return out, msg
+				return msg, true
 			}
 		}
 	}
-	if rest, ok := strings.CutPrefix(line, "Error: "); ok {
-		return out, rest
+	return strings.CutPrefix(line, "Error: ")
+}
+
+// RunAll runs sql, going on after a statement that fails, and returns the
+// message of each error.
+func RunAll(t testing.TB, path, sql string) (errMsgs []string) {
+	t.Helper()
+	_, errOut, _ := run(t, path, ".bail off\n"+sql)
+	for _, line := range strings.Split(errOut, "\n") {
+		if msg, ok := errorMessage(line); ok {
+			errMsgs = append(errMsgs, msg)
+		}
 	}
-	t.Fatalf("sqlite3 %s: %v: unrecognized stderr: %s\nsql:\n%s", path, err, errOut, sql)
-	return "", ""
+	return errMsgs
 }
 
 // RunUnsafe is like Run, with sqlite3's --unsafe-testing option, which

@@ -81,11 +81,7 @@ func (vm *VM) openCursor(op *Op) error {
 		root = int(vm.regs[op.P2].Int)
 	}
 	vm.setCursor(op.P1, nil)
-	bt, err := btree.OpenTable(vm.pager, uint32(root), vm.peers())
-	if err != nil {
-		return err
-	}
-	vm.cursors[op.P1] = &cursor{bt: bt}
+	vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.peers())}
 	if op.Opcode == OpOpenWrite {
 		// minWriteFileFormat: the schema format as the cursor opens.
 		f, err := vm.meta(2)

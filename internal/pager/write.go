@@ -323,6 +323,9 @@ func (p *Pager) Rollback() error {
 			}
 			if e := pc.lookup(r.pgno); e != nil {
 				copy(e.data, r.data)
+				if e.extra != nil {
+					e.extra.Reinit(e.nRef > 1)
+				}
 				if r.pgno == 1 {
 					copy(p.dbFileVers[:], r.data[24:40])
 				}
@@ -386,6 +389,9 @@ func (p *Pager) Abandon() error {
 				continue
 			}
 			copy(e.data, d)
+			if e.extra != nil {
+				e.extra.Reinit(true)
+			}
 			if pgno == 1 {
 				copy(p.dbFileVers[:], d[24:40])
 			}
