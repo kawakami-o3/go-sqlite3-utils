@@ -127,6 +127,24 @@ func (p *Pager) Refcount(pgno uint32) int {
 	return 0
 }
 
+// Extra returns what SetExtra attached to a referenced page
+// (sqlite3PagerGetExtra), nil if the page has come into the cache since.
+func (p *Pager) Extra(pgno uint32) Extra {
+	if e := p.cachebook().pages[pgno]; e != nil {
+		return e.extra
+	}
+	return nil
+}
+
+// SetExtra attaches x to a referenced page.
+func (p *Pager) SetExtra(pgno uint32, x Extra) {
+	e := p.cachebook().pages[pgno]
+	if e == nil || e.nRef == 0 {
+		panic(fmt.Sprintf("pager: SetExtra of page %d with no reference", pgno))
+	}
+	e.extra = x
+}
+
 // CacheStats returns the counters of the page cache since the last call,
 // and sets them to zero (sqlite3_db_status with resetFlag).
 func (p *Pager) CacheStats() CacheStats {

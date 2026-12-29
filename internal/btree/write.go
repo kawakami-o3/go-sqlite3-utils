@@ -40,16 +40,12 @@ func get2NotZero(b []byte) int {
 func get4(b []byte) uint32    { return binary.BigEndian.Uint32(b) }
 func put4(b []byte, v uint32) { binary.BigEndian.PutUint32(b, v) }
 
-// bt is the part of sqlite3's BtShared one write needs: the pager, the
-// sizes and the MemPage objects in use. As in sqlite3, where a MemPage
-// lives with its page in the page cache, there is one memPage per page
-// number, so that the page a cursor holds (with its overflow cells) is the
-// one balance_nonroot finds among the siblings.
+// bt is the part of sqlite3's BtShared the B-tree code needs: the pager
+// and the sizes, and for a write its cursors.
 type bt struct {
 	p                *pager.Pager
 	pageSize, usable int
 	maxLeaf, minLeaf int
-	pages            map[uint32]*memPage
 	// The cursor that writes, the table it writes and the other cursors.
 	writer *Cursor
 	root   uint32
@@ -64,7 +60,6 @@ func newBt(p *pager.Pager) *bt {
 		usable:   u,
 		maxLeaf:  u - 35,
 		minLeaf:  (u-12)*32/255 - 23,
-		pages:    map[uint32]*memPage{},
 	}
 }
 
@@ -75,9 +70,14 @@ func newBtFor(c *Cursor) *bt {
 	return b
 }
 
-// memPage is sqlite3's MemPage: a B-tree page being read or changed.
+// memPage is sqlite3's MemPage: what is known of a cached page. As in
+// sqlite3 it lives with the page in the page cache (pager.Extra), so the
+// page a cursor holds (with its overflow cells) is the one balance_nonroot
+// finds among the siblings.
 type memPage struct {
-	bt         *bt
+	bt *bt
+	// isInit is set once the page has been read as a B-tree page. It
+	// stays when the page is released, and when the statement ends.
 	isInit     bool
 	pgno       uint32
 	data       []byte // the whole page, the pager's buffer
@@ -98,18 +98,29 @@ type memPage struct {
 	maxLocal, minLocal int
 }
 
-// page is btreePageFromDbPage: the memPage of page pgno, holding data.
+// page is btreePageFromDbPage: the memPage of page pgno, which is
+// referenced and holds data.
 func (b *bt) page(pgno uint32, data []byte) *memPage {
-	pg := b.pages[pgno]
+	pg, _ := b.p.Extra(pgno).(*memPage)
 	if pg == nil {
-		pg = &memPage{bt: b, pgno: pgno}
+		pg = &memPage{pgno: pgno}
 		if pgno == 1 {
 			pg.hdrOffset = 100
 		}
-		b.pages[pgno] = pg
+		b.p.SetExtra(pgno, pg)
 	}
-	pg.data = data
+	pg.bt, pg.data = b, data
 	return pg
+}
+
+// Reinit is pageReinit: a rollback has put back the page's content.
+func (pg *memPage) Reinit(shared bool) {
+	if pg.isInit {
+		pg.isInit = false
+		if shared {
+			_ = pg.init()
+		}
+	}
 }
 
 // getPage is btreeGetPage (without PAGER_GET_NOCONTENT): the page with a
@@ -138,10 +149,10 @@ func (b *bt) lookup(pgno uint32) *memPage {
 	return b.page(pgno, d)
 }
 
-// getAndInitPage is getAndInitPage without a cursor.
+// getAndInitPage is getAndInitPage. The page may be an index page.
 func (b *bt) getAndInitPage(pgno uint32) (*memPage, error) {
-	if pgno > b.p.PageCount() {
-		return nil, corruptf("page %d past the end of the file", pgno)
+	if pgno == 0 || pgno > b.p.PageCount() {
+		return nil, corruptf("page %d of %d", pgno, b.p.PageCount())
 	}
 	pg, err := b.getPage(pgno)
 	if err != nil {
@@ -154,6 +165,16 @@ func (b *bt) getAndInitPage(pgno uint32) (*memPage, error) {
 		}
 	}
 	return pg, nil
+}
+
+// getTablePage is getAndInitPage for a write, which refuses index pages.
+func (b *bt) getTablePage(pgno uint32) (*memPage, error) {
+	pg, err := b.getAndInitPage(pgno)
+	if err == nil && !pg.intKey {
+		b.release(pgno)
+		return nil, errIndexWrite
+	}
+	return pg, err
 }
 
 // pathPage is the memPage of a page on the writing cursor's path, which
@@ -195,7 +216,8 @@ func (pg *memPage) write() error {
 	return nil
 }
 
-// decodeFlags is decodeFlags for table pages. Index pages are refused.
+// decodeFlags is decodeFlags. The cell sizes are only those of tables: the
+// cells of index pages are not read.
 func (pg *memPage) decodeFlags(flagByte byte) error {
 	b := pg.bt
 	switch flagByte {
@@ -207,8 +229,12 @@ func (pg *memPage) decodeFlags(flagByte byte) error {
 		pg.leaf, pg.childPtrSize = false, 4
 		pg.intKeyLeaf, pg.intKey = false, true
 		pg.maxLocal, pg.minLocal = b.maxLeaf, b.minLeaf
-	case ptfZeroData | ptfLeaf, ptfZeroData:
-		return errIndexWrite
+	case ptfZeroData | ptfLeaf:
+		pg.leaf, pg.childPtrSize = true, 0
+		pg.intKeyLeaf, pg.intKey = false, false
+	case ptfZeroData:
+		pg.leaf, pg.childPtrSize = false, 4
+		pg.intKeyLeaf, pg.intKey = false, false
 	default:
 		return corruptf("page %d has type %#x", pg.pgno, flagByte)
 	}
@@ -391,6 +417,9 @@ func (pg *memPage) computeFreeSpace() error {
 			}
 			next := get2(d[pc:])
 			size := get2(d[pc+2:])
+			if size < 4 {
+				return corruptf("page %d: freeblock of %d bytes", pg.pgno, size)
+			}
 			nFree += size
 			if next <= pc+size+3 {
 				if next != 0 {
@@ -1074,10 +1103,7 @@ func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 	}
 	if pg.nOverflow == 0 {
 		// The cursor stays on the new row.
-		f, err := c.frameAt(pg.pgno)
-		if err != nil {
-			return err
-		}
+		f := pg.frame()
 		f.idx = idx
 		*leaf = f
 		c.eof = false
@@ -1085,6 +1111,9 @@ func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 	}
 	c.validNKey, c.validOvfl = false, false
 	held, err := b.balance(pages, idxs)
+	// The page keeps its memPage even if the balance failed, and a page
+	// that was not written is not initialized again by the rollback.
+	held[len(held)-1].nOverflow = 0
 	c.adopt(held)
 	if err != nil {
 		return err
@@ -1095,7 +1124,6 @@ func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 		c.releaseAll()
 		c.requireSeek = true
 		c.savedKey = rowid
-		c.skipNext = 0
 	}
 	return nil
 }
@@ -1122,12 +1150,7 @@ func (c *Cursor) adopt(pages []*memPage) {
 	old := c.stack
 	c.stack = make([]frame, 0, len(pages))
 	for i, pg := range pages {
-		f, err := c.frameAt(pg.pgno)
-		if err != nil {
-			// A page balance left corrupt: keep the reference on a frame
-			// that only names the page.
-			f = frame{pgno: pg.pgno, page: pg.data}
-		}
+		f := pg.frame()
 		if i < len(old) && old[i].pgno == pg.pgno {
 			f.idx = old[i].idx
 		}
@@ -1169,17 +1192,15 @@ func (b *bt) overwriteCell(pg *memPage, off int, info cellInfo, payload []byte) 
 	ovflPgno := get4(pg.data[p+iOffset:])
 	ovflPageSize := b.usable - 4
 	for iOffset < len(payload) {
-		if ovflPgno < 2 || ovflPgno > b.p.PageCount() {
-			return corruptf("overflow page %d", ovflPgno)
-		}
+		// Unlike clearCell, sqlite3 does not check the number here: a page
+		// past the end of the database is written, and the file grows.
 		ovfl, err := b.getPage(ovflPgno)
 		if err != nil {
 			return err
 		}
-		// The page must have no other reference. sqlite3 also refuses a
-		// page initialized as a B-tree page (isInit), which this package
-		// does not track (issue #30).
-		if b.refs(ovflPgno) != 1 {
+		// The page must have no other reference, and not have been read
+		// as a B-tree page since it came into the page cache.
+		if b.refs(ovflPgno) != 1 || ovfl.isInit {
 			b.release(ovflPgno)
 			return corruptf("overflow page %d is in use", ovflPgno)
 		}

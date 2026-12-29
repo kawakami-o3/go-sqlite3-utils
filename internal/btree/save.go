@@ -51,7 +51,7 @@ func (c *Cursor) save() error {
 	if err != nil {
 		return err
 	}
-	c.savedKey, c.skipNext = k, skip
+	c.savedKey, c.oldSkip = k, skip
 	c.releaseAll()
 	c.eof, c.requireSeek = true, true
 	return nil
@@ -74,21 +74,14 @@ func (c *Cursor) Restore() (bool, error) {
 		return c.skipNext == 0 && !c.eof, nil
 	}
 	c.requireSeek = false
-	skip := c.skipNext
-	if err := c.moveTo(c.savedKey); err != nil {
+	cmp, err := c.moveTo(c.savedKey)
+	if err != nil {
 		return false, err
 	}
-	leaf := &c.stack[len(c.stack)-1]
-	if leaf.idx < leaf.nCells {
-		k, err := leaf.key(leaf.idx)
-		if err != nil {
-			return false, err
-		}
-		if k == c.savedKey {
-			c.skipNext = skip
-			return skip == 0, nil
-		}
+	if cmp == 0 {
+		c.skipNext = c.oldSkip
+		return c.skipNext == 0, nil
 	}
-	c.skipNext = 1
+	c.skipNext, c.oldSkip = 1, cmp
 	return false, nil
 }

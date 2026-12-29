@@ -36,6 +36,16 @@ type cellArray struct {
 	szCell []int
 }
 
+// size is cachedCellSize: the size of cell i, computed when it is first
+// needed. On a corrupt page, where editPage may write over a cell it keeps,
+// the size depends on when that is.
+func (b *cellArray) size(i int) int {
+	if b.szCell[i] == 0 {
+		b.szCell[i] = b.pRef.cellSize(b.apCell[i].bytes())
+	}
+	return b.szCell[i]
+}
+
 // pageSizeOK is the check sqlite3 makes with apEnd/ixNx: a cell on a page
 // must not run past the end of the page.
 func (b *cellArray) pageSizeOK(i, sz int) bool {
@@ -393,6 +403,7 @@ func editPage(pPg *memPage, iOld, iNew, nNew int, arr *cellArray) error {
 					memmove(aData, pCellptr+2, pCellptr, (nCell-iCell)*2)
 				}
 				nCell++
+				arr.size(iCell + iNew)
 				if !pageInsertArray(pPg, pBegin, &pData, pCellptr, iCell+iNew, 1, arr) {
 					return false
 				}
@@ -413,6 +424,9 @@ func editPage(pPg *memPage, iOld, iNew, nNew int, arr *cellArray) error {
 	// editpage_fail
 	if nNew < 1 {
 		return corruptf("page %d", pPg.pgno)
+	}
+	for i := iNew; i < iNew+nNew; i++ {
+		arr.size(i) // populateCellCache
 	}
 	return rebuildPage(arr, iNew, nNew, pPg)
 }
@@ -481,7 +495,7 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 	}
 	pgno := get4(pParent.data[pRight:])
 	for {
-		pg, err := b.getAndInitPage(pgno)
+		pg, err := b.getTablePage(pgno)
 		if err != nil {
 			return err
 		}
@@ -574,14 +588,6 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			}
 		}
 	}
-	// The sizes sqlite3 computes as it needs them (cachedCellSize). No
-	// cell changes before the pages are edited, so computing them all
-	// now gives the same sizes.
-	for i := range arr.szCell {
-		if arr.szCell[i] == 0 {
-			arr.szCell[i] = arr.pRef.cellSize(arr.apCell[i].bytes())
-		}
-	}
 
 	// Decide how many pages the cells need and which cells go on each:
 	// fill pages from the left, then move cells right while that makes
@@ -606,11 +612,11 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 				szNew[k-1] = 0
 				cntNew[k-1] = arr.nCell
 			}
-			sz := 2 + arr.szCell[cntNew[i]-1]
+			sz := 2 + arr.size(cntNew[i]-1)
 			szNew[i] -= sz
 			if !leafData {
 				if cntNew[i] < arr.nCell {
-					sz = 2 + arr.szCell[cntNew[i]]
+					sz = 2 + arr.size(cntNew[i])
 				} else {
 					sz = 0
 				}
@@ -619,7 +625,7 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			cntNew[i]--
 		}
 		for cntNew[i] < arr.nCell {
-			sz := 2 + arr.szCell[cntNew[i]]
+			sz := 2 + arr.size(cntNew[i])
 			if szNew[i]+sz > usableSpace {
 				break
 			}
@@ -627,7 +633,7 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			cntNew[i]++
 			if !leafData {
 				if cntNew[i] < arr.nCell {
-					sz = 2 + arr.szCell[cntNew[i]]
+					sz = 2 + arr.size(cntNew[i])
 				} else {
 					sz = 0
 				}
@@ -651,8 +657,9 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 		szLeft := szNew[i-1]
 		r := cntNew[i-1] - 1
 		d := r + notLeafData // r + 1 - leafData
+		arr.size(d)
 		for {
-			szR := arr.szCell[r]
+			szR := arr.size(r)
 			szD := arr.szCell[d]
 			extra := 2
 			if i == k-1 {
@@ -730,9 +737,9 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			if err := b.p.Swap(pgnoA, pgnoB); err != nil {
 				return err
 			}
-			// The references move with the pages (sqlite3PagerRekey).
+			// The references and memPages move with the pages
+			// (sqlite3PagerRekey).
 			apNew[i].pgno, apNew[iB].pgno = pgnoB, pgnoA
-			b.pages[pgnoA], b.pages[pgnoB] = apNew[iB], apNew[i]
 		}
 	}
 

@@ -23,6 +23,13 @@ type pcache struct {
 	stat         CacheStats
 }
 
+// Extra is the B-tree layer's object for a cached page (MemPage).
+type Extra interface {
+	// Reinit is xReiniter (pageReinit), called when a rollback has put
+	// back the page's content: shared tells whether the page is in use.
+	Reinit(shared bool)
+}
+
 // CacheStats are the counters of sqlite3PagerCacheStat.
 type CacheStats struct {
 	Hit, Miss, Write, Spill int
@@ -37,6 +44,9 @@ type pgEntry struct {
 	// written, and a rollback leaves the pages it did not journal as they
 	// are. The buffer is not used again for another page.
 	data []byte
+	// extra is what the B-tree layer keeps with the page (PgHdr.pExtra),
+	// nil in a new entry. It moves and goes with the entry.
+	extra Extra
 	// PGHDR_DIRTY (clean otherwise), PGHDR_NEED_SYNC, PGHDR_DONT_WRITE and
 	// PGHDR_WRITEABLE.
 	dirty, needSync, dontWrite, writeable bool
