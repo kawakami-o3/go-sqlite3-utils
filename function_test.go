@@ -20,13 +20,11 @@ func TestFunctionErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Statements refused though sqlite3 reports an error: aggregates are
-	// not coded.
+	// Statements refused though sqlite3 reports an error: the rows of
+	// VALUES are coded without aggregates, and which of two unknown
+	// collations is named depends on the code.
 	refused := map[string]bool{
 		"INSERT INTO t VALUES (count(1) AND (1 IS NULL), 2, 3), (4, 5, 6)": true,
-		"SELECT a FROM t ORDER BY sum(a)":                                  true,
-		"SELECT max(a COLLATE nope) FROM t":                                true,
-		"INSERT INTO t SELECT count(*) FROM t":                             true,
 		"SELECT max(a = 'x' COLLATE n1, b = 'x' COLLATE n2) FROM t":        true,
 	}
 	stmts := []string{
@@ -53,6 +51,7 @@ func TestFunctionErrors(t *testing.T) {
 		"INSERT INTO t VALUES (likelihood(1, 1)), (1, 2)", "INSERT INTO t VALUES (1, 2), (likelihood(1, 1), 2)",
 		"INSERT INTO t VALUES (1, 2), (likelihood(1, 1), zz)", "INSERT INTO t VALUES (likelihood(1, 1), 2), (3, 4)", "INSERT INTO t VALUES (1, 2), (likelihood(1, 1), 2 = 1 COLLATE nope)", "INSERT INTO t VALUES (1), (like(1)), (1, 2)",
 		"SELECT a FROM t WHERE (abs(a) IS NULL) AND zz",
+		"SELECT a FROM t ORDER BY sum(a)", "SELECT max(a COLLATE nope) FROM t", "INSERT INTO t SELECT count(*) FROM t",
 
 		"INSERT INTO t VALUES (count(1), 2), (3, 4)", "INSERT INTO t(zz) VALUES (abs(1)), (1, 2)", "INSERT INTO nosuch VALUES (1 = 'x' COLLATE nope), (abs(1))",
 		"INSERT INTO nosuch VALUES (1 = 'x' COLLATE nope), (random())", "SELECT * FROM short", "SELECT zz FROM short", "SELECT count(*) FROM short",

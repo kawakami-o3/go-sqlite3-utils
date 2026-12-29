@@ -463,6 +463,35 @@ func (c *Cursor) Last() error {
 	}
 }
 
+// Count returns the number of rows (sqlite3BtreeCount): it reads every page
+// of the tree but the overflow pages, and leaves the cursor at the root.
+func (c *Cursor) Count() (int64, error) {
+	if err := c.toRoot(); err != nil {
+		return 0, err
+	}
+	var n int64
+	for {
+		top := &c.stack[len(c.stack)-1]
+		if top.leaf {
+			n += int64(top.nCells)
+			for {
+				if len(c.stack) == 1 {
+					return n, c.toRoot()
+				}
+				c.pop()
+				top = &c.stack[len(c.stack)-1]
+				if top.idx < top.nCells {
+					break
+				}
+			}
+			top.idx++
+		}
+		if err := c.child(top.idx); err != nil {
+			return 0, err
+		}
+	}
+}
+
 // valid is eState == CURSOR_VALID: on a row, not saved or skipping.
 func (c *Cursor) valid() bool {
 	if c.eof || c.requireSeek || c.skipNext != 0 || len(c.stack) == 0 {

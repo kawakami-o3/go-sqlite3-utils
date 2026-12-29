@@ -11,13 +11,16 @@ type Stmt interface{ stmt() }
 // Explain is `EXPLAIN stmt`.
 type Explain struct{ Stmt Stmt }
 
-// Select is `SELECT result-columns [FROM table] [WHERE expr]`.
+// Select is `SELECT result-columns [FROM table] [WHERE expr] [GROUP BY
+// terms] [HAVING expr] [ORDER BY terms] [LIMIT ...]`.
 type Select struct {
 	// Distinct is SELECT DISTINCT (SF_Distinct).
 	Distinct bool
 	Columns  []ResultColumn
 	From     *TableRef // nil without FROM
 	Where    *Expr
+	GroupBy  []*Expr
+	Having   *Expr
 	OrderBy  []OrderTerm
 	// Limit is the OpLimit node of LIMIT (Left) and OFFSET (Right, or
 	// nil), or nil.
@@ -197,6 +200,10 @@ func isSyntaxError(err error) bool {
 const (
 	stkResultColumn = 5
 	stkWhere        = 6
+	// GROUP BY: the first term, the later ones.
+	stkGroupBy1 = 8
+	stkGroupByN = 10
+	stkHaving   = 8
 	// ORDER BY: the first term, the later ones; LIMIT and OFFSET (or the
 	// second expression of LIMIT x, y).
 	stkOrderBy1 = 10
@@ -332,11 +339,34 @@ func (p *parser) selectStmt() (Stmt, error) {
 		}
 		sel.Where = w
 	}
-	t := p.peek()
-	for _, kw := range []string{"GROUP", "HAVING", "WINDOW"} {
-		if t.Keyword(kw) && (kw != "WINDOW" || p.class(p.pos) == kwReserved) {
-			return nil, fmt.Errorf("unsupported: %s", kw)
+	if p.acceptKeyword("GROUP") {
+		if err := p.expectKeyword("BY"); err != nil {
+			return nil, err
 		}
+		for {
+			stk := stkGroupBy1
+			if len(sel.GroupBy) > 0 {
+				stk = stkGroupByN
+			}
+			e, err := p.sub(stk, func() (*Expr, error) { return p.expr(precOr) })
+			if err != nil {
+				return nil, err
+			}
+			sel.GroupBy = append(sel.GroupBy, e)
+			if !p.acceptPunct(",") {
+				break
+			}
+		}
+	}
+	if p.acceptKeyword("HAVING") {
+		e, err := p.sub(stkHaving, func() (*Expr, error) { return p.expr(precOr) })
+		if err != nil {
+			return nil, err
+		}
+		sel.Having = e
+	}
+	if p.peek().Keyword("WINDOW") && p.class(p.pos) == kwReserved {
+		return nil, fmt.Errorf("unsupported: WINDOW")
 	}
 	if p.acceptKeyword("ORDER") {
 		if err := p.expectKeyword("BY"); err != nil {
@@ -403,7 +433,7 @@ func (p *parser) selectStmt() (Stmt, error) {
 		}
 		sel.Limit = p.node(lim, true)
 	}
-	t = p.peek()
+	t := p.peek()
 	for _, kw := range []string{"UNION", "INTERSECT", "EXCEPT"} {
 		if t.Keyword(kw) {
 			return nil, fmt.Errorf("unsupported: %s", kw)

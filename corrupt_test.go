@@ -106,6 +106,7 @@ func TestCorruptRecord(t *testing.T) {
 	queries := []string{
 		"SELECT a FROM t", "SELECT b FROM t", "SELECT rowid, a, b FROM t", "SELECT b, a FROM t",
 		"SELECT b FROM t WHERE a = 1", "SELECT a FROM t WHERE b IS NOT NULL",
+		"SELECT count(*) FROM t", "SELECT max(b), count(*) FROM t", "SELECT a, count(b) FROM t GROUP BY a",
 	}
 	for _, c := range []struct {
 		name    string
@@ -159,7 +160,7 @@ func TestCorruptPages(t *testing.T) {
 		}
 		return b
 	}
-	queries := []string{"SELECT rowid FROM t", "SELECT a FROM t", "SELECT rowid, a FROM t"}
+	queries := []string{"SELECT rowid FROM t", "SELECT a FROM t", "SELECT rowid, a FROM t", "SELECT count(*) FROM t"}
 	for _, c := range []struct {
 		name string
 		data []byte

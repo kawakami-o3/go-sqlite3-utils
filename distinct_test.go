@@ -191,26 +191,13 @@ func TestDistinctErrors(t *testing.T) {
 	})
 	// What is refused, past the errors.
 	for _, q := range []string{
-		"SELECT DISTINCT s FROM dd ORDER BY s",
-		"SELECT DISTINCT s FROM dd ORDER BY 1",
-		"SELECT DISTINCT s FROM dd ORDER BY s DESC",
-		"SELECT DISTINCT s FROM dd ORDER BY s ASC NULLS FIRST",
-		"SELECT DISTINCT s AS z FROM dd ORDER BY z",
-		"SELECT DISTINCT s, k FROM dd ORDER BY 1, 2 DESC",
-		"SELECT DISTINCT s, k FROM dd WHERE s = 'a' ORDER BY s, k",
-		"SELECT DISTINCT 1 ORDER BY 1",
-		"SELECT DISTINCT 1, 2 ORDER BY 1, 2",
+		"SELECT DISTINCT s FROM dd WHERE s = 'a' ORDER BY s, k",
 		"SELECT DISTINCT b FROM ix",
 		"SELECT DISTINCT b COLLATE nocase FROM ix",
 		"SELECT DISTINCT a, b FROM ix ORDER BY c",
 		"SELECT DISTINCT b FROM ux",
 		"SELECT DISTINCT a, b FROM ux",
 		"SELECT DISTINCT s FROM dd WHERE k = 1 ORDER BY k, s",
-		"SELECT DISTINCT s FROM dd WHERE s = 'a' ORDER BY s, k",
-		"SELECT DISTINCT id FROM v ORDER BY id DESC",
-		"SELECT DISTINCT id FROM v ORDER BY rowid",
-		"SELECT count(DISTINCT s) FROM dd",
-		"SELECT DISTINCT s FROM dd GROUP BY s",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {
@@ -220,6 +207,20 @@ func TestDistinctErrors(t *testing.T) {
 	// Indexes that hold no result column do not stop a DISTINCT.
 	diffQueries(t, db, []string{
 		"SELECT DISTINCT a FROM ix",
+		// The GROUP BY sqlite3 makes of a DISTINCT.
+		"SELECT DISTINCT s FROM dd ORDER BY s",
+		"SELECT DISTINCT s FROM dd ORDER BY 1",
+		"SELECT DISTINCT s FROM dd ORDER BY s DESC",
+		"SELECT DISTINCT s FROM dd ORDER BY s ASC NULLS FIRST",
+		"SELECT DISTINCT s AS z FROM dd ORDER BY z",
+		"SELECT DISTINCT s, k FROM dd ORDER BY 1, 2 DESC",
+		"SELECT DISTINCT s, k FROM dd WHERE s = 'a' ORDER BY s, k",
+		"SELECT DISTINCT 1 ORDER BY 1",
+		"SELECT DISTINCT 1, 2 ORDER BY 1, 2",
+		"SELECT DISTINCT id FROM v ORDER BY id DESC",
+		"SELECT DISTINCT id FROM v ORDER BY rowid",
+		"SELECT count(DISTINCT s) FROM dd",
+		"SELECT DISTINCT s FROM dd GROUP BY s",
 		"SELECT DISTINCT a, c FROM ix WHERE rowid > 1",
 		"SELECT DISTINCT a, c FROM ux",
 	})

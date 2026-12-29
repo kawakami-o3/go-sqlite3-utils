@@ -60,11 +60,17 @@ func (c *compiler) settle(coll string, sole bool, prog *vdbe.Program, err error)
 	if err != nil && sole && err.Error() == "no such collation sequence: "+coll {
 		return nil, err
 	}
+	// How an aggregate is misused does not depend on the plan; an unknown
+	// collation may replace the error.
+	if err != nil && coll == "" && (strings.HasPrefix(err.Error(), "misuse of aggregate: ") || err == errDistinctArgs) {
+		return nil, err
+	}
 	return nil, refusal
 }
 
 // soleUnknownCollation returns the name of the one unknown collation that
-// stmt names, as written, and whether there is exactly one such name. The
+// stmt names, as written, and whether there is exactly one such name (with
+// several, one of them; with none, ""). The
 // names are taken from the statement as parsed, before coding rewrites it
 // (constant propagation, ORDER BY aliases), and from all of it, since
 // sqlite3 may look up a collation this package's plan does not. The walk
@@ -72,11 +78,8 @@ func (c *compiler) settle(coll string, sole bool, prog *vdbe.Program, err error)
 func soleUnknownCollation(stmt any) (string, bool) {
 	names := map[string]bool{}
 	unknownCollations(reflect.ValueOf(stmt), names)
-	if len(names) != 1 {
-		return "", false
-	}
 	for n := range names {
-		return n, true
+		return n, len(names) == 1
 	}
 	return "", false
 }

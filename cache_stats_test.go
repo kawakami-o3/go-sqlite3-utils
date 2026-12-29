@@ -48,7 +48,9 @@ func TestCacheStats(t *testing.T) {
 		"DELETE FROM t WHERE a % 3 = 0",
 		"SELECT b FROM t WHERE a = 4",
 		"SELECT a FROM t",
+		"SELECT count(*) FROM t",
 		"DELETE FROM t",
+		"SELECT count(*) FROM t",
 		"INSERT INTO t VALUES(NULL, 'again')",
 	}
 	cases := []cacheStatsCase{
@@ -61,6 +63,9 @@ func TestCacheStats(t *testing.T) {
 			"SELECT a FROM t WHERE rowid >= 150 AND rowid < 160",
 			"SELECT a FROM t WHERE rowid IN (3, 4, 5, 190)",
 			"SELECT a FROM t ORDER BY rowid DESC",
+			"SELECT count(*) FROM t",
+			"SELECT count(*), max(a) FROM t",
+			"SELECT max(rowid) FROM t",
 		}},
 		// Rows with overflow pages: a column before the overflow part, one
 		// in it, the same row read twice (aOverflow), and fields longer
@@ -72,6 +77,8 @@ func TestCacheStats(t *testing.T) {
 			"SELECT a, b FROM t WHERE a < 10",
 			"SELECT b, b FROM t WHERE a = 2",
 			"SELECT b FROM t WHERE a = 2",
+			"SELECT count(*) FROM t",
+			"SELECT min(b) FROM t",
 			// Read while pages are changed: through the page cache.
 			"CREATE TABLE u(x, y)",
 			"INSERT INTO u SELECT b, b FROM t WHERE a < 20",

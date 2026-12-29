@@ -21,6 +21,8 @@ type distinctCtx struct {
 	cursor int // tabTnct
 	addr   int // addrTnct: the OpenEphemeral
 	kind   int // eTnctType
+	// regPrev holds the previous row (distinctOrdered).
+	regPrev int
 }
 
 // sameAsOrderBy reports the condition of tag-select-0500, under which
@@ -41,41 +43,56 @@ func sameAsOrderBy(cols []parse.ResultColumn, terms []orderTerm) bool {
 	return true
 }
 
-// codeDistinct is codeDistinct followed by fixDistinctOpenEph: the code
-// that jumps to repeat when the n result registers from reg hold a row
-// already seen, and the matching change to the DISTINCT index's
-// OpenEphemeral.
-func (c *compiler) codeDistinct(d *distinctCtx, repeat int, cols []parse.ResultColumn, reg int) {
+// codeDistinct is codeDistinct: the code that jumps to repeat when the
+// registers from reg, of the values of cols, hold a row already seen.
+func (c *compiler) codeDistinct(d *distinctCtx, repeat int, cols []*parse.Expr, reg int) {
 	n := len(cols)
 	switch d.kind {
 	case distinctOrdered:
 		// Compare with the previous row, NULLs equal.
 		regPrev := c.nMem + 1
+		d.regPrev = regPrev
 		c.nMem += n
 		jump := c.addr() + n
-		for i, rc := range cols {
+		for i, e := range cols {
 			op := vdbe.Op{Opcode: vdbe.OpNe, P1: reg + i, P2: jump, P3: regPrev + i, P5: vdbe.NullEq}
 			if i == n-1 {
 				op.Opcode, op.P2 = vdbe.OpEq, repeat
 			}
-			if k := c.collSeq(rc.Expr); k.name != "" {
+			if k := c.collSeq(e); k.name != "" {
 				op.P4, _ = lookupCollation(k.name)
 			}
 			c.emit(op)
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: reg, P2: regPrev, P3: n - 1})
-		// The index is not needed; the previous row starts as a NULL
-		// marked MEM_Cleared, so that even an all-NULL first row differs.
-		op := &c.ops[d.addr]
-		op.Opcode, op.P1, op.P2 = vdbe.OpNull, 1, regPrev
 	case distinctUnique:
-		// sqlite3VdbeChangeToNoop keeps P1 to P3.
-		op := &c.ops[d.addr]
-		op.Opcode, op.P4, op.P5 = vdbe.OpNoop, nil, 0
 	default:
 		r := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpFound, P1: d.cursor, P2: repeat, P3: reg, P4: n})
 		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: reg, P2: n, P3: r})
 		c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: d.cursor, P2: r, P3: reg, P4: n})
 	}
+}
+
+// fixDistinct is fixDistinctOpenEph: the change to the OpenEphemeral of
+// the DISTINCT index that goes with codeDistinct.
+func (c *compiler) fixDistinct(d *distinctCtx) {
+	if c.err != nil {
+		return
+	}
+	op := &c.ops[d.addr]
+	switch d.kind {
+	case distinctOrdered:
+		// The index is not needed; the previous row starts as a NULL
+		// marked MEM_Cleared, so that even an all-NULL first row differs.
+		op.Opcode, op.P1, op.P2 = vdbe.OpNull, 1, d.regPrev
+	case distinctUnique:
+		c.toNoop(d.addr)
+	}
+}
+
+// toNoop is sqlite3VdbeChangeToNoop, which keeps P1 to P3.
+func (c *compiler) toNoop(addr int) {
+	op := &c.ops[addr]
+	op.Opcode, op.P4, op.P5 = vdbe.OpNoop, nil, 0
 }

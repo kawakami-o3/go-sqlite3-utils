@@ -57,12 +57,15 @@ func TestViewWriteErrors(t *testing.T) {
 		"SELECT p, q FROM cols2",
 		"SELECT p, a FROM cols2",
 		"SELECT * FROM few",
+		"SELECT zz FROM t GROUP BY a",
+		"SELECT a, count(*) FROM t GROUP BY a HAVING zz",
+		"SELECT a FROM t HAVING 1",
+		"SELECT a, count(*) FROM t GROUP BY a HAVING a > 1",
 	}
 	// Views of a form this package cannot resolve, broken in a way sqlite3
 	// reports: they are written to as views without errors (issue #16).
 	fallback := []string{
 		"SELECT a FROM t, u",
-		"SELECT zz FROM t GROUP BY a",
 	}
 	views = append(views, fallback...)
 	setup := "CREATE TABLE t(a, b); CREATE VIEW bad AS SELECT * FROM nope; CREATE VIEW good AS SELECT a FROM t;" +
@@ -169,6 +172,9 @@ func TestTriggeredViewErrors(t *testing.T) {
 		{"onshort", "SELECT * FROM short"},
 		{"fn", "SELECT abs(a) AS a, max(a, b) AS b FROM t"},
 		{"agg", "SELECT count(*) AS a, max(b) AS b FROM t"},
+		{"grp", "SELECT count(*) AS a, b FROM t GROUP BY b"},
+		{"grpcoll", "SELECT count(*) AS a, b FROM t GROUP BY b COLLATE nope"},
+		{"grphav", "SELECT count(*) AS a, b FROM t GROUP BY b HAVING a = 'x' COLLATE nope"},
 		{"likely", "SELECT likely(a), unlikely(b COLLATE nocase) COLLATE nocase, likelihood(abs(a), 0.5) FROM t"},
 		{"med", "SELECT median(a) AS a FROM t"},
 		{"fncoll", "SELECT max(1, a = 'x' COLLATE nope) AS a, b FROM t"},
