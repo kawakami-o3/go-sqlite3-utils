@@ -128,6 +128,10 @@ type playbackJournal struct {
 	// (Pager.journalHdr), and whether the cached pages go back too.
 	hdr    int64
 	cached bool
+	// Of a rollback to a savepoint: the pages done, which are not put back
+	// again. The size of the database is then Pager.dbSize.
+	savepoint bool
+	done      map[uint32]bool
 }
 
 // playback is pager_playback of a hot journal, under the exclusive lock,
@@ -190,37 +194,41 @@ func (p *Pager) headerPageSize() (int64, error) {
 // changes the file, so what comes after was not needed.
 func (p *Pager) playbackRecords(j *playbackJournal) error {
 	for {
-		nRec, err := j.header()
-		if err == errJournalEnd {
+		if err := p.playbackSegment(j); err == errJournalEnd {
 			return nil
-		}
-		if err != nil {
+		} else if err != nil {
 			return err
 		}
-		if nRec == 0xffffffff {
-			// Written without syncs: the rest of the journal is records.
-			nRec = uint32((j.size - j.sector) / (j.pageSize + 8))
-		}
-		if nRec == 0 && j.live && j.hdr+j.sector == j.off {
-			// The last header, not synced yet, does not say how many.
-			nRec = uint32((j.size - j.off) / (j.pageSize + 8))
-		}
-		if j.off == j.sector && (!j.live || p.dbmod) {
-			// The first header: the file goes back to its size.
-			if err := p.truncateFile(int64(j.dbSize), j.pageSize); err != nil {
-				return err
-			}
-		}
-		for ; nRec > 0; nRec-- {
-			err := p.playbackPage(j)
-			if err == errJournalEnd {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
+	}
+}
+
+// playbackSegment plays back a header and the records after it. It returns
+// errJournalEnd at the end of the journal.
+func (p *Pager) playbackSegment(j *playbackJournal) error {
+	nRec, err := j.header()
+	if err != nil {
+		return err
+	}
+	if nRec == 0xffffffff {
+		// Written without syncs: the rest of the journal is records.
+		nRec = uint32((j.size - j.sector) / (j.pageSize + 8))
+	}
+	if nRec == 0 && j.live && j.hdr+j.sector == j.off {
+		// The last header, not synced yet, does not say how many.
+		nRec = uint32((j.size - j.off) / (j.pageSize + 8))
+	}
+	if j.off == j.sector && !j.savepoint && (!j.live || p.dbmod) {
+		// The first header: the file goes back to its size.
+		if err := p.truncateFile(int64(j.dbSize), j.pageSize); err != nil {
+			return err
 		}
 	}
+	for ; nRec > 0; nRec-- {
+		if err := p.playbackPage(j); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // header is readJournalHdr: it reads the header at the next sector boundary
@@ -276,13 +284,21 @@ func (p *Pager) playbackPage(j *playbackJournal) error {
 	if pgno == 0 || int64(pgno) == int64(pendingByte)/j.pageSize+1 {
 		return errJournalEnd
 	}
-	if pgno > j.dbSize {
+	dbSize := j.dbSize
+	if j.savepoint {
+		dbSize = p.dbSize
+	}
+	if pgno > dbSize || j.done[pgno] {
 		return nil
 	}
-	if short || sum != pageChecksum(j.cksum, data) {
+	if j.savepoint {
+		// Written in this transaction: not checked.
+		j.done[pgno] = true
+	} else if short || sum != pageChecksum(j.cksum, data) {
 		return errJournalEnd
 	}
 	if !j.live || p.dbmod && j.off <= j.hdr {
+		p.dbFileSize = max(p.dbFileSize, pgno)
 		if _, err := p.f.WriteAt(data, int64(pgno-1)*j.pageSize); err != nil {
 			return writeError(err)
 		}
@@ -291,14 +307,7 @@ func (p *Pager) playbackPage(j *playbackJournal) error {
 		return nil
 	}
 	if e := p.pc.lookup(pgno); e != nil {
-		copy(e.data, data)
-		if e.extra != nil {
-			e.extra.Reinit(e.nRef > 1)
-		}
-		if pgno == 1 {
-			copy(p.dbFileVers[:], data[24:40])
-		}
-		p.pc.release(e)
+		p.restoreCached(e, data)
 	}
 	return nil
 }

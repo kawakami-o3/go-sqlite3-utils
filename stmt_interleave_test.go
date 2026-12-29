@@ -1,15 +1,19 @@
 package sqlite3utils_test
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	sqlite "github.com/kawakami-o3/go-sqlite3-utils"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vfs"
 )
 
 // The tests here step statements interleaved on one connection, one of
@@ -17,42 +21,64 @@ import (
 // (scripts/steps.c) and with this package, and compare the output and
 // the files.
 
-// goSteps runs a sqlite3-steps script on this package and returns the
-// output in the same form.
-func goSteps(t *testing.T, path, script string) string {
-	t.Helper()
-	conn, err := sqlite.Open(path)
-	if err != nil {
-		t.Fatal(err)
+// stepper runs lines of a sqlite3-steps script and returns the output.
+type stepper interface {
+	run(script []string) string
+}
+
+// goStepper is sqlite3-steps on this package.
+type goStepper struct {
+	t     *testing.T
+	conn  *sqlite.Conn
+	stmts [16]struct {
+		name string
+		s    *sqlite.Stmt
 	}
-	defer conn.Close()
-	stmts := map[string]*sqlite.Stmt{}
+}
+
+func (g *goStepper) lookup(name string) int {
+	for i, e := range g.stmts {
+		if e.s != nil && e.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (g *goStepper) run(script []string) string {
+	g.t.Helper()
 	var out strings.Builder
-	for _, line := range strings.Split(script, "\n") {
+	for _, line := range script {
 		cmd, arg, _ := strings.Cut(line, " ")
 		if cmd == "exec" {
-			if err := conn.Exec(arg); err != nil {
+			if err := g.conn.Exec(arg); err != nil {
 				fmt.Fprintf(&out, "exec error: %v\n", err)
 			}
 			continue
 		}
 		name, sql, _ := strings.Cut(arg, " ")
-		if cmd != "prepare" && cmd != "" && stmts[name] == nil {
+		at := g.lookup(name)
+		if cmd != "prepare" && cmd != "" && at < 0 {
 			fmt.Fprintf(&out, "%s not prepared\n", name)
 			continue
 		}
 		switch cmd {
 		case "":
 		case "prepare":
-			s, err := conn.Prepare(sql)
+			s, err := g.conn.Prepare(sql)
 			if err != nil {
 				fmt.Fprintf(&out, "%s error: %v\n", name, err)
 				continue
 			}
-			stmts[name] = s
+			for i := range g.stmts {
+				if e := &g.stmts[i]; e.s == nil {
+					e.name, e.s = name, s
+					break
+				}
+			}
 			fmt.Fprintf(&out, "%s prepared\n", name)
 		case "step":
-			s := stmts[name]
+			s := g.stmts[at].s
 			ok, err := s.Step()
 			switch {
 			case err != nil:
@@ -62,27 +88,89 @@ func goSteps(t *testing.T, path, script string) string {
 			default:
 				vals := make([]string, s.ColumnCount())
 				for i := range vals {
-					vals[i] = stepsValue(t, s.Column(i))
+					vals[i] = stepsValue(g.t, s.Column(i))
 				}
 				fmt.Fprintf(&out, "%s row: %s\n", name, strings.Join(vals, "|"))
 			}
 		case "reset":
-			if err := stmts[name].Reset(); err != nil {
+			if err := g.stmts[at].s.Reset(); err != nil {
 				fmt.Fprintf(&out, "%s reset error: %v\n", name, err)
 			} else {
 				fmt.Fprintf(&out, "%s reset\n", name)
 			}
 		case "finalize":
-			stmts[name].Close()
-			delete(stmts, name)
+			g.stmts[at].s.Close()
+			g.stmts[at].s = nil
 		default:
-			t.Fatalf("unknown command %q", line)
+			g.t.Fatalf("unknown command %q", line)
 		}
 	}
-	for _, s := range stmts {
-		s.Close()
-	}
 	return out.String()
+}
+
+// goSteps runs a script on the database at path, with a page cache of cache
+// pages (0 for the default).
+func goSteps(t *testing.T, path, script string, cache int) string {
+	t.Helper()
+	conn, err := sqlite.OpenVFS(vfs.OS, path, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	g := &goStepper{t: t, conn: conn}
+	out := g.run(strings.Split(script, "\n"))
+	for _, e := range g.stmts {
+		if e.s != nil {
+			e.s.Close()
+		}
+	}
+	return out
+}
+
+// cliStepper is a running sqlite3-steps.
+type cliStepper struct {
+	t   *testing.T
+	in  io.WriteCloser
+	out *bufio.Reader
+}
+
+func startSteps(t *testing.T, db string) *cliStepper {
+	t.Helper()
+	cmd := exec.Command(sqlitecli.StepsBin(t), db)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		_ = cmd.Wait()
+	})
+	return &cliStepper{t, in, bufio.NewReader(out)}
+}
+
+func (s *cliStepper) run(script []string) string {
+	s.t.Helper()
+	// A syntax error marks the end of the output.
+	const end = "end error: near \"END_\": syntax error\n"
+	fmt.Fprintf(s.in, "%s\nprepare end END_\n", strings.Join(script, "\n"))
+	var b strings.Builder
+	for {
+		line, err := s.out.ReadString('\n')
+		if err != nil {
+			s.t.Fatalf("sqlite3-steps: %v after %q", err, b.String())
+		}
+		if line == end {
+			return b.String()
+		}
+		b.WriteString(line)
+	}
 }
 
 // stepsValue formats v as sqlite3-steps does.
@@ -111,19 +199,29 @@ type interleaveCase struct {
 
 func runInterleave(t *testing.T, c interleaveCase) {
 	t.Helper()
+	runInterleaveIn(t, c, 0)
+}
+
+// runInterleaveIn is runInterleave with page caches of cache pages.
+func runInterleaveIn(t *testing.T, c interleaveCase, cache int) {
+	t.Helper()
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "go.db"), filepath.Join(dir, "sqlite.db")
 	sqlitecli.Run(t, b, c.setup)
 	data, err := os.ReadFile(b)
-	if err != nil {
+	if err != nil && c.setup != "" {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(a, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	script := strings.Join(c.script, "\n") + "\n"
-	want := withoutExplain(sqlitecli.Steps(t, b, script))
-	got := withoutExplain(goSteps(t, a, script))
+	pragma := ""
+	if cache > 0 {
+		pragma = fmt.Sprintf("exec PRAGMA cache_size=%d\n", cache)
+	}
+	want := withoutExplain(sqlitecli.Steps(t, b, pragma+script))
+	got := withoutExplain(goSteps(t, a, script, cache))
 	if got != want {
 		t.Errorf("%s: output differs\nscript:\n%s\ngot:\n%s\nwant:\n%s", c.name, script, got, want)
 	}
@@ -344,32 +442,5 @@ func TestStmtJournalReaders(t *testing.T) {
 			}
 			runInterleave(t, interleaveCase{c.name, setup, append(c.script, "exec UPDATE n SET b = 'x'", "exec UPDATE n SET b = 'yy'")})
 		})
-	}
-}
-
-// TestWriteWhileExplainingRefused: a write while an EXPLAIN of a write is
-// running is refused, and the file is left as it was: the EXPLAIN counts in
-// db->nVdbeWrite, so sqlite3 would not commit the write at its halt until
-// the EXPLAIN ends.
-func TestWriteWhileExplainingRefused(t *testing.T) {
-	t.Parallel()
-	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE u(x);")
-	conn := openConn(t, db)
-	e := mustPrepare(t, conn, "EXPLAIN INSERT INTO u VALUES(2)")
-	defer e.Close()
-	if ok, err := e.Step(); !ok || err != nil {
-		t.Fatalf("EXPLAIN INSERT: Step = %v, %v", ok, err)
-	}
-	before, _ := os.ReadFile(db)
-	if err := conn.Exec("INSERT INTO u VALUES(3)"); !strings.HasPrefix(errString(err), "unsupported: writing while an EXPLAIN of a write") {
-		t.Errorf("INSERT while EXPLAIN INSERT runs: %v", err)
-	}
-	if after, _ := os.ReadFile(db); !bytes.Equal(before, after) {
-		t.Errorf("the file changed under EXPLAIN INSERT")
-	}
-	e.Reset()
-	if err := conn.Exec("INSERT INTO u VALUES(3)"); err != nil {
-		t.Errorf("INSERT after the EXPLAIN is reset: %v", err)
 	}
 }

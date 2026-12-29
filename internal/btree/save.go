@@ -57,6 +57,13 @@ func (c *Cursor) save() error {
 	return nil
 }
 
+// Fault makes every later use of the cursor fail with err (CURSOR_FAULT in
+// sqlite3BtreeTripAllCursors).
+func (c *Cursor) Fault(err error) {
+	c.releaseAll()
+	c.fault, c.eof, c.requireSeek, c.positioned = err, true, true, false
+}
+
 // Moved reports whether the cursor's position was saved, so that it must
 // seek its row again before it is read (sqlite3BtreeCursorHasMoved for a
 // cursor in CURSOR_REQUIRESEEK).
@@ -72,6 +79,9 @@ func (c *Cursor) Moved() bool { return c.requireSeek }
 func (c *Cursor) Restore() (bool, error) {
 	if !c.requireSeek {
 		return c.skipNext == 0 && !c.eof, nil
+	}
+	if c.fault != nil {
+		return false, c.fault
 	}
 	c.requireSeek = false
 	cmp, err := c.moveTo(c.savedKey)

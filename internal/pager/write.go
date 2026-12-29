@@ -32,6 +32,9 @@ func SetPendingByteForTest(v int) (restore func()) {
 // defaultPageSize is the page size of a new database (SQLITE_DEFAULT_PAGE_SIZE).
 const defaultPageSize = 4096
 
+// ReadOnly reports whether the file could only be opened for reading.
+func (p *Pager) ReadOnly() bool { return p.readOnly }
+
 // InWrite reports whether a write transaction is open.
 func (p *Pager) InWrite() bool { return p.writing }
 
@@ -39,8 +42,9 @@ func (p *Pager) InWrite() bool { return p.writing }
 // (BeginRead): it takes the lock that keeps other writers out, and fails
 // with ErrBusy if one is there. It refuses files that need what this
 // package cannot do yet (WAL, autovacuum), and gives an empty database its
-// first page, as sqlite3's newDatabase does.
-func (p *Pager) BeginWrite() error {
+// first page. With exclusive, it also keeps readers out. The lock it got
+// before it fails with ErrBusy stays until EndRead.
+func (p *Pager) BeginWrite(exclusive bool) error {
 	if p.writing {
 		return nil
 	}
@@ -63,6 +67,11 @@ func (p *Pager) BeginWrite() error {
 	if err := p.lockTo(lockReserved); err != nil {
 		return err
 	}
+	if exclusive {
+		if err := p.lockTo(lockExclusive); err != nil {
+			return err
+		}
+	}
 	size, err := fileSize(p.f)
 	if err != nil {
 		_ = p.unlockTo(lockShared)
@@ -81,21 +90,10 @@ func (p *Pager) BeginWrite() error {
 	p.writing = true
 	if p.nPages == 0 {
 		p.pageSize, p.usableSize = defaultPageSize, defaultPageSize
-		p.nPages = 1
-		// newDatabase writes page 1, held since BeginRead.
-		d, err := p.pagerWrite(1)
-		if err != nil {
+		if err := p.newDatabase(); err != nil {
 			_ = p.Rollback()
 			return err
 		}
-		copy(d, magic)
-		binary.BigEndian.PutUint16(d[16:], uint16(p.pageSize))
-		d[18], d[19] = 1, 1
-		d[21], d[22], d[23] = 64, 32, 32
-		// zeroPage: an empty table leaf.
-		d[100] = 0x0d
-		binary.BigEndian.PutUint16(d[105:], uint16(p.usableSize))
-		d[31] = 1
 		return nil
 	}
 	switch {
@@ -125,13 +123,33 @@ func (p *Pager) BeginWrite() error {
 	return err
 }
 
-// OpenSavepoint opens the savepoint of a statement's journal
-// (sqlite3PagerOpenSavepoint), until the write transaction ends. There is
-// no journal to go with it: sqlite3 rolls back to the savepoint only when
-// the statement's failure leaves the transaction open, which takes a BEGIN
-// or another statement that writes. The savepoint shows in the file all
-// the same, as DontWrite does nothing under it.
-func (p *Pager) OpenSavepoint() { p.savepoint = p.writing }
+// newDatabase makes page 1 of a database without pages, an empty table
+// (newDatabase). The transaction holds the page. After a rollback to a
+// savepoint it has the content it had.
+func (p *Pager) newDatabase() error {
+	if p.nPages > 0 {
+		return nil
+	}
+	d, err := p.pagerWrite(1)
+	if err != nil {
+		return err
+	}
+	copy(d, magic)
+	binary.BigEndian.PutUint16(d[16:], uint16(p.pageSize))
+	d[18], d[19], d[20] = 1, 1, 0
+	d[21], d[22], d[23] = 64, 32, 32
+	clear(d[24:100])
+	d[31] = 1
+	// zeroPage: a table leaf.
+	d[100] = 0x0d
+	clear(d[101:108])
+	binary.BigEndian.PutUint16(d[105:], uint16(p.usableSize))
+	if x := p.pc.pages[1].extra; x != nil {
+		x.Reinit(true)
+	}
+	p.nPages = 1
+	return nil
+}
 
 // Writable returns page pgno, which the caller holds, for writing: its
 // buffer in the page cache, changed in place. Changes reach the file at
@@ -190,7 +208,7 @@ func (p *Pager) WritableNoContent(pgno uint32) ([]byte, error) {
 // changed, and nothing at all under a savepoint. Making the page writable
 // again clears the mark.
 func (p *Pager) DontWrite(pgno uint32) {
-	if p.savepoint {
+	if len(p.savepoints) > 0 {
 		return
 	}
 	if e := p.cachebook().pages[pgno]; e != nil && e.dirty {
@@ -230,9 +248,10 @@ func (p *Pager) Swap(a, b uint32) error {
 
 // Commit writes the changed pages to the file, after updating the header as
 // pager_write_changecounter does, and deletes the journal. When no page was
-// made writable it writes nothing. It fails with ErrBusy while another
-// connection reads the file. When it fails, the transaction is still open,
-// for the caller to roll back.
+// made writable it writes nothing, but still fails with ErrBusy while
+// another connection reads the file, as vdbeCommit does. When it fails, the
+// transaction is still open: after ErrBusy it can be committed again, and
+// after another error the caller rolls back.
 func (p *Pager) Commit() error {
 	if !p.writing {
 		return nil
@@ -240,13 +259,16 @@ func (p *Pager) Commit() error {
 	if p.failed != nil {
 		return p.failed
 	}
+	if err := p.lockTo(lockExclusive); err != nil {
+		return err
+	}
 	if p.cachemod {
 		if err := p.commitPages(); err != nil {
 			return err
 		}
 	}
 	// sqlite3PagerCommitPhaseTwo.
-	if err := p.endTransaction(); err != nil {
+	if err := p.endTransaction(true); err != nil {
 		return p.fail(err)
 	}
 	p.saved = p.nPages
@@ -310,10 +332,6 @@ func (p *Pager) commitPages() error {
 	return nil
 }
 
-// Failed reports whether an error of the disk ended the use of the pager
-// (fail): a rollback then does nothing but end the transaction.
-func (p *Pager) Failed() bool { return p.failed != nil }
-
 // Rollback undoes the write transaction as sqlite3 does, playing back the
 // journal (pager_playback). A page taken without its content
 // (GetNoContent) is not in the journal: one written out early stays changed
@@ -332,7 +350,7 @@ func (p *Pager) Rollback() error {
 	case p.cachemod:
 		err = p.fail(p.playbackLive(false))
 	default:
-		err = p.fail(p.endTransaction())
+		err = p.fail(p.endTransaction(false))
 	}
 	p.endRollback()
 	return err
@@ -400,5 +418,7 @@ func (p *Pager) end() {
 	p.inJournal, p.noRecord, p.lost = nil, nil, nil
 	p.cachemod, p.dbmod = false, false
 	p.hasContent = nil
-	p.writing, p.savepoint = false, false
+	p.savepoints = nil
+	p.sub.close()
+	p.writing = false
 }

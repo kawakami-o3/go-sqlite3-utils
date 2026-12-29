@@ -20,7 +20,7 @@ func TestRollbackEmpty(t *testing.T) {
 		if err := p.BeginRead(); err != nil {
 			t.Fatal(err)
 		}
-		if err := p.BeginWrite(); err != nil {
+		if err := p.BeginWrite(false); err != nil {
 			t.Fatal(err)
 		}
 		if err := undo(); err != nil {

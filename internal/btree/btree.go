@@ -122,6 +122,7 @@ type Cursor struct {
 	oldSkip     int8
 	requireSeek bool
 	savedKey    int64
+	fault       error // set by Fault
 	// rootHeld: the stack is empty but the cursor still references its
 	// root, as sqlite3's does at EOF (iPage 0, CURSOR_INVALID). Every page
 	// on the stack holds a reference too (pager.Get).
@@ -220,6 +221,9 @@ func (c *Cursor) releaseAll() {
 // toRoot is moveToRoot: a cursor holding its root keeps it, giving back the
 // pages below it from the leaf up; one holding nothing takes the root.
 func (c *Cursor) toRoot() error {
+	if c.fault != nil {
+		return c.fault
+	}
 	c.validNKey, c.validOvfl, c.atLast = false, false, false
 	c.eof = false
 	c.skipNext, c.requireSeek = 0, false

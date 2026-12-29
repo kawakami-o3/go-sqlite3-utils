@@ -31,6 +31,9 @@ var powerSteps = []string{
 	"CREATE TABLE u(a, b)", // takes a page from the freelist
 	"INSERT INTO u SELECT b, a FROM s",
 	"DELETE FROM u",
+	"BEGIN; " + updateAll + "; SAVEPOINT a; INSERT INTO u SELECT b, a FROM s; SAVEPOINT b; DELETE FROM s WHERE a%2=0; ROLLBACK TO a; " +
+		"DELETE FROM t WHERE a%3=0; COMMIT",
+	"SAVEPOINT a; CREATE TABLE v(a); INSERT INTO t(b) SELECT b FROM s; ROLLBACK TO a; INSERT INTO u SELECT a, b FROM t; RELEASE a",
 	"UPDATE s SET b='z' WHERE a=100001",
 }
 
@@ -267,6 +270,7 @@ func TestDiskErrors(t *testing.T) {
 						if err.Error() != want {
 							t.Errorf("%s: err = %q, want %q", where, err, want)
 						}
+						_ = conn.Exec("ROLLBACK") // of a transaction still open
 						if got := powerRows(conn); got != states[i] {
 							t.Errorf("%s: then reads %.200q", where, got)
 						}

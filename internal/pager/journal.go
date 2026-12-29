@@ -64,6 +64,11 @@ func nextSector(off int64) int64 { return (off + sectorSize - 1) / sectorSize * 
 // records are left zero until the records are synced (syncJournal).
 func (p *Pager) writeJournalHeader() error {
 	j := &p.jrnl
+	for _, s := range p.savepoints {
+		if s.hdrOffset == 0 {
+			s.hdrOffset = j.off
+		}
+	}
 	j.off = nextSector(j.off)
 	j.hdr, j.nRec, j.cksum = j.off, 0, rand.Uint32()
 	h := make([]byte, sectorSize)
@@ -159,9 +164,12 @@ func (p *Pager) writePage(pgno uint32, d []byte) error {
 }
 
 // endTransaction is pager_end_transaction: the journal is deleted, which
-// commits if the file was written, and the lock lowered to SHARED.
-func (p *Pager) endTransaction() error {
+// commits if the file was written, and the lock lowered to SHARED. A commit
+// also cuts off the pages written early and then rolled back to a savepoint.
+func (p *Pager) endTransaction(commit bool) error {
 	var err error
+	p.savepoints = nil
+	p.sub.close()
 	if p.jrnl.f != nil {
 		p.jrnl.f.Close()
 		p.jrnl.f = nil
@@ -172,6 +180,9 @@ func (p *Pager) endTransaction() error {
 	if err == nil && p.pc != nil {
 		p.pc.cleanAll()
 		p.pc.truncate(p.dbSize)
+	}
+	if err == nil && commit && p.dbFileSize > p.dbSize {
+		err = p.truncateFile(int64(p.dbSize), int64(p.pageSize))
 	}
 	if uerr := p.unlockTo(lockShared); err == nil {
 		err = uerr
@@ -210,13 +221,13 @@ func (p *Pager) playbackLive(exact bool) error {
 			return ioError{err}
 		}
 	}
-	return p.endTransaction()
+	return p.endTransaction(false)
 }
 
 // writeError maps the error of a write (unixWrite).
 func writeError(err error) error {
 	if errors.Is(err, syscall.ENOSPC) {
-		return errFull
+		return ErrFull
 	}
 	return ioError{err}
 }
@@ -226,7 +237,7 @@ func writeError(err error) error {
 // transaction is over (PAGER_ERROR). The journal then stays, for the next
 // transaction to roll back.
 func (p *Pager) fail(err error) error {
-	if _, ok := errors.AsType[ioError](err); ok || err == errFull {
+	if IsIOError(err) || err == ErrFull {
 		p.failed = err
 	}
 	return err

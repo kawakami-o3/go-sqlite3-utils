@@ -41,10 +41,12 @@ func sharedFirst() int64  { return int64(pendingByte) + 2 }
 // one out (SQLITE_BUSY). The message matches sqlite3.
 var ErrBusy = errors.New("database is locked")
 
+// ErrFull is SQLITE_FULL. The message matches sqlite3.
+var ErrFull = errors.New("database or disk is full")
+
 var (
 	errPerm     = errors.New("access permission denied")
 	errCantOpen = errors.New("unable to open database file")
-	errFull     = errors.New("database or disk is full")
 	errNoLocks  = errors.New("unsupported: a file or system without open file description locks")
 )
 
@@ -53,6 +55,12 @@ type ioError struct{ err error }
 
 func (e ioError) Error() string { return "disk I/O error" }
 func (e ioError) Unwrap() error { return e.err }
+
+// IsIOError reports whether err is SQLITE_IOERR.
+func IsIOError(err error) bool {
+	_, ok := errors.AsType[ioError](err)
+	return ok
+}
 
 // lockError maps the error of a lock call (sqliteErrorFromPosixError).
 func lockError(err error) error {

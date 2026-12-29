@@ -90,10 +90,15 @@ func (c *compiler) program(nCursors int) *vdbe.Program {
 		switch c.ops[i].Opcode {
 		case vdbe.OpJournalMode: // resolveP2Values
 			prog.Reader, prog.ReadOnly = true, false
+		case vdbe.OpAutoCommit, vdbe.OpSavepoint:
+			prog.Reader = true
 		case vdbe.OpTransaction:
 			prog.Reader = true
 			if c.ops[i].P2 != 0 {
 				prog.ReadOnly = false
+			}
+			if c.ops[i].P5 == 0 {
+				break // of BEGIN
 			}
 			// The comment sqlite3FinishCoding gives it (build.c 219).
 			j := 0
