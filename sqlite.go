@@ -33,8 +33,11 @@ const (
 type Conn struct {
 	pager *pager.Pager
 	// schema is nil until it can be read: the file was locked when the
-	// connection was opened.
+	// connection was opened, or a statement that changed it failed.
 	schema *schema.Schema
+	// schemaRead is whether the statement running read the schema it made
+	// (OP_ParseSchema).
+	schemaRead bool
 	// running is the statements running: added when a statement starts
 	// (sqlite3Step, READY to RUN) and removed when it halts
 	// (sqlite3VdbeHalt: it finished, failed, or was reset or closed while
@@ -52,6 +55,10 @@ func Open(path string) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return open(p)
+}
+
+func open(p *pager.Pager) (*Conn, error) {
 	s, err := schema.Load(p)
 	if err != nil && !errors.Is(err, pager.ErrBusy) {
 		p.Close()
@@ -69,7 +76,9 @@ func (c *Conn) Close() error { return c.pager.Close() }
 // end a transaction left open (vdbe.VM.Close), so it ends here.
 func (c *Conn) halted(s *Stmt) {
 	if s.explain && s.reader && c.running[s] && !s.others().Writer {
-		_ = c.pager.Commit()
+		if c.pager.Commit() != nil {
+			_ = c.pager.Rollback()
+		}
 	}
 	delete(c.running, s)
 	for o := range c.running {
@@ -176,7 +185,10 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return nil
 	}
 	vm := vdbe.New(prog, c.pager)
-	vm.ParseSchema = c.reloadSchema
+	vm.ParseSchema = func() error {
+		c.schemaRead = true
+		return c.reloadSchema()
+	}
 	vm.Others = s.others
 	vm.Peers = c
 	s.reader, s.writer = prog.Reader, !prog.ReadOnly
@@ -271,6 +283,10 @@ type Stmt struct {
 // write is made again, and a query returns its rows from the first. An
 // EXPLAIN never halts (sqlite3VdbeList): past its last row it returns
 // false until it is reset, and it counts as running until then.
+//
+// A statement that finds the file locked as it begins fails with "database
+// is locked" but has not ended: it counts as running until it is stepped
+// again, which tries again, or reset or closed.
 func (s *Stmt) Step() (bool, error) {
 	if s.conn == nil {
 		return false, nil // an empty statement
@@ -290,9 +306,9 @@ func (s *Stmt) Step() (bool, error) {
 		s.state = stateRun
 	}
 	ok, err := s.step()
-	if (!ok || err != nil) && !s.explain {
+	s.err = err
+	if waiting := s.vm != nil && s.vm.Waiting(); (!ok || err != nil) && !s.explain && !waiting {
 		s.state = stateHalt
-		s.err = err
 		s.conn.halted(s)
 	}
 	return ok, err
@@ -367,6 +383,12 @@ func (s *Stmt) step() (bool, error) {
 		}
 		ok, err = s.vm.Step()
 	}
+	if s.conn.schemaRead && err != nil {
+		// sqlite3ResetAllSchemasOfConnection: what was read is undone, and
+		// another program can give its own change the same cookie.
+		s.conn.schema = nil
+	}
+	s.conn.schemaRead = false
 	if ok {
 		s.cur = s.vm.Row()
 	} else {

@@ -352,6 +352,7 @@ type VM struct {
 	cursors []*cursor
 	result  []record.Value
 	done    bool
+	waiting bool            // the last step found the file locked (Waiting)
 	once    map[int]bool    // addresses of OP_Once already passed
 	rowSets map[int]*rowSet // the RowSet objects of registers (OP_RowSetTest)
 	aggs    map[int]any     // the aggregates' states of registers (OP_AggStep)
@@ -448,8 +449,15 @@ func (vm *VM) Row() []record.Value { return vm.result }
 // ErrSchema while other statements are running: sqlite3 then leaves the
 // write transaction it began open, for the statement compiled again. If
 // that fails, the transaction ends when a statement next halts.
+//
+// ErrBusy from the start of a transaction does not end the program: the
+// next Step tries again (Waiting).
 func (vm *VM) Step() (bool, error) {
+	vm.waiting = false
 	row, err := vm.step()
+	if vm.waiting {
+		return false, err
+	}
 	if err != nil {
 		vm.done = true
 		vm.closeCursors()
@@ -458,19 +466,22 @@ func (vm *VM) Step() (bool, error) {
 		}
 		// Where this package stops and sqlite3 goes on, the file is left
 		// as it was; sqlite3's own rollback may leave pages changed.
-		undo := vm.pager.Rollback
-		if strings.HasPrefix(err.Error(), "unsupported:") {
-			undo = vm.pager.Abandon
-		}
+		abandon := strings.HasPrefix(err.Error(), "unsupported:")
 		// sqlite3BtreeRollback with SQLITE_OK saves every cursor, which
 		// then seeks its row again in the content rolled back to.
 		if vm.pager.InWrite() {
-			if serr := btree.SaveAll(vm.peers(), 0, nil); serr != nil {
+			if serr := btree.SaveAll(vm.peers(), 0, nil); serr != nil && !vm.pager.Failed() {
 				err = errors.Join(err, serr)
 			}
 		}
-		if uerr := undo(); uerr != nil {
-			err = errors.Join(err, uerr)
+		if abandon {
+			if uerr := vm.pager.Abandon(); uerr != nil {
+				err = errors.Join(err, uerr)
+			}
+		} else {
+			// If it fails, the statement's own error is the one to report,
+			// and the pager keeps the journal for the next transaction.
+			_ = vm.pager.Rollback()
 		}
 	}
 	return row, err
@@ -482,8 +493,11 @@ func (vm *VM) Step() (bool, error) {
 func (vm *VM) Close() {
 	vm.closeCursors()
 	if !vm.done && vm.pc > 0 && vm.endsTransaction() {
-		_ = vm.pager.Commit()
+		if vm.waiting || vm.pager.Commit() != nil {
+			_ = vm.pager.Rollback()
+		}
 	}
+	vm.waiting = false
 	vm.done = true
 }
 
@@ -503,6 +517,20 @@ func (vm *VM) Reset() {
 		Others:      vm.Others,
 		Peers:       vm.Peers,
 	}
+}
+
+// Waiting reports whether the last Step found the file locked as it began
+// the transaction. The program has not ended then: it counts as running,
+// and the next Step goes on from there.
+func (vm *VM) Waiting() bool { return vm.waiting }
+
+// wait makes OP_Transaction run again at the next Step if err is ErrBusy.
+func (vm *VM) wait(err error) error {
+	if errors.Is(err, pager.ErrBusy) {
+		vm.waiting = true
+		vm.pc--
+	}
+	return err
 }
 
 func (vm *VM) step() (bool, error) {
@@ -529,19 +557,24 @@ func (vm *VM) step() (bool, error) {
 		case OpTransaction:
 			// sqlite3BtreeBeginTrans: lockBtree takes the shared lock and
 			// page 1.
+			reading := vm.pager.InRead()
 			if err := vm.pager.BeginRead(); err != nil {
-				return false, err
+				return false, vm.wait(err)
 			}
 			if op.P2 != 0 {
 				others := vm.others()
 				if others.Writer {
-					// Only an EXPLAIN of a write: a write returns no rows,
-					// so it never stops partway. sqlite3 would leave this
-					// one uncommitted until the EXPLAIN ends.
-					return false, errors.New("unsupported: writing while an EXPLAIN of a write on the connection is running")
+					// Only an EXPLAIN of a write, or a write waiting for a
+					// lock: a write returns no rows, so it never stops
+					// partway. sqlite3 would leave this one uncommitted
+					// until the other ends, and undo it if that fails.
+					return false, errors.New("unsupported: writing while an EXPLAIN of a write, or a write that found the file locked, is running on the connection")
 				}
 				if err := vm.pager.BeginWrite(); err != nil {
-					return false, err
+					if !reading && errors.Is(err, pager.ErrBusy) {
+						vm.pager.EndRead() // unlockBtreeIfUnused
+					}
+					return false, vm.wait(err)
 				}
 				if vm.prog.UsesStmtJournal && others.Reader {
 					vm.pager.OpenSavepoint()

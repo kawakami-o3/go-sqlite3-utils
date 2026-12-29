@@ -1,7 +1,6 @@
 package pager
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 )
@@ -22,7 +21,7 @@ func (p *Pager) cachebook() *pcache {
 		if size == 0 {
 			size = defaultPageSize
 		}
-		p.pc = newPcache(size)
+		p.pc = newPcache(size, p.cacheSize)
 	}
 	return p.pc
 }
@@ -46,8 +45,14 @@ func (p *Pager) get(pgno uint32, noContent bool) ([]byte, error) {
 	if pgno == 0 {
 		return nil, errCorrupt
 	}
+	if p.failed != nil {
+		return nil, p.failed
+	}
 	pc := p.cachebook()
-	e, isNew := pc.fetch(pgno, p.stress)
+	e, isNew, err := pc.fetch(pgno, p.stress)
+	if err != nil {
+		return nil, err
+	}
 	if !isNew && !noContent {
 		pc.stat.Hit++
 		return e.data, nil
@@ -62,8 +67,9 @@ func (p *Pager) get(pgno uint32, noContent bool) ([]byte, error) {
 		size = p.dbSize
 	}
 	if noContent || pgno > size {
-		if noContent && p.writing && pgno <= p.origPages {
+		if noContent && p.writing && pgno <= p.origPages && !p.inJournal[pgno] {
 			p.inJournal[pgno] = true
+			p.noRecord[pgno] = true
 		}
 		if isNew {
 			n := p.pageSize
@@ -160,20 +166,30 @@ func (p *Pager) CacheStats() CacheStats {
 // page's PGHDR_NEED_SYNC. A page marked DontWrite, or past the end of the
 // database, is made clean without being written (pager_write_pagelist): the
 // file keeps what it had. Page 1 is never written here: the transaction
-// holds it (BeginRead).
-func (p *Pager) stress(e *pgEntry) {
+// holds it (BeginRead). It fails with ErrBusy, and the page stays changed,
+// while another connection reads the file.
+func (p *Pager) stress(e *pgEntry) error {
 	pc := p.pc
 	pc.stat.Spill++
 	if e.needSync || !p.dbmod {
-		pc.clearSyncFlags()
-		p.dbmod = true
-		p.syncedTo = len(p.journal)
+		if err := p.syncJournal(true); err != nil {
+			return p.fail(err)
+		}
 	}
 	if !e.dontWrite && e.pgno <= p.dbSize {
-		pc.stat.Write++
-		p.spilled[e.pgno] = bytes.Clone(e.data)
+		if p.noRecord[e.pgno] && p.lost[e.pgno] == nil {
+			d, err := p.FilePage(e.pgno)
+			if err != nil {
+				return p.fail(err)
+			}
+			p.lost[e.pgno] = d
+		}
+		if err := p.writePage(e.pgno, e.data); err != nil {
+			return p.fail(err)
+		}
 	}
 	pc.makeClean(e)
+	return nil
 }
 
 // referenced returns the entry of a page the caller holds.
@@ -195,13 +211,22 @@ func (p *Pager) pagerWrite(pgno uint32) ([]byte, error) {
 	if e.writeable && pgno <= p.dbSize {
 		return e.data, nil
 	}
-	p.cachemod = true
+	if p.failed != nil {
+		return nil, p.failed
+	}
+	if !p.cachemod {
+		if err := p.openJournal(); err != nil {
+			return nil, err
+		}
+	}
 	p.pc.makeDirty(e)
 	if !p.inJournal[pgno] {
 		if pgno <= p.origPages {
-			p.inJournal[pgno] = true
-			p.journal = append(p.journal, journalRecord{pgno, bytes.Clone(e.data)})
 			e.needSync = true
+			if err := p.journalPage(pgno, e.data); err != nil {
+				return nil, err
+			}
+			p.inJournal[pgno] = true
 		} else if !p.dbmod {
 			e.needSync = true
 		}
@@ -242,7 +267,12 @@ func (p *Pager) InRead() bool { return p.page1Held }
 func (p *Pager) EndRead() {
 	if p.page1Held && !p.writing {
 		p.page1Held = false
-		p.Unref(1)
+		if p.failed != nil {
+			// pager_unlock: what is cached is not known to be good.
+			p.pc, p.failed = nil, nil
+		} else {
+			p.Unref(1)
+		}
 		_ = p.unlockTo(lockNone)
 	}
 }

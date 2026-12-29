@@ -239,11 +239,12 @@ func run(t testing.TB, path, sql string, opts ...string) (stdout, stderr string,
 }
 
 // NewDB creates a database file in a fresh temporary directory by running sql,
-// and returns its path. The directory is removed when the test ends.
+// and returns its path. The directory is removed when the test ends. The
+// file is not synced, which does not show in it.
 func NewDB(t testing.TB, sql string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "test.db")
-	Run(t, path, sql)
+	Run(t, path, "PRAGMA synchronous=OFF;\n"+sql)
 	return path
 }
 

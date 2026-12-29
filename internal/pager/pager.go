@@ -1,25 +1,24 @@
 // Package pager reads and writes a database file page by page.
 //
 // Pages are read through a page cache that follows sqlite3's (pcache.go,
-// refs.go). A write transaction changes them there; the pages sqlite3 would
-// write out early, when its cache fills, are kept in memory (Pager.spilled)
-// and reach the file at commit or rollback.
+// refs.go). A write transaction changes them there; they reach the file at
+// commit, or early when the cache fills.
 //
-// Reading takes sqlite3's shared lock (lock.go), and first rolls back the
-// journal of a writer that stopped partway (hot.go). Writing takes no lock
-// beyond that one and makes no journal yet.
+// Reading and writing take sqlite3's locks (lock.go). A write keeps a
+// rollback journal (journal.go), and whoever finds the journal of a writer
+// that stopped partway rolls it back first (hot.go).
 //
 // See https://www.sqlite.org/fileformat2.html#the_database_header.
 package pager
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vfs"
 )
 
 const headerSize = 100
@@ -32,7 +31,8 @@ var ErrNotADatabase = errors.New("file is not a database")
 
 // Pager gives access to the pages of one database file.
 type Pager struct {
-	f *os.File
+	fs vfs.VFS
+	f  vfs.File
 	// path is absolute, without symbolic links: the journal is beside the
 	// file itself (unixFullPathname).
 	path       string
@@ -55,38 +55,35 @@ type Pager struct {
 	// (Pager.dbOrigSize), dbSize the count as sqlite3's pager has it now
 	// (Pager.dbSize): the file's, which can be more than the B-tree's
 	// count nPages, or the last page written.
-	origPages, dbSize uint32
-	// spilled is what the transaction has written to the file in sqlite3
-	// (pagerStress): the content of those pages as of then. The file itself
-	// is written only by Commit and Rollback, so that a statement this
-	// package refuses partway leaves it as it was (Abandon).
-	spilled map[uint32][]byte
+	// dbFileSize is how many the file has now (Pager.dbFileSize), and
+	// origBytes the file's size at the start.
+	origPages, dbSize, dbFileSize uint32
+	origBytes                     int64
+	// noRecord is the pages counted as journaled whose content is not in
+	// the journal (GetNoContent), and lost what the file had in those that
+	// were written out early, for Abandon.
+	noRecord map[uint32]bool
+	lost     map[uint32][]byte
+	// failed is Pager.errCode (fail).
+	failed error
 
 	// pc is the book of sqlite3's page cache, kept for the life of the
 	// connection (refs.go). dbFileVers is bytes 24 to 39 of page 1 as last
 	// read or written; a transaction that finds them changed empties the
 	// cache (pager_reset).
 	pc         *pcache
+	cacheSize  int // in pages, 0 for the default
 	dbFileVers [16]byte
-	// The journal of the write transaction: the pages journaled
-	// (pInJournal, including those taken without content), and the records
-	// in order, of which the first syncedTo are synced (journalHdr).
-	// cachemod is whether a page was made writable (PAGER_WRITER_CACHEMOD
-	// or later), dbmod whether the file has been written since
-	// (PAGER_WRITER_DBMOD).
+	// The journal of the write transaction, and the pages in it
+	// (pInJournal, including those taken without content). cachemod is
+	// whether a page was made writable (PAGER_WRITER_CACHEMOD or later),
+	// dbmod whether the file may be written since (PAGER_WRITER_DBMOD).
+	jrnl            writeJournal
 	inJournal       map[uint32]bool
-	journal         []journalRecord
-	syncedTo        int
 	cachemod, dbmod bool
 	// page1Held is whether page 1 is referenced for the transaction
 	// (BeginRead).
 	page1Held bool
-}
-
-// journalRecord is a page in the journal: its content before the change.
-type journalRecord struct {
-	pgno uint32
-	data []byte
 }
 
 // Open opens the database file at path. The file is opened for reading and
@@ -94,23 +91,38 @@ type journalRecord struct {
 // written it is opened read-only, and writes fail with ErrReadOnly. Nothing
 // is read until a transaction begins (BeginRead).
 func Open(path string) (*Pager, error) {
-	readOnly := false
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	// A file that is missing is created, so the path of a link to it is
+	// known only after.
+	p, err := OpenVFS(vfs.OS, path)
 	if err != nil {
-		if f, err = os.Open(path); err != nil {
+		return nil, err
+	}
+	if path, err = filepath.EvalSymlinks(path); err == nil {
+		p.path, err = filepath.Abs(path)
+	}
+	if err != nil {
+		p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+// OpenVFS is Open through fs, with path as fs has it.
+func OpenVFS(fs vfs.VFS, path string) (*Pager, error) {
+	readOnly := false
+	f, err := fs.Open(path, os.O_RDWR|os.O_CREATE)
+	if err != nil {
+		if f, err = fs.Open(path, os.O_RDONLY); err != nil {
 			return nil, err
 		}
 		readOnly = true
 	}
-	if path, err = filepath.EvalSymlinks(path); err == nil {
-		path, err = filepath.Abs(path)
-	}
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	return &Pager{f: f, path: path, readOnly: readOnly}, nil
+	return &Pager{fs: fs, f: f, path: path, readOnly: readOnly}, nil
 }
+
+// SetCacheSizeForTest makes the page cache hold n pages, as PRAGMA
+// cache_size does. It is called before anything is read.
+func (p *Pager) SetCacheSizeForTest(n int) { p.cacheSize = n }
 
 // header is what the file header says of the pages. It is zero for an empty
 // file, a valid database with no pages.
@@ -121,19 +133,19 @@ type header struct {
 
 // fileSize is unixFileSize: a file of one byte counts as empty, as sqlite3
 // once made an empty database so on some file systems.
-func fileSize(f *os.File) (int64, error) {
-	st, err := f.Stat()
+func fileSize(f vfs.File) (int64, error) {
+	n, err := f.Size()
 	if err != nil {
 		return 0, ioError{err}
 	}
-	if st.Size() == 1 {
+	if n == 1 {
 		return 0, nil
 	}
-	return st.Size(), nil
+	return n, nil
 }
 
 // readHeader reads and checks the file header.
-func readHeader(f *os.File) (header, error) {
+func readHeader(f vfs.File) (header, error) {
 	size, err := fileSize(f)
 	if err != nil {
 		return header{}, err
@@ -144,7 +156,7 @@ func readHeader(f *os.File) (header, error) {
 	// A file shorter than the header reads as zeros after its end
 	// (readDbPage), and is checked as such.
 	var h [headerSize]byte
-	if _, err := f.ReadAt(h[:], 0); err != nil && !errors.Is(err, io.EOF) {
+	if _, err := readFull(f, h[:], 0); err != nil {
 		return header{}, err
 	}
 	if string(h[:16]) != string(magic) {
@@ -204,6 +216,9 @@ func (p *Pager) Page(pgno uint32) ([]byte, error) {
 	if pgno < 1 || pgno > p.nPages {
 		return nil, fmt.Errorf("pager: page %d out of range (1..%d)", pgno, p.nPages)
 	}
+	if p.failed != nil {
+		return nil, p.failed
+	}
 	if p.pc != nil {
 		if e := p.pc.pages[pgno]; e != nil {
 			return e.data, nil
@@ -212,24 +227,24 @@ func (p *Pager) Page(pgno uint32) ([]byte, error) {
 	return p.FilePage(pgno)
 }
 
-// FilePage reads page pgno from the file as sqlite3 would have it now, with
-// the pages written out early in this transaction, past the page cache.
+// FilePage reads page pgno from the file, past the page cache.
 func (p *Pager) FilePage(pgno uint32) ([]byte, error) {
-	if d, ok := p.spilled[pgno]; ok {
-		return bytes.Clone(d), nil
-	}
 	// A page past the end of the file, in part or whole, reads as zeros
 	// there (readDbPage takes SQLITE_IOERR_SHORT_READ as success, the
 	// unix VFS zeroing the rest).
 	buf := make([]byte, p.pageSize)
-	if _, err := p.f.ReadAt(buf, int64(pgno-1)*int64(p.pageSize)); err != nil && !errors.Is(err, io.EOF) {
+	if _, err := readFull(p.f, buf, int64(pgno-1)*int64(p.pageSize)); err != nil {
 		return nil, err
 	}
 	return buf, nil
 }
 
-// Close closes the file, which drops its lock.
-func (p *Pager) Close() error { return p.f.Close() }
+// Close closes the file, which drops its lock. A write transaction still
+// open is rolled back.
+func (p *Pager) Close() error {
+	_ = p.Rollback()
+	return p.f.Close()
+}
 
 // begin takes the shared lock and reads the header (sqlite3PagerSharedLock
 // and lockBtree, but for the reference to page 1). When it fails, there is
@@ -242,9 +257,14 @@ func (p *Pager) begin() error {
 	if err == nil {
 		err = p.refresh()
 	}
-	if err == nil && p.nPages > 0 && exists(p.path+"-wal") {
-		// Its pages are newer than the file's.
-		err = errors.New("unsupported: reading a database with a WAL file")
+	if wal := p.path + "-wal"; err == nil && p.fs.Exists(wal) {
+		if p.nPages > 0 {
+			// Its pages are newer than the file's.
+			err = errors.New("unsupported: reading a database with a WAL file")
+		} else if rerr := p.fs.Remove(wal); rerr != nil {
+			// A leftover (pagerOpenWalIfPresent).
+			err = ioError{rerr}
+		}
 	}
 	if err != nil {
 		_ = p.unlockTo(lockNone)
@@ -266,7 +286,7 @@ func (p *Pager) refresh() error {
 	if p.pc != nil {
 		var v [16]byte
 		if p.nPages > 0 {
-			if _, err := p.f.ReadAt(v[:], 24); err != nil && !errors.Is(err, io.EOF) {
+			if _, err := readFull(p.f, v[:], 24); err != nil {
 				return err
 			}
 		}

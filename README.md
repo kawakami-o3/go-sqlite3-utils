@@ -11,13 +11,15 @@ opens a file it cannot write read-only. What is not implemented yet (views,
 indexes, `WITHOUT ROWID` tables, WAL databases, ...) returns an
 error starting with "unsupported:" and leaves the file unchanged.
 
-Reads take `sqlite3`'s locks, so another program can write the file at the
-same time: a query then returns the rows of a finished transaction or fails
-with "database is locked", and a transaction another program left partway is
-rolled back first. **Writes do not lock the file or keep a journal yet: do not
-write a file that another program may be using.** Locking needs open file
-description locks, which Linux and macOS have; on other systems no file can be
-read.
+Another program can use the file at the same time, through `sqlite3` or this
+package: both take the same locks and keep the same rollback journal. A
+statement that finds the file in use fails with "database is locked" and
+changes nothing; stepping it again tries again. A transaction left partway by
+a crash is rolled back by whoever opens the file next. As with `sqlite3`'s
+defaults, a power failure does not damage the file but may undo the last
+commit, and on macOS the disk's own cache is not flushed. Locking needs open
+file description locks, which Linux and macOS have; on other systems no file
+can be read.
 
 ## Usage
 
