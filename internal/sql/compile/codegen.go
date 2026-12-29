@@ -179,6 +179,14 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 				c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: in, P2: r1 + i})
 			}
 		}
+		if needsCollation(e) {
+			for _, a := range e.List {
+				if c.collSeq(a) != (collation{}) || c.err != nil {
+					break
+				}
+			}
+		}
+		// Any other function is refused (settle).
 		f := vdbe.Like
 		if parse.EqualName(e.Text, "glob") {
 			f = vdbe.Glob

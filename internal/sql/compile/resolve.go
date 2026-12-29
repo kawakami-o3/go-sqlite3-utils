@@ -128,9 +128,11 @@ type resolver struct {
 	c       *compiler
 	inWhere bool
 	noTable bool
-	results []parse.ResultColumn
-	last    error // the last error reported (sqlite3ErrorMsg overwrites)
-	unsup   error // an unsupported construct, which no later error replaces
+	// allowAgg is whether an aggregate function may be called (NC_AllowAgg).
+	allowAgg bool
+	results  []parse.ResultColumn
+	last     error // the last error reported (sqlite3ErrorMsg overwrites)
+	unsup    error // an unsupported construct, which no later error replaces
 }
 
 // resolve is sqlite3ResolveExprNames for one expression.
@@ -196,30 +198,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 		}
 		return nil
 	case parse.OpFunction:
-		n := len(e.List)
-		// sqlite3 names the function as it was written. A wrong number
-		// of arguments is reported, and the arguments are still walked.
-		switch parse.FoldName(e.Text) {
-		case "like":
-			if n != 2 && n != 3 {
-				r.last = fmt.Errorf("wrong number of arguments to function %s()", e.Text)
-			}
-		case "glob":
-			if n != 2 {
-				r.last = fmt.Errorf("wrong number of arguments to function %s()", e.Text)
-			}
-		default:
-			r.unsup = fmt.Errorf("unsupported: function %s", e.Text)
-			r.last = r.unsup
-			return r.last
-		}
-		// sqlite3WalkExprList stops at the first argument that aborts.
-		for _, x := range e.List {
-			if r.walk(x) != nil {
-				break
-			}
-		}
-		return nil
+		return r.function(e)
 	}
 	if r.last != nil {
 		return r.last
@@ -259,6 +238,9 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		if r.results != nil {
 			for _, rc := range r.results {
 				if rc.Alias != "" && parse.EqualName(rc.Alias, e.Column) {
+					if !r.allowAgg && hasAgg(rc.Expr) {
+						return fmt.Errorf("misuse of aliased aggregate %s", rc.Alias)
+					}
 					pos, end := e.Pos, e.End
 					*e = *rc.Expr.Copy()
 					e.Pos, e.End = pos, end

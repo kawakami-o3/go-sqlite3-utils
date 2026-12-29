@@ -538,49 +538,63 @@ func (p *parser) skipParens() error {
 }
 
 // ParseCreateView parses a `CREATE VIEW` statement as stored in
-// sqlite_schema and returns its SELECT. A view with a column list is
-// refused.
-func ParseCreateView(sql string) (*Select, error) {
+// sqlite_schema and returns its column list (nil without one) and SELECT.
+func ParseCreateView(sql string) (names []string, sel *Select, err error) {
 	p, err := newParser(sql)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := p.expectKeyword("CREATE"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !p.acceptKeyword("TEMP") {
 		p.acceptKeyword("TEMPORARY")
 	}
 	if err := p.expectKeyword("VIEW"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.acceptKeyword("IF") {
 		p.acceptKeyword("NOT")
 		p.acceptKeyword("EXISTS")
 	}
 	if _, err := p.qualifiedName(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if p.peek().Is("(") {
-		return nil, unsupportedf("a view with a column list")
+	if p.acceptPunct("(") {
+		for {
+			// COLLATE, ASC and DESC are errors in CREATE VIEW, and let
+			// through in a stored one.
+			n := p.peek()
+			if !p.isNm(p.pos) {
+				return nil, nil, p.syntaxError()
+			}
+			p.pos++
+			names = append(names, n.Text)
+			if p.acceptPunct(")") {
+				break
+			}
+			if !p.acceptPunct(",") {
+				return nil, nil, unsupportedf("a view whose column list has more than names")
+			}
+		}
 	}
 	if err := p.expectKeyword("AS"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !p.peek().Keyword("SELECT") {
-		return nil, unsupportedf("a view that is not a simple SELECT")
+		return nil, nil, unsupportedf("a view that is not a simple SELECT")
 	}
 	s, err := p.selectStmt()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := p.end(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.heightErr != nil {
-		return nil, p.heightErr
+		return nil, nil, p.heightErr
 	}
-	return s.(*Select), nil
+	return names, s.(*Select), nil
 }
 
 // ParseTriggerEvent reads the head of a `CREATE TRIGGER` statement as

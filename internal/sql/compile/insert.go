@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -32,7 +33,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	// A multi-row VALUES is coded as a co-routine while it is parsed
 	// (sqlite3MultiValues), before anything else.
 	var mv struct{ yield, result, fill int }
-	multi := len(ins.Values) > 1
+	multi := len(ins.Values) > 1 || ins.WrongTerms
 	// sqlite3BeginWriteOperation(pParse, pSelect || pTrigger, iDb): a
 	// single-row VALUES is made pList, more rows or a SELECT stay pSelect.
 	c.multiWrite = multi || ins.Select != nil
@@ -69,6 +70,9 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		// sqlite3Insert does nothing after an error in the rows.
 		if c.err != nil {
 			return nil, c.err
+		}
+		if ins.WrongTerms {
+			return nil, parse.ErrValuesTerms
 		}
 	}
 
@@ -131,27 +135,39 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		// sqlite3Select resolves and codes the rows before the value
 		// counts.
 		nColumn = len(ins.Values[0])
-		resolved := true
-		for _, row := range ins.Values {
-			res := &resolver{c: c}
-			for _, e := range row {
+		aggs := map[string]bool{}
+		// resolveSelectStep goes from the last row to the first.
+		for i := len(ins.Values) - 1; i >= 0; i-- {
+			res := &resolver{c: c, allowAgg: true}
+			for _, e := range ins.Values[i] {
 				if err := res.resolve(e); err != nil {
-					if !strings.HasPrefix(err.Error(), "unsupported:") {
-						return nil, err
-					}
-					resolved = false
+					return nil, err
 				}
+				eachAgg(e, func(e *parse.Expr) { aggs[e.Text] = true })
+			}
+			if i+1 < len(ins.Values) && len(ins.Values[i]) != len(ins.Values[i+1]) {
+				return nil, parse.ErrValuesTerms
 			}
 		}
-		if resolved {
-			for _, row := range ins.Values {
-				for _, e := range row {
-					c.codeTarget(e, c.newReg())
-				}
+		if len(aggs) > 0 {
+			// multiSelectValues codes the rows without the aggregates. Of
+			// two errors, the last one coded is reported.
+			names := map[string]bool{}
+			unknownCollations(reflect.ValueOf(ins), names)
+			if len(aggs) > 1 || len(names) > 0 {
+				return nil, c.fnRefusal
 			}
-			if c.err != nil {
-				return nil, c.oneCollationError(ins, unionAllRefusal)
+			for name := range aggs {
+				return nil, fmt.Errorf("misuse of aggregate: %s()", name)
 			}
+		}
+		for _, row := range ins.Values {
+			for _, e := range row {
+				c.codeTarget(e, c.newReg())
+			}
+		}
+		if c.err != nil {
+			return nil, c.oneCollationError(ins, unionAllRefusal)
 		}
 	case multi:
 		yield, regFromSelect = mv.yield, mv.result
@@ -210,12 +226,8 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		return nil, fmt.Errorf("unsupported: INSERT ... SELECT reading the table it inserts into")
 	}
 	if unionAll {
-		for _, row := range ins.Values {
-			for _, e := range row {
-				if f := findFunc(e); f != "" {
-					return nil, fmt.Errorf("unsupported: function %s", f)
-				}
-			}
+		if c.fnRefusal != nil && c.err == nil {
+			return nil, c.fnRefusal
 		}
 		// The factored constants are coded last, with their errors.
 		if err := c.finishCoding(initAddr); err != nil {

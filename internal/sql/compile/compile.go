@@ -4,6 +4,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
@@ -49,6 +50,15 @@ type compiler struct {
 	// the errors sqlite3 reports: one on a table with indexes, coded as
 	// for a table without them, or on a view with triggers; see settle.
 	lateRefusal error
+	// fnRefusal is the refusal of a statement that calls a function this
+	// package cannot run; coding goes on for the errors, see settle.
+	fnRefusal error
+	// selRefusal is the error or refusal of a SELECT that reads a view, once
+	// its names are resolved.
+	selRefusal error
+	// inView is whether the names being resolved are of a view's SELECT
+	// (EP_FromDDL).
+	inView bool
 }
 
 // Select compiles a SELECT. The layout follows sqlite3Select for a simple
@@ -124,6 +134,23 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (cols []pa
 			}
 			return nil, nil, nil, fmt.Errorf("no such table: %s", f.Name)
 		}
+		if t.IsView {
+			// selectExpander: the errors of the view's SELECT come first.
+			// The query is refused once its own names are resolved.
+			v, err := newViewInfo(t, sch, nil)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if v == nil {
+				return nil, nil, nil, t.Unsupported
+			}
+			c.selRefusal = t.Unsupported
+			if n := len(v.tab.Columns); n != v.nSel {
+				// sqlite3Select checks this before it codes anything.
+				c.selRefusal = v.errColumns()
+			}
+			t = v.tab
+		}
 		if t.Unsupported != nil {
 			return nil, nil, nil, t.Unsupported
 		}
@@ -153,7 +180,7 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (cols []pa
 	// sqlite3ResolveExprNames and sqlite3ResolveExprListNames check each
 	// expression's height first (it matters for a CAST, whose height the
 	// parser does not check).
-	res := &resolver{c: c}
+	res := &resolver{c: c, allowAgg: true}
 	for _, rc := range cols {
 		if rc.Expr.Height > maxExprDepth {
 			return nil, nil, nil, errTooDeep
@@ -167,7 +194,7 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (cols []pa
 		if where.Height > maxExprDepth {
 			return nil, nil, nil, errTooDeep
 		}
-		wr := &resolver{c: c, inWhere: true, results: cols}
+		wr := &resolver{c: c, inWhere: true, results: cols, allowAgg: slices.ContainsFunc(cols, func(rc parse.ResultColumn) bool { return hasAgg(rc.Expr) })}
 		if err := wr.resolve(where); err != nil {
 			return nil, nil, nil, err
 		}
@@ -188,6 +215,15 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	cols, where, terms, err := c.resolveSelect(s, sch)
 	if err != nil {
 		return nil, err
+	}
+	if c.selRefusal != nil {
+		return nil, c.selRefusal
+	}
+	// An aggregate query is coded another way, with other errors.
+	isAgg := slices.ContainsFunc(cols, func(rc parse.ResultColumn) bool { return hasAgg(rc.Expr) }) ||
+		slices.ContainsFunc(terms, func(t orderTerm) bool { return hasAgg(t.e) })
+	if isAgg {
+		return nil, c.fnRefusal
 	}
 	if err := c.checkIndexes(cols, where, terms, s.Distinct); err != nil {
 		return nil, err

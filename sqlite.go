@@ -2,6 +2,7 @@ package sqlite3utils
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
@@ -146,6 +147,11 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return errors.New("unsupported statement")
 	}
 	if err != nil {
+		if explain && strings.HasPrefix(err.Error(), "no such function: ") {
+			// The shell is built to accept it in an EXPLAIN
+			// (SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION).
+			return errors.New("unsupported: EXPLAIN with an unknown function")
+		}
 		return err
 	}
 	if explain {

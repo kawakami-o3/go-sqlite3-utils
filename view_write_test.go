@@ -43,20 +43,34 @@ func TestViewWriteErrors(t *testing.T) {
 		"SELECT * FROM viabad",
 		"SELECT a, b FROM t",
 		"SELECT a COLLATE nocoll, b FROM t",
+		"SELECT nofunc(a) FROM t",
+		"SELECT abs(a, b) FROM t",
+		"SELECT abs(a) FROM t",
+		"SELECT count(*) FROM t",
+		"SELECT count(DISTINCT a), b FROM t WHERE count(b)",
+		"SELECT sum(sum(a)) FROM t",
+		"SELECT a FROM t WHERE sum(a)",
+		"SELECT row_number() FROM t",
+		"SELECT load_extension(a) FROM t",
+		"SELECT a -> zz FROM t",
+		"SELECT * FROM cols2",
+		"SELECT p, q FROM cols2",
+		"SELECT p, a FROM cols2",
+		"SELECT * FROM few",
 	}
 	// Views of a form this package cannot resolve, broken in a way sqlite3
 	// reports: they are written to as views without errors (issue #16).
 	fallback := []string{
 		"SELECT a FROM t, u",
-		"SELECT nofunc(a) FROM t",
-		"SELECT abs(a, b) FROM t",
+		"SELECT zz FROM t GROUP BY a",
 	}
 	views = append(views, fallback...)
 	setup := "CREATE TABLE t(a, b); CREATE VIEW bad AS SELECT * FROM nope; CREATE VIEW good AS SELECT a FROM t;" +
 		"CREATE VIEW viabad AS SELECT * FROM bad; CREATE VIEW cols(x) AS SELECT zz FROM t;" +
+		"CREATE VIEW cols2(p, q) AS SELECT a, b FROM t; CREATE VIEW few(p) AS SELECT a, b FROM t;" +
 		"CREATE VIEW tb AS SELECT x FROM t; CREATE TRIGGER tbt INSTEAD OF DELETE ON tb BEGIN SELECT 1; END;" +
 		"CREATE VIEW tg AS SELECT a FROM t; CREATE TRIGGER tgt INSTEAD OF DELETE ON tg BEGIN SELECT 1; END;"
-	names := []string{"cols", "tb"}
+	names := []string{"cols", "cols2", "few", "tb"}
 	// Views with triggers of each kind (issue #43): sqlite3 says a view
 	// cannot be modified unless a trigger fires on the statement.
 	triggered := map[string]string{
@@ -74,7 +88,7 @@ func TestViewWriteErrors(t *testing.T) {
 		}
 		names = append(names, name)
 	}
-	unresolved := map[string]bool{"cols": true}
+	unresolved := map[string]bool{}
 	for i, v := range views {
 		name := fmt.Sprintf("v%d", i)
 		setup += fmt.Sprintf("CREATE VIEW %s AS %s;", name, v)
@@ -149,8 +163,17 @@ func TestTriggeredViewErrors(t *testing.T) {
 		{"collorder2", "SELECT a, b FROM t ORDER BY a COLLATE nope"},
 		{"dist", "SELECT DISTINCT a, b FROM t WHERE a = 'x' COLLATE nope"},
 		{"collunused", "SELECT a, b FROM t WHERE 0 AND a = 'x' COLLATE nope"},
+		{"list(p, P, true)", "SELECT a, b, 1 FROM t"},
+		{"short(p)", "SELECT a, b FROM t"},
+		{"shortc(p)", "SELECT a, b FROM t WHERE a = 'x' COLLATE nope"},
+		{"onshort", "SELECT * FROM short"},
+		{"fn", "SELECT abs(a) AS a, max(a, b) AS b FROM t"},
+		{"agg", "SELECT count(*) AS a, max(b) AS b FROM t"},
+		{"med", "SELECT median(a) AS a FROM t"},
+		{"fncoll", "SELECT max(1, a = 'x' COLLATE nope) AS a, b FROM t"},
 	} {
 		setup += "CREATE VIEW " + v.name + " AS " + v.sel + ";"
+		v.name, _, _ = strings.Cut(v.name, "(")
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 			setup += "CREATE TRIGGER " + v.name + op + " INSTEAD OF " + op + " ON " + v.name + " BEGIN SELECT 1; END;"
 		}
@@ -185,7 +208,16 @@ func TestTriggeredViewErrors(t *testing.T) {
 	for _, col := range []string{"id", `"id:1"`, "rowid", "a", `"a:1"`, `"a:2"`, `"a:3"`, `"b+1"`, "column7", `"true"`, `"'lit'"`, `"false"`, "column9", "b", `"(b)"`, `"b:1"`} {
 		stmts = append(stmts, "UPDATE names SET "+col+" = 1", "INSERT INTO names("+col+") VALUES (1)", "DELETE FROM names WHERE "+col+" = 1")
 	}
-	stmts = append(stmts,
+	for _, col := range []string{"p", `"P:1"`, "column3", "a"} {
+		stmts = append(stmts, "UPDATE list SET "+col+" = 1", "DELETE FROM list WHERE "+col)
+	}
+	refused["DELETE FROM shortc"] = true
+	// The shell does not trust the schema, the library does.
+	refused["UPDATE med SET zz = 1"] = true
+	stmts = append(stmts, "DELETE FROM shortc", "UPDATE med SET zz = 1", "DELETE FROM short", "DELETE FROM short WHERE p", "DELETE FROM short WHERE zz", "UPDATE short SET p = 1",
+		"INSERT INTO short VALUES (1)", "INSERT INTO short VALUES (1, 2)", "DELETE FROM onshort", "UPDATE onshort SET p = 1 WHERE onshort.zz",
+		"DELETE FROM fn", "DELETE FROM fn WHERE nofunc(a)", "DELETE FROM fn WHERE abs(a)", "UPDATE fn SET a = sum(b)", "UPDATE fn SET a = abs(b), b = zz",
+		"DELETE FROM agg WHERE sum(a)", "DELETE FROM agg WHERE a", "DELETE FROM fncoll", "INSERT INTO fn SELECT abs(a) FROM t",
 		`UPDATE many SET "a:4" = 1`, `UPDATE many SET "a:5" = 1`,
 		// The SET list, each expression before its column.
 		"UPDATE v SET a = zz", "UPDATE v SET a = yy, zz = 1", "UPDATE v SET zz = yy", "UPDATE v SET zz = 1, a = yy",

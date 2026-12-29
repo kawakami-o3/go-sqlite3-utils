@@ -693,7 +693,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT a FROM p WHERE (a, b) IN ((1, 2))",
 		"SELECT (SELECT 1)",
 		"SELECT EXISTS (SELECT 1)",
-		"SELECT a FROM p WHERE (abs(a) IS NULL) AND zz",
 		"SELECT abs(1)",
 		"SELECT count(*) FROM p",
 		"SELECT ?",

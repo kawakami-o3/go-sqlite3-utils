@@ -3,6 +3,8 @@ package parse
 import (
 	"errors"
 	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 )
 
 // Insert is `INSERT INTO [schema.]table [(columns)] source`.
@@ -18,12 +20,16 @@ type Insert struct {
 	// the first one without affinity); otherwise it builds a compound
 	// SELECT.
 	ValuesCoroutine bool
+	// WrongTerms is set when the row after Values, of a co-routine, has
+	// another number of terms (ErrValuesTerms). sqlite3 has coded Values by
+	// then, whose errors come first, and parses no further.
+	WrongTerms bool
 }
 
 func (*Insert) stmt() {}
 
-// errValuesTerms is sqlite3SelectWrongNumTermsError for VALUES.
-var errValuesTerms = errors.New("all VALUES must have the same number of terms")
+// ErrValuesTerms is sqlite3SelectWrongNumTermsError for VALUES.
+var ErrValuesTerms = errors.New("all VALUES must have the same number of terms")
 
 // insertStmt parses an INSERT statement.
 func (p *parser) insertStmt() (Stmt, error) {
@@ -123,7 +129,14 @@ func (p *parser) values(ins *Insert) error {
 			if !parseConstant(row, true) || n == 1 && !noAffinity(ins.Values[0]) {
 				ins.ValuesCoroutine = false
 			} else if len(row) != len(ins.Values[0]) {
-				return errValuesTerms
+				// The parser takes the row once it has seen a token that may
+				// follow it.
+				if t := p.peek(); !(t.Is(",") || t.Is(";") || p.pos == len(p.toks)-1 || t.Keyword("ON") || t.Keyword("RETURNING")) {
+					return p.syntaxError()
+				}
+				ins.WrongTerms = true
+				p.pos = len(p.toks) - 1
+				return nil
 			}
 		}
 		ins.Values = append(ins.Values, row)
@@ -134,8 +147,8 @@ func (p *parser) values(ins *Insert) error {
 }
 
 // parseConstant is sqlite3ExprListIsConstant before name resolution: no
-// names but TRUE and FALSE, and no function calls, nor with noIs any IS or
-// IS NOT.
+// names but TRUE and FALSE, no functions but constant ones, nor with noIs
+// any IS or IS NOT.
 func parseConstant(row []*Expr, noIs bool) bool {
 	var ok func(e *Expr) bool
 	ok = func(e *Expr) bool {
@@ -150,20 +163,8 @@ func parseConstant(row []*Expr, noIs bool) bool {
 				return false
 			}
 		case OpFunction:
-			// exprNodeIsConstantFunction: a function with
-			// SQLITE_FUNC_CONSTANT and that number of arguments. Of
-			// those, only like and glob are supported; the others are
-			// refused either way.
-			switch n := len(e.List); FoldName(e.Text) {
-			case "like":
-				if n != 2 && n != 3 {
-					return false
-				}
-			case "glob":
-				if n != 2 {
-					return false
-				}
-			default:
+			// exprNodeIsConstantFunction.
+			if !function.Constant(e.Text, len(e.List)) {
 				return false
 			}
 		}
