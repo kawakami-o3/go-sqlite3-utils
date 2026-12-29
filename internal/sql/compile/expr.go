@@ -3,6 +3,7 @@ package compile
 import (
 	"fmt"
 
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
@@ -89,6 +90,10 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 		return false
 	case parse.OpID, opRegister:
 		return false
+	case parse.OpFunction:
+		if !function.Constant(e.Text, len(e.List)) {
+			return false
+		}
 	}
 	if !exprConst(e.Left, notJoin) || !exprConst(e.Right, notJoin) {
 		return false

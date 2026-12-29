@@ -1,0 +1,102 @@
+package compile
+
+import (
+	"fmt"
+	"strconv"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+)
+
+// function is the TK_FUNCTION case of resolveExprStep. A non-nil result
+// stops the walk: the call is refused at once, as the errors it may make
+// are not known.
+func (r *resolver) function(e *parse.Expr) error {
+	def, ok, exists := function.Find(e.Text, len(e.List))
+	if ok && (def.Kind == function.Shell || def.Kind == function.Unsafe && r.c.inView) {
+		r.unsup = fmt.Errorf("unsupported: function %s", e.Text)
+		r.last = r.unsup
+		return r.last
+	}
+	fail := func(format string) { r.last = fmt.Errorf(format, e.Text) }
+	if ok && parse.EqualName(e.Text, "likelihood") && !isProbability(e.List[1]) {
+		fail("second argument to %s() must be a constant between 0.0 and 1.0")
+	}
+	if ok && def.Kind == function.Direct && r.c.inView {
+		fail("unsafe use of %s()")
+	}
+	agg := ok && (def.Kind == function.Aggregate || def.Kind == function.Unsafe)
+	switch {
+	case ok && def.Kind == function.Window:
+		fail("misuse of window function %s()")
+	case agg && !r.allowAgg:
+		fail("misuse of aggregate function %s()")
+		agg = false
+	case !exists || ok && def.Kind == function.Internal:
+		fail("no such function: %s")
+	case !ok:
+		fail("wrong number of arguments to function %s()")
+	default:
+		if !(parse.EqualName(e.Text, "like") || parse.EqualName(e.Text, "glob")) || e.Flags&parse.FlagDistinct != 0 {
+			r.c.refuseFunction(e.Text)
+		}
+	}
+	allowed := r.allowAgg
+	if agg {
+		// An aggregate may not be an argument of another.
+		e.Flags |= parse.FlagAgg
+		r.allowAgg = false
+	}
+	// sqlite3WalkExprList stops at the first argument that aborts.
+	for _, x := range e.List {
+		if r.walk(x) != nil {
+			break
+		}
+	}
+	r.allowAgg = allowed
+	if r.unsup != nil {
+		return r.unsup
+	}
+	return nil
+}
+
+// isProbability is whether exprProbability takes e: a literal with a
+// decimal point or an exponent, up to 1.0.
+func isProbability(e *parse.Expr) bool {
+	if e.Op != parse.OpFloat {
+		return false
+	}
+	v, err := strconv.ParseFloat(e.Text, 64)
+	return err == nil && v <= 1
+}
+
+// eachAgg calls f with each call of an aggregate in e.
+func eachAgg(e *parse.Expr, f func(*parse.Expr)) {
+	if e == nil {
+		return
+	}
+	if e.Op == parse.OpFunction && e.Flags&parse.FlagAgg != 0 {
+		f(e)
+	}
+	eachAgg(e.Left, f)
+	eachAgg(e.Right, f)
+	for _, x := range e.List {
+		eachAgg(x, f)
+	}
+}
+
+// hasAgg reports sqlite3's EP_Agg: a call of an aggregate in e.
+func hasAgg(e *parse.Expr) bool {
+	found := false
+	eachAgg(e, func(*parse.Expr) { found = true })
+	return found
+}
+
+// needsCollation is SQLITE_FUNC_NEEDCOLL.
+func needsCollation(e *parse.Expr) bool {
+	switch parse.FoldName(e.Text) {
+	case "min", "max", "nullif":
+		return true
+	}
+	return false
+}

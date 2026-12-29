@@ -1,7 +1,9 @@
 package compile
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
@@ -35,17 +37,30 @@ func (c *compiler) refuseAfterErrors(err error) {
 	}
 }
 
+// refuseFunction records the refusal of a statement that calls function
+// name.
+func (c *compiler) refuseFunction(name string) {
+	if c.fnRefusal == nil {
+		c.fnRefusal = fmt.Errorf("unsupported: function %s", name)
+	}
+}
+
 // settle ends the compilation of a statement: with a refusal recorded, it returns the error found while coding if that is the
 // failed lookup of the statement's one unknown collation (coll, when sole
 // is set), and the refusal otherwise.
 func (c *compiler) settle(coll string, sole bool, prog *vdbe.Program, err error) (*vdbe.Program, error) {
-	if c.lateRefusal == nil {
-		return prog, err
+	refusal := c.lateRefusal
+	if refusal == nil {
+		// Errors other than of collations do not depend on how the
+		// functions are coded.
+		if refusal = c.fnRefusal; refusal == nil || err != nil && !strings.HasPrefix(err.Error(), "no such collation sequence: ") {
+			return prog, err
+		}
 	}
 	if err != nil && sole && err.Error() == "no such collation sequence: "+coll {
 		return nil, err
 	}
-	return nil, c.lateRefusal
+	return nil, refusal
 }
 
 // oneCollationError is the error found while coding stmt, c.err, if stmt

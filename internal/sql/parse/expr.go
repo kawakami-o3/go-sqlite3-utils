@@ -3,6 +3,8 @@ package parse
 import (
 	"fmt"
 	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 )
 
 // Op is the kind of an expression node. The names follow sqlite3's TK_*
@@ -60,8 +62,14 @@ const (
 	// is known non-zero / zero (sqlite3's EP_IsTrue / EP_IsFalse).
 	FlagIsTrue = 1 << iota
 	FlagIsFalse
-	// FlagInfixFunc marks a LIKE / GLOB written as an operator.
+	// FlagInfixFunc marks a LIKE / GLOB / -> / ->> written as an operator.
 	FlagInfixFunc
+	// FlagDistinct marks a function call with DISTINCT, FlagStar one with *.
+	FlagDistinct
+	FlagStar
+	// FlagAgg marks a call that name resolution found to be of an
+	// aggregate function (sqlite3's TK_AGG_FUNCTION).
+	FlagAgg
 	// FlagParen marks an expression written inside parentheses.
 	FlagParen
 	// FlagQuoted marks an OpID whose column name was quoted ("x", [x],
@@ -227,6 +235,8 @@ const (
 	// maxExprDepth is SQLITE_MAX_EXPR_DEPTH, checked by
 	// sqlite3ExprCheckHeight.
 	maxExprDepth = 1000
+	// maxFunctionArg is SQLITE_MAX_FUNCTION_ARG.
+	maxFunctionArg = 1000
 	// maxParserStack is SQLITE_MAX_PARSER_DEPTH: the most entries the LALR
 	// parser's stack may hold.
 	maxParserStack = 2500
@@ -301,16 +311,16 @@ func (p *parser) exprUntil(minPrec int, stopAnd bool) (*Expr, error) {
 				return nil, err
 			}
 			p.pos++
-			if op == 0 {
-				return nil, fmt.Errorf("unsupported: %s operator", t.Text)
-			}
 			right, err := p.sub(2, func() (*Expr, error) { return p.expr(prec + 1) })
 			if err != nil {
 				return nil, err
 			}
-			if op == OpAnd {
+			switch op {
+			case OpAnd:
 				left = p.exprAnd(left, right)
-			} else {
+			case OpFunction:
+				left = p.node(&Expr{Op: op, Text: t.Text, List: []*Expr{left, right}, Flags: FlagInfixFunc, Pos: left.Pos, End: right.End}, true)
+			default:
 				left = p.node(&Expr{Op: op, Left: left, Right: right, Pos: left.Pos, End: right.End}, true)
 			}
 			continue
@@ -395,7 +405,7 @@ func binaryOp(t Token) (Op, int) {
 	case "||":
 		return OpConcat, precConcat
 	case "->", "->>":
-		return 0, precConcat
+		return OpFunction, precConcat
 	}
 	return 0, 0
 }
@@ -683,8 +693,7 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 
 // parseConst is sqlite3ExprIsConstant as the parser calls it
 // (exprNodeIsConstant with eCode 1 and pParse): no column or name, and
-// only functions sqlite3 knows as constant, like() and glob(), with
-// constant arguments. An unqualified, unquoted TRUE or FALSE it walks
+// only constant functions, with constant arguments. An unqualified, unquoted TRUE or FALSE it walks
 // over becomes OpTrueFalse in place (sqlite3ExprIdToTrueFalse); the walk
 // is in preorder and stops at the first node that is not constant.
 func parseConst(e *Expr) bool {
@@ -701,16 +710,8 @@ func parseConst(e *Expr) bool {
 					return false
 				}
 			}
-			n := len(e.List)
-			switch FoldName(e.Text) {
-			case "like":
-				if n == 2 || n == 3 {
-					return true
-				}
-			case "glob":
-				if n == 2 {
-					return true
-				}
+			if function.Constant(e.Text, len(e.List)) {
+				return true
 			}
 			ok = false
 			return false
@@ -977,7 +978,7 @@ func (p *parser) columnRef() (*Expr, error) {
 	return e, nil
 }
 
-// function parses idj LP distinct exprlist RP.
+// function parses idj LP distinct exprlist RP or idj LP STAR RP.
 func (p *parser) function() (*Expr, error) {
 	if err := p.need(1); err != nil {
 		return nil, err
@@ -987,12 +988,20 @@ func (p *parser) function() (*Expr, error) {
 		return nil, err
 	}
 	p.pos++
-	name := t.Text
-	if p.peek().Keyword("DISTINCT") || p.peek().Keyword("ALL") || p.peek().Is("*") {
-		return nil, fmt.Errorf("unsupported: function %s", strings.ToLower(name))
-	}
-	if err := p.need(3); err != nil { // idj LP distinct
+	name, flags := t.Text, 0
+	if err := p.need(3); err != nil { // idj LP distinct, idj LP STAR
 		return nil, err
+	}
+	star := p.acceptPunct("*")
+	if star {
+		flags |= FlagStar
+		if !p.peek().Is(")") {
+			return nil, p.syntaxError()
+		}
+	} else if p.acceptKeyword("DISTINCT") {
+		flags |= FlagDistinct
+	} else {
+		p.acceptKeyword("ALL")
 	}
 	var args []*Expr
 	if p.peek().Is(")") {
@@ -1027,14 +1036,21 @@ func (p *parser) function() (*Expr, error) {
 			p.pos++
 		}
 	}
-	if err := p.need(5); err != nil { // idj LP distinct exprlist RP
+	n := 5 // idj LP distinct exprlist RP
+	if star {
+		n = 4
+	}
+	if err := p.need(n); err != nil {
 		return nil, err
 	}
 	p.pos++
+	if len(args) > maxFunctionArg {
+		return nil, fmt.Errorf("too many arguments on function %s", p.sql[t.Pos:t.End])
+	}
 	if p.class(p.pos) == kwReserved && (p.peek().Keyword("FILTER") || p.peek().Keyword("OVER")) {
 		return nil, fmt.Errorf("unsupported: window functions")
 	}
-	return p.node(&Expr{Op: OpFunction, Text: name, List: args, Pos: t.Pos, End: p.prev().End}, true), nil
+	return p.node(&Expr{Op: OpFunction, Text: name, List: args, Flags: flags, Pos: t.Pos, End: p.prev().End}, true), nil
 }
 
 // cast parses CAST LP expr AS typetoken RP.

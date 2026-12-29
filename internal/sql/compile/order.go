@@ -75,7 +75,7 @@ func (c *compiler) resolveOrderBy(items []parse.OrderTerm, cols []parse.ResultCo
 		if t.e.Height > maxExprDepth {
 			return nil, errTooDeep
 		}
-		if err := (&resolver{c: c, results: cols}).resolve(t.e); err != nil {
+		if err := (&resolver{c: c, results: cols, allowAgg: true}).resolve(t.e); err != nil {
 			return nil, err
 		}
 		for j, rc := range cols {

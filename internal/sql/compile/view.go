@@ -44,8 +44,12 @@ func writeView(t *schema.Table, sch *schema.Schema, verb string, changes []strin
 
 // viewInfo is a view whose SELECT this package can resolve.
 type viewInfo struct {
-	tab  *schema.Table // the view as a table: its name and columns
-	sql  string
+	tab *schema.Table // the view as a table: its name and columns
+	sql string
+	// nSel is the number of columns of its SELECT, which is another than
+	// the table's if the view's column list does not match.
+	nSel int
+	list []string  // its column list, or nil
 	from *viewInfo // the view its SELECT reads, or nil
 }
 
@@ -89,6 +93,13 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*vi
 	if c.err != nil {
 		return nil, c.err
 	}
+	v.nSel = len(cols)
+	if v.list != nil {
+		cols = nil
+		for _, n := range v.list {
+			cols = append(cols, parse.ResultColumn{Alias: n})
+		}
+	}
 	names := c.viewColumnNames(cols)
 	if names == nil {
 		return nil, nil
@@ -100,13 +111,20 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*vi
 	return v, nil
 }
 
+// errColumns is the error of reading a view whose column list does not
+// match its SELECT.
+func (v *viewInfo) errColumns() error {
+	return fmt.Errorf("expected %d columns for '%s' but got %d", len(v.tab.Columns), v.tab.Name, v.nSel)
+}
+
 // parse returns a new copy of the view's SELECT, or nil if this package
 // cannot parse it. The tables of a view are in the view's schema.
 func (v *viewInfo) parse() *parse.Select {
-	s, err := parse.ParseCreateView(v.sql)
+	list, s, err := parse.ParseCreateView(v.sql)
 	if err != nil {
 		return nil
 	}
+	v.list = list
 	if s.From != nil && s.From.Schema == "" {
 		s.From.Schema = "main"
 	}
@@ -116,7 +134,7 @@ func (v *viewInfo) parse() *parse.Select {
 // compiler returns a compiler for s, the view's SELECT, with the view it
 // reads, if any, as its FROM table.
 func (v *viewInfo) compiler(s *parse.Select) *compiler {
-	c := &compiler{okConstFactor: true}
+	c := &compiler{okConstFactor: true, inView: true}
 	if v.from != nil {
 		c.tab, c.tabName = v.from.tab, v.from.tab.Name
 		if s.From.Alias != "" {
@@ -198,6 +216,9 @@ func (c *compiler) materializeView(t *schema.Table, where *parse.Expr, sch *sche
 		drops, ordered := hasFalseTerm(where), false
 		for ; v != nil; v = v.from {
 			s := v.parse()
+			if len(v.tab.Columns) != v.nSel && err == nil {
+				err = v.errColumns()
+			}
 			unknownCollations(reflect.ValueOf(s), names)
 			if err == nil && len(names) > 0 {
 				if _, err = v.compiler(s).selectStmt(s, sch); err != nil && (drops || ordered) {
