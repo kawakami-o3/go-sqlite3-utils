@@ -3,6 +3,7 @@ package sqlite3utils_test
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -56,38 +57,61 @@ func TestSmallRollback(t *testing.T) {
 	}
 }
 
-// TestPartialPageFile: a file whose size is not a multiple of the page size
-// is not written, including one whose header counts no pages (not made an
-// empty database over it).
+// TestPartialPageFile writes files whose size is not a multiple of the page
+// size, against sqlite3.
 //
-// The second file is half a page: its page 1 reads as one page, zeros past
-// the end of the file (pagerPagecount, readDbPage), whose cells sqlite3
-// reports as "malformed database schema (?)" and this package as a malformed
-// record (issue #28). Either way the statement fails and the file is kept.
+// The last is half a page: its page 1 reads as one page, zeros past the end
+// of the file (pagerPagecount, readDbPage), whose cells sqlite3 reports as
+// "malformed database schema (?)" and this package as a malformed record
+// (issue #28). Either way the statement fails and the file is kept.
 func TestPartialPageFile(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE t(a); INSERT INTO t VALUES(1);")
-	f, err := os.OpenFile(db, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
+	const setup = "PRAGMA page_size=1024; CREATE TABLE t(a INTEGER PRIMARY KEY, b); " +
+		"WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<60) INSERT INTO t SELECT i, zeroblob(300) FROM c;" + copySetup
+	whole := readFile(t, sqlitecli.NewDB(t, setup))
+	noCount := bytes.Clone(whole)
+	copy(noCount[28:32], []byte{0, 0, 0, 0})
+	for name, data := range map[string][]byte{
+		"a part more":           append(bytes.Clone(whole), make([]byte, 100)...),
+		"a part more, no count": append(bytes.Clone(noCount), make([]byte, 100)...),
+		"pages and a part more": append(bytes.Clone(whole), make([]byte, 3000)...),
+		"a part less":           whole[:len(whole)-100],
+		"a part less, no count": noCount[:len(whole)-100],
+	} {
+		for _, sql := range []string{
+			"INSERT INTO t VALUES(1000, 'new')",
+			"UPDATE t SET b='x' WHERE a=1",
+			growCopy,
+			growDup,
+			"DELETE FROM t WHERE a>5",
+			"DELETE FROM t",
+			"CREATE TABLE u(a)",
+			"UPDATE s SET b='last page' WHERE a=1",
+			"DELETE FROM s WHERE a=1",
+			"INSERT INTO t VALUES(1001, '" + strings.Repeat("x", 5000) + "'), (1, 'dup')",
+		} {
+			ours, theirs := filepath.Join(t.TempDir(), "a.db"), filepath.Join(t.TempDir(), "b.db")
+			writeFile(t, ours, data)
+			writeFile(t, theirs, data)
+			_, want := sqlitecli.RunErr(t, theirs, sql+";")
+			if got := errString(goExec(ours, sql)); got != errNumber.ReplaceAllString(want, "") {
+				t.Errorf("%s: %s: err = %q, sqlite3 %q", name, sql, got, want)
+			}
+			if a, b := readFile(t, ours), readFile(t, theirs); !bytes.Equal(a, b) {
+				t.Errorf("%s: %s: %d bytes, sqlite3 %d; pages that differ: %v", name, sql, len(a), len(b), diffPages(a, b))
+			}
+		}
 	}
-	f.Write(make([]byte, 100))
-	f.Close()
-	expectRefused(t, db, "INSERT INTO t VALUES(2)", "not a multiple of the page size")
 
-	db = sqlitecli.NewDB(t, "PRAGMA page_size=8192; CREATE TABLE t(a); INSERT INTO t VALUES(1);")
-	data, _ := os.ReadFile(db)
-	data = data[:4096]
+	db := sqlitecli.NewDB(t, "PRAGMA page_size=8192; CREATE TABLE t(a); INSERT INTO t VALUES(1);")
+	data := readFile(t, db)[:4096]
 	copy(data[28:32], []byte{0, 0, 0, 0})
-	if err := os.WriteFile(db, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	before, _ := os.ReadFile(db)
+	writeFile(t, db, data)
 	if err := goExec(db, "CREATE TABLE u(a)"); err == nil {
 		t.Errorf("CREATE TABLE u(a) succeeded on half a page")
 	}
-	if after, _ := os.ReadFile(db); !bytes.Equal(before, after) {
+	if !bytes.Equal(readFile(t, db), data) {
 		t.Errorf("the file changed")
 	}
 }

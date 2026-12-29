@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vfs"
 )
 
 // The rollback of a hot journal: one left by a writer that stopped partway
@@ -27,13 +29,6 @@ const (
 // nothing more in it is to be rolled back.
 var errJournalEnd = errors.New("end of journal")
 
-// exists is unixAccess with SQLITE_ACCESS_EXISTS: an empty file does not
-// count.
-func exists(path string) bool {
-	st, err := os.Stat(path)
-	return err == nil && (!st.Mode().IsRegular() || st.Size() > 0)
-}
-
 // recoverHot rolls back the hot journal if there is one. The lock is
 // SHARED before and after.
 func (p *Pager) recoverHot() error {
@@ -50,12 +45,12 @@ func (p *Pager) recoverHot() error {
 		return err
 	}
 	name := p.path + "-journal"
-	if exists(name) {
-		j, err := os.OpenFile(name, os.O_RDWR|openNoFollow, 0)
+	if p.fs.Exists(name) {
+		j, err := p.fs.Open(name, os.O_RDWR|vfs.NoFollow)
 		if err != nil {
 			return errCantOpen
 		}
-		err = p.playback(j)
+		err = p.playback(j, name)
 		j.Close()
 		if err != nil {
 			return err
@@ -70,7 +65,7 @@ func (p *Pager) recoverHot() error {
 // file is a leftover, and deleted.
 func (p *Pager) hasHotJournal() (bool, error) {
 	name := p.path + "-journal"
-	if !exists(name) {
+	if !p.fs.Exists(name) {
 		return false, nil
 	}
 	if live, err := p.reservedElsewhere(); err != nil || live {
@@ -82,12 +77,12 @@ func (p *Pager) hasHotJournal() (bool, error) {
 	}
 	if size == 0 {
 		if p.lockTo(lockReserved) == nil {
-			_ = os.Remove(name)
+			_ = p.fs.Remove(name)
 			return false, p.unlockTo(lockShared)
 		}
 		return false, nil
 	}
-	j, err := os.OpenFile(name, os.O_RDONLY|openNoFollow, 0)
+	j, err := p.fs.Open(name, os.O_RDONLY|vfs.NoFollow)
 	if err != nil {
 		// Its writer may just have deleted it: looked at again under the
 		// exclusive lock.
@@ -103,7 +98,7 @@ func (p *Pager) hasHotJournal() (bool, error) {
 
 // readFull reads b from offset off, and reports whether the file ended
 // first (SQLITE_IOERR_SHORT_READ), leaving zeros.
-func readFull(f *os.File, b []byte, off int64) (short bool, err error) {
+func readFull(f vfs.File, b []byte, off int64) (short bool, err error) {
 	n, err := f.ReadAt(b, off)
 	if n == len(b) {
 		return false, nil
@@ -115,9 +110,10 @@ func readFull(f *os.File, b []byte, off int64) (short bool, err error) {
 	return false, ioError{err}
 }
 
-// hotJournal is a journal being played back.
-type hotJournal struct {
-	f      *os.File
+// playbackJournal is a journal being played back: a hot one, or (live) that of
+// the write transaction under way.
+type playbackJournal struct {
+	f      vfs.File
 	size   int64
 	off    int64 // Pager.journalOff
 	sector int64
@@ -126,12 +122,18 @@ type hotJournal struct {
 	pageSize int64
 	cksum    uint32 // Pager.cksumInit
 	dbSize   uint32
+
+	live bool
+	// Of a live journal: where its records stop being synced
+	// (Pager.journalHdr), and whether the cached pages go back too.
+	hdr    int64
+	cached bool
 }
 
 // playback is pager_playback of a hot journal, under the exclusive lock,
 // with pagerSyncHotJournal before it and pager_end_transaction after: the
 // file is put back, and the journal deleted.
-func (p *Pager) playback(f *os.File) error {
+func (p *Pager) playback(f vfs.File, name string) error {
 	// The writer may not have synced it.
 	if err := f.Sync(); err != nil {
 		return ioError{err}
@@ -140,14 +142,14 @@ func (p *Pager) playback(f *os.File) error {
 	if err != nil {
 		return err
 	}
-	j := &hotJournal{f: f, size: size, sector: 512}
+	j := &playbackJournal{f: f, size: size, sector: 512}
 	super, err := readSuperJournal(f, j.size)
 	if err != nil {
 		return err
 	}
 	// A transaction over several files is committed when its super-journal
 	// is deleted: there is nothing to roll back then.
-	if super == "" || exists(super) {
+	if super == "" || p.fs.Exists(super) {
 		if j.pageSize, err = p.headerPageSize(); err != nil {
 			return err
 		}
@@ -160,7 +162,7 @@ func (p *Pager) playback(f *os.File) error {
 	if err := p.f.Sync(); err != nil {
 		return ioError{err}
 	}
-	if err := os.Remove(f.Name()); err != nil {
+	if err := p.fs.Remove(name); err != nil {
 		return ioError{err}
 	}
 	if super != "" {
@@ -186,7 +188,7 @@ func (p *Pager) headerPageSize() (int64, error) {
 // playbackRecords writes the pages of the journal back to the file, up to
 // the first that is not whole: the writer syncs the journal before it
 // changes the file, so what comes after was not needed.
-func (p *Pager) playbackRecords(j *hotJournal) error {
+func (p *Pager) playbackRecords(j *playbackJournal) error {
 	for {
 		nRec, err := j.header()
 		if err == errJournalEnd {
@@ -199,7 +201,11 @@ func (p *Pager) playbackRecords(j *hotJournal) error {
 			// Written without syncs: the rest of the journal is records.
 			nRec = uint32((j.size - j.sector) / (j.pageSize + 8))
 		}
-		if j.off == j.sector {
+		if nRec == 0 && j.live && j.hdr+j.sector == j.off {
+			// The last header, not synced yet, does not say how many.
+			nRec = uint32((j.size - j.off) / (j.pageSize + 8))
+		}
+		if j.off == j.sector && (!j.live || p.dbmod) {
 			// The first header: the file goes back to its size.
 			if err := p.truncateFile(int64(j.dbSize), j.pageSize); err != nil {
 				return err
@@ -219,7 +225,7 @@ func (p *Pager) playbackRecords(j *hotJournal) error {
 
 // header is readJournalHdr: it reads the header at the next sector boundary
 // and returns the number of records after it.
-func (j *hotJournal) header() (nRec uint32, err error) {
+func (j *playbackJournal) header() (nRec uint32, err error) {
 	first := j.off == 0
 	j.off = (j.off + j.sector - 1) / j.sector * j.sector
 	if j.off+j.sector > j.size {
@@ -229,7 +235,7 @@ func (j *hotJournal) header() (nRec uint32, err error) {
 	if _, err := readFull(j.f, h[:], j.off); err != nil {
 		return 0, err
 	}
-	if !bytes.Equal(h[:8], journalMagic) {
+	if !(j.live && j.off == j.hdr) && !bytes.Equal(h[:8], journalMagic) {
 		return 0, errJournalEnd
 	}
 	nRec = binary.BigEndian.Uint32(h[8:])
@@ -252,8 +258,10 @@ func (j *hotJournal) header() (nRec uint32, err error) {
 	return nRec, nil
 }
 
-// playbackPage is pager_playback_one_page for a hot journal.
-func (p *Pager) playbackPage(j *hotJournal) error {
+// playbackPage is pager_playback_one_page for the main journal. A live
+// journal's page goes back to the file only if it may have been written
+// there, and to the cache.
+func (p *Pager) playbackPage(j *playbackJournal) error {
 	rec := make([]byte, 4+j.pageSize+4)
 	short, err := readFull(j.f, rec, j.off)
 	if err != nil {
@@ -271,15 +279,26 @@ func (p *Pager) playbackPage(j *hotJournal) error {
 	if pgno > j.dbSize {
 		return nil
 	}
-	want := j.cksum
-	for i := j.pageSize - 200; i > 0; i -= 200 { // pager_cksum
-		want += uint32(data[i])
-	}
-	if short || sum != want {
+	if short || sum != pageChecksum(j.cksum, data) {
 		return errJournalEnd
 	}
-	if _, err := p.f.WriteAt(data, int64(pgno-1)*j.pageSize); err != nil {
-		return ioError{err}
+	if !j.live || p.dbmod && j.off <= j.hdr {
+		if _, err := p.f.WriteAt(data, int64(pgno-1)*j.pageSize); err != nil {
+			return writeError(err)
+		}
+	}
+	if !j.cached {
+		return nil
+	}
+	if e := p.pc.lookup(pgno); e != nil {
+		copy(e.data, data)
+		if e.extra != nil {
+			e.extra.Reinit(e.nRef > 1)
+		}
+		if pgno == 1 {
+			copy(p.dbFileVers[:], data[24:40])
+		}
+		p.pc.release(e)
 	}
 	return nil
 }
@@ -295,7 +314,9 @@ func (p *Pager) truncateFile(n, pageSize int64) error {
 	case have > want:
 		err = p.f.Truncate(want)
 	case have+pageSize <= want:
-		_, err = p.f.WriteAt(make([]byte, pageSize), want-pageSize)
+		if _, err = p.f.WriteAt(make([]byte, pageSize), want-pageSize); err != nil {
+			return writeError(err)
+		}
 	}
 	if err != nil {
 		return ioError{err}
@@ -306,7 +327,7 @@ func (p *Pager) truncateFile(n, pageSize int64) error {
 // readSuperJournal returns the name of the super-journal at the end of a
 // journal, or "" (readSuperJournal): the name, its length, its checksum and
 // the magic.
-func readSuperJournal(f *os.File, size int64) (string, error) {
+func readSuperJournal(f vfs.File, size int64) (string, error) {
 	if size < 16 {
 		return "", nil
 	}
@@ -347,9 +368,18 @@ func isSuperName(s string) bool {
 // deleteSuper deletes a super-journal unless another of its journals, which
 // it lists, is still there to be rolled back (pager_delsuper).
 func (p *Pager) deleteSuper(super string) error {
-	list, err := os.ReadFile(super)
+	f, err := p.fs.Open(super, os.O_RDONLY|vfs.NoFollow)
 	if err != nil {
 		return errCantOpen
+	}
+	defer f.Close()
+	n, err := fileSize(f)
+	if err != nil {
+		return err
+	}
+	list := make([]byte, n)
+	if _, err := readFull(f, list, 0); err != nil {
+		return err
 	}
 	seen := false
 	for name := range strings.SplitSeq(strings.TrimSuffix(string(list), "\x00"), "\x00") {
@@ -357,10 +387,10 @@ func (p *Pager) deleteSuper(super string) error {
 			seen = true
 			continue
 		}
-		if !exists(name) {
+		if !p.fs.Exists(name) {
 			continue
 		}
-		child, err := os.OpenFile(name, os.O_RDONLY|openNoFollow, 0)
+		child, err := p.fs.Open(name, os.O_RDONLY|vfs.NoFollow)
 		if err != nil {
 			return errCantOpen
 		}
@@ -380,7 +410,7 @@ func (p *Pager) deleteSuper(super string) error {
 	if !seen {
 		return nil
 	}
-	if err := os.Remove(super); err != nil {
+	if err := p.fs.Remove(super); err != nil {
 		return ioError{err}
 	}
 	return nil

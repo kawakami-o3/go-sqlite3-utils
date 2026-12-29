@@ -65,9 +65,12 @@ const pcacheExtra = 136
 
 // newPcache is a cache for pages of pageSize bytes with the default cache
 // size, SQLITE_DEFAULT_CACHE_SIZE -2000: nMax is 2000 KiB divided by the
-// page size plus pcacheExtra (numberOfCachePages).
-func newPcache(pageSize int) *pcache {
-	nMax := 2000 * 1024 / (pageSize + pcacheExtra)
+// page size plus pcacheExtra (numberOfCachePages). Another nMax than 0
+// is the size in pages.
+func newPcache(pageSize, nMax int) *pcache {
+	if nMax == 0 {
+		nMax = 2000 * 1024 / (pageSize + pcacheExtra)
+	}
 	return &pcache{pages: map[uint32]*pgEntry{}, nMax: nMax, n90pct: nMax * 9 / 10}
 }
 
@@ -75,20 +78,21 @@ func newPcache(pageSize int) *pcache {
 // sqlite3PcacheFetchFinish: it returns the page with one more reference,
 // and whether it is new to the cache. A new page that cannot be had
 // without going over n90pct pinned pages first has a changed page written
-// out (stress, pagerStress).
+// out (stress, pagerStress). When the file is locked it is not, and the
+// cache grows past its size.
 //
 // pcache1FetchStage2 refuses a new page while there are changed pages
 // (eCreate 1) and the pages not on the LRU list number mxPinned or
 // n90pct; mxPinned is nMaxPage + 10 - nMinPage, nMax for the connection's
 // own cache group (nMin is 10), so n90pct comes first. There is no memory
 // pressure without a page-cache buffer or a soft heap limit.
-func (pc *pcache) fetch(pgno uint32, stress func(*pgEntry)) (*pgEntry, bool) {
+func (pc *pcache) fetch(pgno uint32, stress func(*pgEntry) error) (*pgEntry, bool, error) {
 	if e := pc.pages[pgno]; e != nil {
 		if e.inLRU {
 			pc.lruRemove(e) // pcache1PinPage
 		}
 		e.nRef++
-		return e, false
+		return e, false, nil
 	}
 	if pc.dirtyHead != nil && len(pc.pages)-pc.nRecyclable >= pc.n90pct {
 		// sqlite3PcacheFetchStress: the cache holds more pages than
@@ -104,7 +108,9 @@ func (pc *pcache) fetch(pgno uint32, stress func(*pgEntry)) (*pgEntry, bool) {
 				}
 			}
 			if e != nil {
-				stress(e)
+				if err := stress(e); err != nil && err != ErrBusy {
+					return nil, false, err
+				}
 			}
 		}
 	}
@@ -117,7 +123,7 @@ func (pc *pcache) fetch(pgno uint32, stress func(*pgEntry)) (*pgEntry, bool) {
 	}
 	e := &pgEntry{pgno: pgno, nRef: 1}
 	pc.pages[pgno] = e
-	return e, true
+	return e, true, nil
 }
 
 // lookup is sqlite3PcacheFetch with createFlag 0, then FetchFinish: the
