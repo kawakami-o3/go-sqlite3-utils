@@ -527,10 +527,8 @@ func (vm *VM) step() (bool, error) {
 			}
 			return false, vm.pager.Commit()
 		case OpTransaction:
-			if err := vm.pager.Refresh(); err != nil {
-				return false, err
-			}
-			// sqlite3BtreeBeginTrans: lockBtree takes page 1.
+			// sqlite3BtreeBeginTrans: lockBtree takes the shared lock and
+			// page 1.
 			if err := vm.pager.BeginRead(); err != nil {
 				return false, err
 			}

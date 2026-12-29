@@ -211,14 +211,19 @@ func (p *Pager) pagerWrite(pgno uint32) ([]byte, error) {
 	return e.data, nil
 }
 
-// BeginRead takes page 1 for the transaction, as lockBtree does
-// (BtShared.pPage1), unless it is held already. An empty file's page 1 is
-// past the end of the database and reads as zeros.
+// BeginRead begins a read transaction unless one is open: it takes the
+// shared lock, and page 1 with it, as lockBtree does (BtShared.pPage1). It
+// fails with ErrBusy while another connection writes the file. An empty
+// file's page 1 is past the end of the database and reads as zeros.
 func (p *Pager) BeginRead() error {
 	if p.page1Held {
 		return nil
 	}
+	if err := p.begin(); err != nil {
+		return err
+	}
 	if _, err := p.Get(1); err != nil {
+		_ = p.unlockTo(lockNone)
 		return err
 	}
 	p.page1Held = true
@@ -232,11 +237,12 @@ func (p *Pager) DirectReadOk() bool { return p.pc == nil || p.pc.dirtyHead == ni
 // InRead reports whether a read or write transaction holds page 1.
 func (p *Pager) InRead() bool { return p.page1Held }
 
-// EndRead gives back page 1 when the transaction has ended and no cursor
-// is open (unlockBtreeIfUnused).
+// EndRead gives back page 1 and the lock when the transaction has ended and
+// no cursor is open (unlockBtreeIfUnused).
 func (p *Pager) EndRead() {
 	if p.page1Held && !p.writing {
 		p.page1Held = false
 		p.Unref(1)
+		_ = p.unlockTo(lockNone)
 	}
 }

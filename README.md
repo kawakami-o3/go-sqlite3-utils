@@ -8,8 +8,16 @@ Work in progress: today it can run `SELECT` with expressions and `WHERE` on
 ordinary rowid tables, and write with `CREATE TABLE` and `INSERT` (rows
 that fit in a page). `Open` creates the file if it does not exist, and
 opens a file it cannot write read-only. What is not implemented yet (views,
-indexes, `WITHOUT ROWID` tables, page splits, journals, ...) returns an
+indexes, `WITHOUT ROWID` tables, WAL databases, ...) returns an
 error starting with "unsupported:" and leaves the file unchanged.
+
+Reads take `sqlite3`'s locks, so another program can write the file at the
+same time: a query then returns the rows of a finished transaction or fails
+with "database is locked", and a transaction another program left partway is
+rolled back first. **Writes do not lock the file or keep a journal yet: do not
+write a file that another program may be using.** Locking needs open file
+description locks, which Linux and macOS have; on other systems no file can be
+read.
 
 ## Usage
 

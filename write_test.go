@@ -398,8 +398,9 @@ func TestWriteUnsupported(t *testing.T) {
 }
 
 // TestWriteRefused checks the files this package will not write to: one
-// with a journal beside it, a WAL database, an autovacuum database and a
-// file it cannot write. The file must not change.
+// with a journal beside it (one that is not hot, as journal_mode=PERSIST
+// leaves), a WAL database, an autovacuum database and a file it cannot
+// write. The file must not change.
 func TestWriteRefused(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -408,11 +409,11 @@ func TestWriteRefused(t *testing.T) {
 		prepare           func(db string)
 	}{
 		{"journal", "CREATE TABLE t(a);", "unsupported: writing while ", func(db string) {
-			if err := os.WriteFile(db+"-journal", []byte("x"), 0o644); err != nil {
+			if err := os.WriteFile(db+"-journal", []byte("\x00"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"wal", "PRAGMA journal_mode=wal; CREATE TABLE t(a);", "unsupported: writing to a WAL database", nil},
+		{"wal", "PRAGMA journal_mode=wal; CREATE TABLE t(a);", "unsupported: reading a WAL database", nil},
 		{"autovacuum", "PRAGMA auto_vacuum=full; CREATE TABLE t(a);", "unsupported: writing to an autovacuum database", nil},
 		{"utf-16", "PRAGMA encoding='UTF-16le'; CREATE TABLE t(a);", "unsupported: text encoding 2", nil},
 		{"read-only", "CREATE TABLE t(a);", "attempt to write a readonly database", func(db string) {
