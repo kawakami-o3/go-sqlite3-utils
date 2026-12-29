@@ -120,7 +120,7 @@ func (p *parser) values(ins *Insert) error {
 			}
 		}
 		if n := len(ins.Values); n > 0 && ins.ValuesCoroutine {
-			if !parseConstant(row) || n == 1 && !noAffinity(ins.Values[0]) {
+			if !parseConstant(row, true) || n == 1 && !noAffinity(ins.Values[0]) {
 				ins.ValuesCoroutine = false
 			} else if len(row) != len(ins.Values[0]) {
 				return errValuesTerms
@@ -134,8 +134,9 @@ func (p *parser) values(ins *Insert) error {
 }
 
 // parseConstant is sqlite3ExprListIsConstant before name resolution: no
-// names but TRUE and FALSE, and no function calls.
-func parseConstant(row []*Expr) bool {
+// names but TRUE and FALSE, and no function calls, nor with noIs any IS or
+// IS NOT.
+func parseConstant(row []*Expr, noIs bool) bool {
 	var ok func(e *Expr) bool
 	ok = func(e *Expr) bool {
 		if e == nil {
@@ -144,6 +145,10 @@ func parseConstant(row []*Expr) bool {
 		switch e.Op {
 		case OpID:
 			return constantOrFunction(e)
+		case OpIs, OpIsNot:
+			if noIs {
+				return false
+			}
 		case OpFunction:
 			// exprNodeIsConstantFunction: a function with
 			// SQLITE_FUNC_CONSTANT and that number of arguments. Of
@@ -183,7 +188,7 @@ func parseConstant(row []*Expr) bool {
 // noAffinity is exprListIsNoAffinity for a constant row: no CAST at the
 // top of an expression (or under COLLATE).
 func noAffinity(row []*Expr) bool {
-	if !parseConstant(row) {
+	if !parseConstant(row, false) {
 		return false
 	}
 	for _, e := range row {

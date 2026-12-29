@@ -1,0 +1,234 @@
+package compile
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
+)
+
+func errViewTriggers(verb string) error {
+	return fmt.Errorf("unsupported: %s a view with triggers", verb)
+}
+
+// writeView is writeTable for view t. A view can be written to through the
+// triggers that fire on the statement (sqlite3TriggersExist). Such a
+// statement is refused, but sqlite3 may report an error in it first: the
+// table returned has the view's columns, to look for that error.
+func writeView(t *schema.Table, sch *schema.Schema, verb string, changes []string) (*schema.Table, error) {
+	// sqlite3ViewGetColumnNames comes before sqlite3IsReadOnly.
+	v, err := newViewInfo(t, sch, nil)
+	if err != nil {
+		return nil, err
+	}
+	op, _, _ := strings.Cut(verb, " ")
+	fires, known := false, false
+	for _, tr := range t.Triggers {
+		if tr.Fires(op, changes) {
+			fires = true
+			// A trigger that could not be read may not fire in sqlite3.
+			known = known || tr.Op != ""
+		}
+	}
+	switch {
+	case !fires:
+		return nil, fmt.Errorf("cannot modify %s because it is a view", t.Name)
+	case v == nil || !known:
+		return nil, errViewTriggers(verb)
+	}
+	return v.tab, nil
+}
+
+// viewInfo is a view whose SELECT this package can resolve.
+type viewInfo struct {
+	tab  *schema.Table // the view as a table: its name and columns
+	sql  string
+	from *viewInfo // the view its SELECT reads, or nil
+}
+
+// newViewInfo is sqlite3ViewGetColumnNames for view t. The error is that
+// of resolving its SELECT, as sqlite3ResultSetOfSelect does. The result is
+// nil when the columns are not known: the SELECT is of a form this package
+// cannot resolve (sqlite3 may report an error in it), or sqlite3 gives a
+// column a random name. seen holds the views being resolved, to stop at a
+// view that reads itself.
+func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*viewInfo, error) {
+	v := &viewInfo{sql: t.ViewSQL}
+	s := v.parse()
+	if s == nil {
+		return nil, nil
+	}
+	if f := s.From; f != nil && parse.EqualName(f.Schema, "main") {
+		// selectExpander resolves a view in FROM first.
+		if ft, ok := sch.Table(f.Name); ok && ft.IsView {
+			if ft == t || slices.Contains(seen, ft) {
+				return nil, nil
+			}
+			from, err := newViewInfo(ft, sch, append(seen, t))
+			if from == nil || err != nil {
+				return nil, err
+			}
+			v.from = from
+		}
+	}
+	c := v.compiler(s)
+	cols, _, _, err := c.resolveSelect(s, sch)
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "unsupported:") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	// sqlite3SubqueryColumnTypes looks up the collation of each column.
+	for _, rc := range cols {
+		c.collSeq(rc.Expr)
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	names := c.viewColumnNames(cols)
+	if names == nil {
+		return nil, nil
+	}
+	v.tab = &schema.Table{Name: t.Name, RowidAlias: -1, IsView: true}
+	for _, n := range names {
+		v.tab.Columns = append(v.tab.Columns, schema.Column{Name: n})
+	}
+	return v, nil
+}
+
+// parse returns a new copy of the view's SELECT, or nil if this package
+// cannot parse it. The tables of a view are in the view's schema.
+func (v *viewInfo) parse() *parse.Select {
+	s, err := parse.ParseCreateView(v.sql)
+	if err != nil {
+		return nil
+	}
+	if s.From != nil && s.From.Schema == "" {
+		s.From.Schema = "main"
+	}
+	return s
+}
+
+// compiler returns a compiler for s, the view's SELECT, with the view it
+// reads, if any, as its FROM table.
+func (v *viewInfo) compiler(s *parse.Select) *compiler {
+	c := &compiler{okConstFactor: true}
+	if v.from != nil {
+		c.tab, c.tabName = v.from.tab, v.from.tab.Name
+		if s.From.Alias != "" {
+			c.tabName = s.From.Alias
+		}
+	}
+	return c
+}
+
+// viewColumnNames names the columns of a view as sqlite3ColumnsFromExprList
+// does. It returns nil if sqlite3 would make a name with a random number,
+// as it does after three that are taken.
+func (c *compiler) viewColumnNames(cols []parse.ResultColumn) []string {
+	var names []string
+	taken := map[string]bool{}
+	for i, rc := range cols {
+		if rc.Alias == "" {
+			rc.Expr = skipCollate(rc.Expr)
+		}
+		name := c.columnName(rc)
+		if parse.EqualName(name, "true") || parse.EqualName(name, "false") {
+			name = fmt.Sprintf("column%d", i+1)
+		}
+		for cnt := 1; taken[parse.FoldName(name)]; cnt++ {
+			if cnt > 4 {
+				return nil
+			}
+			// Drop a ":digits" at the end.
+			if j := strings.LastIndexByte(name, ':'); j >= 0 && strings.Trim(name[j+1:], "0123456789") == "" {
+				name = name[:j]
+			}
+			name = fmt.Sprintf("%s:%d", name, cnt)
+		}
+		taken[parse.FoldName(name)] = true
+		names = append(names, name)
+	}
+	return names
+}
+
+// materializeView makes the errors of sqlite3MaterializeView, which codes
+// SELECT * FROM view WHERE where, and of resolving where again in the
+// statement, which it leaves resolved. An alias of the view is known only
+// to the statement.
+func (c *compiler) materializeView(t *schema.Table, where *parse.Expr, sch *schema.Schema, verb string) error {
+	// unknown is the result when which error the SELECT makes, if any, is
+	// not known: that of resolving where again if it is the same after an
+	// error or none.
+	unknown := func() error {
+		refusal := errViewTriggers(verb)
+		r := &resolver{c: c}
+		if where != nil {
+			e1, e2 := r.resolveAfter(where.Copy(), nil), r.resolveAfter(where.Copy(), refusal)
+			if e1 != nil && e1.Error() == e2.Error() {
+				return e1
+			}
+		}
+		return refusal
+	}
+	stored, _ := sch.Table(t.Name)
+	v, err := newViewInfo(stored, sch, nil)
+	if err != nil {
+		return err
+	}
+	sel := &parse.Select{Columns: []parse.ResultColumn{{Star: true}}, Where: where.Copy()}
+	// The unknown collations of the SELECT, before coding rewrites it.
+	names := map[string]bool{}
+	unknownCollations(reflect.ValueOf(sel), names)
+	vc := &compiler{okConstFactor: true, tab: t, tabName: t.Name}
+	if where != nil {
+		// sqlite3SelectPrep resolves all names before anything is coded.
+		err = (&resolver{c: vc, inWhere: true}).resolve(where.Copy())
+	}
+	if err == nil {
+		// The SELECT of the view, and of each view it reads, is part of
+		// what is coded, but for what the queries around it make sqlite3
+		// drop: its WHERE under a false term (pushed down, sqlite3ExprAnd
+		// leaves only that), and its ORDER BY under another (select.c
+		// tag-select-0230).
+		drops, ordered := hasFalseTerm(where), false
+		for ; v != nil; v = v.from {
+			s := v.parse()
+			unknownCollations(reflect.ValueOf(s), names)
+			if err == nil && len(names) > 0 {
+				if _, err = v.compiler(s).selectStmt(s, sch); err != nil && (drops || ordered) {
+					return unknown()
+				}
+			}
+			drops = drops || hasFalseTerm(s.Where)
+			ordered = ordered || s.OrderBy != nil
+		}
+		if len(names) > 0 {
+			if err == nil {
+				_, err = vc.selectStmt(sel, sch)
+			}
+			if err != nil && !(len(names) == 1 && strings.HasPrefix(err.Error(), "no such collation sequence: ")) {
+				return unknown()
+			}
+		}
+	}
+	if where == nil {
+		return err
+	}
+	return (&resolver{c: c}).resolveAfter(where, err)
+}
+
+// hasFalseTerm reports whether a term of the ANDs of where is always false.
+func hasFalseTerm(where *parse.Expr) bool {
+	if where == nil {
+		return false
+	}
+	if where.Op == parse.OpAnd {
+		return hasFalseTerm(where.Left) || hasFalseTerm(where.Right)
+	}
+	return where.AlwaysFalse()
+}

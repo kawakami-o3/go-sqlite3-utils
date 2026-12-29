@@ -2,7 +2,6 @@ package compile
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -14,6 +13,8 @@ import (
 var affinityChar = map[schema.Affinity]byte{
 	schema.Blob: 'A', schema.Text: 'B', schema.Numeric: 'C', schema.Integer: 'D', schema.Real: 'E',
 }
+
+var unionAllRefusal = fmt.Errorf("unsupported: multi-row VALUES coded as a UNION ALL")
 
 // Insert compiles an INSERT, following sqlite3Insert,
 // sqlite3GenerateConstraintChecks and sqlite3CompleteInsertion for a table
@@ -65,6 +66,10 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: mv.yield})
 		c.jumpHere(mv.fill - 1)
+		// sqlite3Insert does nothing after an error in the rows.
+		if c.err != nil {
+			return nil, c.err
+		}
 	}
 
 	t, err := writeTable(ins.Schema, ins.Table, sch, "INSERT into", nil)
@@ -123,14 +128,29 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	cur := 0
 	switch {
 	case unionAll:
-		// sqlite3Select resolves the rows before the value counts.
+		// sqlite3Select resolves and codes the rows before the value
+		// counts.
 		nColumn = len(ins.Values[0])
+		resolved := true
 		for _, row := range ins.Values {
 			res := &resolver{c: c}
 			for _, e := range row {
-				if err := res.resolve(e); err != nil && !strings.HasPrefix(err.Error(), "unsupported:") {
-					return nil, err
+				if err := res.resolve(e); err != nil {
+					if !strings.HasPrefix(err.Error(), "unsupported:") {
+						return nil, err
+					}
+					resolved = false
 				}
+			}
+		}
+		if resolved {
+			for _, row := range ins.Values {
+				for _, e := range row {
+					c.codeTarget(e, c.newReg())
+				}
+			}
+			if c.err != nil {
+				return nil, c.oneCollationError(ins, unionAllRefusal)
 			}
 		}
 	case multi:
@@ -197,9 +217,15 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 				}
 			}
 		}
-		return nil, fmt.Errorf("unsupported: multi-row VALUES coded as a UNION ALL")
+		// The factored constants are coded last, with their errors.
+		if err := c.finishCoding(initAddr); err != nil {
+			return nil, c.oneCollationError(ins, unionAllRefusal)
+		}
+		return nil, unionAllRefusal
 	}
-	if err := insertUnsupported(t, ins, colMap, nColumn); err != nil {
+	if t.IsView {
+		c.refuseAfterErrors(errViewTriggers("INSERT into"))
+	} else if err := insertUnsupported(t, ins, colMap, nColumn); err != nil {
 		// The indexes alone: coding goes on, for the errors sqlite3
 		// reports (settle).
 		noIndexes := *t
@@ -207,7 +233,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		if len(t.Indexes) == 0 || insertUnsupported(&noIndexes, ins, colMap, nColumn) != nil {
 			return nil, err
 		}
-		c.refuseForIndexes(err)
+		c.refuseAfterErrors(err)
 	}
 
 	// sqlite3OpenTableAndIndices.
@@ -429,7 +455,8 @@ func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
 // writeTable finds the table a writing statement names
 // (sqlite3SrcListLookup) and makes the checks of sqlite3IsReadOnly; verb
 // words the refusal of a view with triggers ("INSERT into"), and its first
-// word is the statement. changes are the columns an UPDATE sets.
+// word is the statement. changes are the columns an UPDATE sets. For a view
+// with triggers that fire, the table returned has the view's columns.
 func writeTable(schemaName, name string, sch *schema.Schema, verb string, changes []string) (*schema.Table, error) {
 	tabName := name
 	if schemaName != "" {
@@ -456,51 +483,7 @@ func writeTable(schemaName, name string, sch *schema.Schema, verb string, change
 		return nil, fmt.Errorf("table sqlite_master may not be modified")
 	}
 	if t.IsView {
-		// sqlite3ViewGetColumnNames comes before sqlite3IsReadOnly.
-		if err := viewError(t, sch, nil); err != nil {
-			return nil, err
-		}
-		// A view can be written to through the triggers that fire on
-		// the statement (sqlite3TriggersExist).
-		op, _, _ := strings.Cut(verb, " ")
-		for _, tr := range t.Triggers {
-			if tr.Fires(op, changes) {
-				return nil, fmt.Errorf("unsupported: %s a view with triggers", verb)
-			}
-		}
-		return nil, fmt.Errorf("cannot modify %s because it is a view", t.Name)
+		return writeView(t, sch, verb, changes)
 	}
 	return t, nil
-}
-
-// viewError is the error of sqlite3ViewGetColumnNames for view v: that of
-// resolving the names of its SELECT, as sqlite3ResultSetOfSelect does.
-// It is nil, as for a view without errors, when the SELECT is of a form
-// this package cannot resolve (sqlite3 may report an error in it).
-// seen holds the views being resolved, to stop at a view that reads
-// itself.
-func viewError(v *schema.Table, sch *schema.Schema, seen []*schema.Table) error {
-	s, err := parse.ParseCreateView(v.ViewSQL)
-	if err != nil {
-		return nil
-	}
-	if f := s.From; f != nil {
-		// The tables of a view are in the view's schema.
-		if f.Schema == "" {
-			f.Schema = "main"
-		}
-		if t, ok := sch.Table(f.Name); ok && t.IsView && parse.EqualName(f.Schema, "main") {
-			// selectExpander resolves a view in FROM first. Its columns
-			// are not known here, so the names of v are not resolved.
-			if slices.Contains(seen, t) || t == v {
-				return nil
-			}
-			return viewError(t, sch, append(seen, v))
-		}
-	}
-	c := &compiler{}
-	if _, _, _, err := c.resolveSelect(s, sch); err != nil && !strings.HasPrefix(err.Error(), "unsupported:") {
-		return err
-	}
-	return nil
 }

@@ -45,9 +45,10 @@ type compiler struct {
 	// unsupported is a refusal found while coding, returned once coding
 	// has found no error.
 	unsupported error
-	// indexRefusal is the refusal of a statement on a table with indexes,
-	// whose coding goes on as for a table without them; see settle.
-	indexRefusal error
+	// lateRefusal is the refusal of a statement whose coding goes on for
+	// the errors sqlite3 reports: one on a table with indexes, coded as
+	// for a table without them, or on a view with triggers; see settle.
+	lateRefusal error
 }
 
 // Select compiles a SELECT. The layout follows sqlite3Select for a simple
@@ -102,9 +103,10 @@ func (c *compiler) finishCoding(initAddr int) error {
 
 // resolveSelect is the name resolution of a SELECT (sqlite3SelectPrep
 // without the type information): the FROM table, the result columns with
-// * expanded, LIMIT, WHERE and ORDER BY.
+// * expanded, LIMIT, WHERE and ORDER BY. A FROM table already set in c.tab
+// (a view's, see viewInfo) is used as it is.
 func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (cols []parse.ResultColumn, where *parse.Expr, terms []orderTerm, err error) {
-	if f := s.From; f != nil {
+	if f := s.From; f != nil && c.tab == nil {
 		// The temp schema exists in every connection, holding no tables
 		// until one is created; it is not implemented.
 		switch n := parse.FoldName(f.Name); {
@@ -500,7 +502,7 @@ func (c *compiler) checkIndexes(cols []parse.ResultColumn, where *parse.Expr, te
 			ordered = ordered || orderCols[parse.FoldName(n)]
 		}
 		if covering || mentioned || ordered {
-			c.refuseForIndexes(fmt.Errorf("unsupported: query on table %s that could use one of its indexes", c.tab.Name))
+			c.refuseAfterErrors(fmt.Errorf("unsupported: query on table %s that could use one of its indexes", c.tab.Name))
 			return nil
 		}
 	}

@@ -134,8 +134,13 @@ type resolver struct {
 }
 
 // resolve is sqlite3ResolveExprNames for one expression.
-func (r *resolver) resolve(e *parse.Expr) error {
-	r.last, r.unsup = nil, nil
+func (r *resolver) resolve(e *parse.Expr) error { return r.resolveAfter(e, nil) }
+
+// resolveAfter is resolve when the statement already has the error prior
+// (or nil): the walk stops where it would at an error of its own, and the
+// result is prior unless a later error replaces it.
+func (r *resolver) resolveAfter(e *parse.Expr, prior error) error {
+	r.last, r.unsup = prior, nil
 	err := r.walk(e)
 	switch {
 	case r.unsup != nil:
@@ -167,7 +172,8 @@ func (r *resolver) walk(e *parse.Expr) error {
 		return nil
 	case parse.OpIs, parse.OpIsNot:
 		right := skipCollate(e.Right)
-		if right.Op == parse.OpID || right.Op == parse.OpTrueFalse {
+		// A qualified name is a TK_DOT, which is not looked at first.
+		if right.Op == parse.OpID && right.Table == "" || right.Op == parse.OpTrueFalse {
 			if err := r.walk(right); err != nil {
 				return err
 			}
@@ -243,7 +249,8 @@ func (r *resolver) lookup(e *parse.Expr) error {
 				return nil
 			}
 		}
-		if isRowidName(e.Column) {
+		// VisibleRowid: a view has no rowid to read.
+		if isRowidName(e.Column) && !c.tab.IsView {
 			c.bindColumn(e, -1)
 			return nil
 		}

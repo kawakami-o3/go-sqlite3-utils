@@ -44,13 +44,22 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if where.Height > maxExprDepth {
 			return nil, errTooDeep
 		}
-		if err := (&resolver{c: c}).resolve(where); err != nil {
+		if t.IsView {
+			// Resolved by materializeView, after the view's own SELECT.
+		} else if err := (&resolver{c: c}).resolve(where); err != nil {
+			return nil, err
+		}
+	}
+	if t.IsView {
+		if err := c.materializeView(t, where, sch, "DELETE from"); err != nil {
 			return nil, err
 		}
 	}
 	switch {
+	case t.IsView:
+		c.refuseAfterErrors(errViewTriggers("DELETE from"))
 	case len(t.Indexes) > 0 && !t.HasTriggers:
-		c.refuseForIndexes(fmt.Errorf("unsupported: DELETE from a table with indexes"))
+		c.refuseAfterErrors(fmt.Errorf("unsupported: DELETE from a table with indexes"))
 	case len(t.Indexes) > 0:
 		return nil, fmt.Errorf("unsupported: DELETE from a table with indexes")
 	case t.HasTriggers:

@@ -9,7 +9,7 @@ import (
 
 // A statement on a table with indexes is refused, as sqlite3 may plan it
 // with an index, which this package cannot. The refusal is recorded
-// (refuseForIndexes) and coding goes on as for a table without indexes,
+// (refuseAfterErrors) and coding goes on as for a table without indexes,
 // so that an error sqlite3 reports can be returned instead (settle).
 //
 // Coding without indexes makes the errors sqlite3 makes for the table
@@ -24,26 +24,38 @@ import (
 // collation looked up while planning). With indexes there may be an error
 // without them none: then the statement is refused, as before.
 
-// refuseForIndexes records the refusal of a statement for the table's
-// indexes; the first one recorded is kept.
-func (c *compiler) refuseForIndexes(err error) {
-	if c.indexRefusal == nil {
-		c.indexRefusal = err
+// A write to a view with triggers is refused the same way: its rows are
+// coded as those of a table with the view's columns.
+
+// refuseAfterErrors records the refusal of a statement; the first one
+// recorded is kept.
+func (c *compiler) refuseAfterErrors(err error) {
+	if c.lateRefusal == nil {
+		c.lateRefusal = err
 	}
 }
 
-// settle ends the compilation of a statement: with a refusal for indexes
-// recorded, it returns the error found while coding if that is the
+// settle ends the compilation of a statement: with a refusal recorded, it returns the error found while coding if that is the
 // failed lookup of the statement's one unknown collation (coll, when sole
 // is set), and the refusal otherwise.
 func (c *compiler) settle(coll string, sole bool, prog *vdbe.Program, err error) (*vdbe.Program, error) {
-	if c.indexRefusal == nil {
+	if c.lateRefusal == nil {
 		return prog, err
 	}
 	if err != nil && sole && err.Error() == "no such collation sequence: "+coll {
 		return nil, err
 	}
-	return nil, c.indexRefusal
+	return nil, c.lateRefusal
+}
+
+// oneCollationError is the error found while coding stmt, c.err, if stmt
+// names one unknown collation, and refusal if it names more: sqlite3 may
+// report another one of them.
+func (c *compiler) oneCollationError(stmt any, refusal error) error {
+	if _, sole := soleUnknownCollation(stmt); !sole {
+		return refusal
+	}
+	return c.err
 }
 
 // soleUnknownCollation returns the name of the one unknown collation that
