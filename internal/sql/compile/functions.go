@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
@@ -19,7 +20,7 @@ func (r *resolver) function(e *parse.Expr) error {
 		return r.last
 	}
 	fail := func(format string) { r.last = fmt.Errorf(format, e.Text) }
-	if ok && parse.EqualName(e.Text, "likelihood") && !isProbability(e.List[1]) {
+	if ok && parse.EqualName(e.Text, "likelihood") && !r.laterRow && !isProbability(e.List[1]) {
 		fail("second argument to %s() must be a constant between 0.0 and 1.0")
 	}
 	if ok && def.Kind == function.Direct && r.c.inView {
@@ -83,6 +84,18 @@ func eachAgg(e *parse.Expr, f func(*parse.Expr)) {
 	for _, x := range e.List {
 		eachAgg(x, f)
 	}
+}
+
+// dropsAgg reports whether e has an AND or OR that is coded without one of
+// its operands (sqlite3ExprSimplifiedAndOr) and calls an aggregate.
+func dropsAgg(e *parse.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if simplifiedAndOr(e) != e && hasAgg(e) {
+		return true
+	}
+	return dropsAgg(e.Left) || dropsAgg(e.Right) || slices.ContainsFunc(e.List, dropsAgg)
 }
 
 // hasAgg reports sqlite3's EP_Agg: a call of an aggregate in e.

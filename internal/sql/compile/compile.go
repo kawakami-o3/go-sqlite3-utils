@@ -99,6 +99,9 @@ func (c *compiler) selectStmt(s *parse.Select, sch *schema.Schema) (*vdbe.Progra
 // finishCoding is the end of sqlite3FinishCoding: the factored constants,
 // then the jump back to the start.
 func (c *compiler) finishCoding(initAddr int) error {
+	if c.err != nil {
+		return c.err
+	}
 	c.okConstFactor = false
 	for _, k := range c.consts {
 		c.code(k.e, k.reg)
@@ -241,57 +244,11 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		distinct = false
 	}
 
-	// Constant propagation, the sorter's KeyInfo, the DISTINCT index's
-	// KeyInfo, then WHERE analysis: each one's error replaces those before
-	// it (sqlite3ErrorMsg overwrites).
-	propErr := c.err
-	c.err = nil
-	var ki, dki *vdbe.KeyInfo
-	var kiErr, dkiErr error
-	if terms != nil {
-		ki, kiErr = c.keyInfo(terms)
-	}
-	// The DISTINCT index's KeyInfo, or after the rewrite the GROUP BY's,
-	// built from the result columns after the ORDER BY's (select.c), so a
-	// collation spelled differently there is the one reported.
-	var dterms []orderTerm
-	if s.Distinct {
-		for _, rc := range cols {
-			dterms = append(dterms, orderTerm{e: rc.Expr})
-		}
-		dki, dkiErr = c.keyInfo(dterms)
-	}
-	w := &whereClause{c: c, top: true}
-	if where != nil {
-		w.split(where)
-		if err := w.analyzeAll(); err != nil {
-			return nil, err
-		}
-	}
-	if c.err != nil {
-		return nil, c.err
-	}
-	if dkiErr != nil {
-		return nil, dkiErr
-	}
-	if kiErr != nil {
-		return nil, kiErr
-	}
-	if propErr != nil {
-		return nil, propErr
-	}
-
-	// The plan, which decides the code below without coding any.
-	req := planReq{orderBy: terms, limit: s.Limit, nCols: len(cols)}
-	if distinct {
-		req.distinct = dterms
-	}
-	pl := c.plan(w, req)
-
 	// The sorting index (tag-select-0600), the LIMIT counters, and the
 	// sorter in place of the index without a LIMIT.
 	var sort *sortCtx
 	if terms != nil {
+		ki := c.keyInfo(terms)
 		sort = &sortCtx{terms: terms, cursor: c.nTab}
 		c.nTab++
 		sort.addrIndex = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: sort.cursor,
@@ -307,12 +264,37 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		sort.useSorter = true
 	}
 
-	// The DISTINCT index (tag-select-0680).
+	// The DISTINCT index (tag-select-0680), or after the rewrite the GROUP
+	// BY's.
+	req := planReq{orderBy: terms, limit: s.Limit, nCols: len(cols)}
 	var dist *distinctCtx
-	if distinct {
-		dist = &distinctCtx{cursor: c.nTab}
-		c.nTab++
-		dist.addr = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: dist.cursor, P4: dki, P5: btreeUnordered})
+	if s.Distinct {
+		var dterms []orderTerm
+		for _, rc := range cols {
+			dterms = append(dterms, orderTerm{e: rc.Expr})
+		}
+		dki := c.keyInfo(dterms)
+		if distinct {
+			req.distinct = dterms
+			dist = &distinctCtx{cursor: c.nTab}
+			c.nTab++
+			dist.addr = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: dist.cursor, P4: dki, P5: btreeUnordered})
+		}
+	}
+
+	w := &whereClause{c: c, top: true}
+	if where != nil {
+		w.split(where)
+		if err := w.analyzeAll(); err != nil {
+			return nil, err
+		}
+	}
+	// sqlite3WhereBegin gives up on an error so far.
+	if c.err != nil {
+		return nil, c.err
+	}
+	pl := c.plan(w, req)
+	if dist != nil {
 		dist.kind = pl.distinct
 	}
 
@@ -327,6 +309,9 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		}
 	}
 	l := c.whereBegin(w, pl, whereFlags{}, nColUsed, 0)
+	if l == nil {
+		return nil, c.err
+	}
 
 	// selectInnerLoop.
 	if sort == nil && dist == nil {

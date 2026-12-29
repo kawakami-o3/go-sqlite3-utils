@@ -54,6 +54,10 @@ type whereFlags struct {
 //
 // A one-pass loop opens the table with OP_OpenWrite (P4 nColWrite),
 // others with OP_OpenRead (P4 nColRead).
+//
+// It returns nil after an error in the terms that read no table (or before
+// it, in a branch of an OR loop); an error in the loop itself does not stop
+// the coding of its body.
 func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColRead, nColWrite int) *whereLoop {
 	const cur = 0
 	l := &whereLoop{cur: cur}
@@ -68,6 +72,9 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 			c.ifFalse(t.e, brk, vdbe.JumpIfNull)
 			t.coded = true
 		}
+	}
+	if c.err != nil {
+		return nil
 	}
 
 	loopOp, loopStart := vdbe.Opcode(0), 0
@@ -247,7 +254,13 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 			c.fail(err)
 			return
 		}
+		if c.err != nil {
+			continue // the next branch is still analyzed
+		}
 		sl := c.whereBegin(sub, c.plan(sub, planReq{orSub: true}), whereFlags{orSub: true}, 0, 0)
+		if sl == nil {
+			continue
+		}
 		jmp1 := -1
 		if !dupOK {
 			iSet := k

@@ -49,11 +49,10 @@ func (c *compiler) resolveLabel(l int) { c.labels[-l-1] = c.addr() }
 // the next address.
 func (c *compiler) jumpHere(addr int) { c.ops[addr].P2 = c.addr() }
 
-func (c *compiler) fail(err error) {
-	if c.err == nil {
-		c.err = err
-	}
-}
+// fail is sqlite3ErrorMsg: a later error replaces an earlier one. Coding goes
+// on after an error, as in sqlite3, except where sqlite3 looks at
+// pParse->nErr.
+func (c *compiler) fail(err error) { c.err = err }
 
 var compareOps = map[parse.Op]vdbe.Opcode{
 	parse.OpEq: vdbe.OpEq, parse.OpNe: vdbe.OpNe, parse.OpLt: vdbe.OpLt,
@@ -181,7 +180,7 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		}
 		if needsCollation(e) {
 			for _, a := range e.List {
-				if c.collSeq(a) != (collation{}) || c.err != nil {
+				if c.collSeq(a) != (collation{}) {
 					break
 				}
 			}
@@ -368,6 +367,9 @@ func (c *compiler) codeAndOr(e *parse.Expr, target int) int {
 // codeCompare is sqlite3's codeCompare: in1 holds the left operand, in2
 // the right one.
 func (c *compiler) codeCompare(l, r *parse.Expr, op parse.Op, in1, in2, dest, jumpIfNull int, commuted bool) {
+	if c.err != nil {
+		return // without looking up the collation
+	}
 	var k collation
 	if commuted {
 		k = c.binaryCompareCollSeq(r, l)

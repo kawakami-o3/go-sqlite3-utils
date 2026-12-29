@@ -169,6 +169,7 @@ func TestTriggeredViewErrors(t *testing.T) {
 		{"onshort", "SELECT * FROM short"},
 		{"fn", "SELECT abs(a) AS a, max(a, b) AS b FROM t"},
 		{"agg", "SELECT count(*) AS a, max(b) AS b FROM t"},
+		{"likely", "SELECT likely(a), unlikely(b COLLATE nocase) COLLATE nocase, likelihood(abs(a), 0.5) FROM t"},
 		{"med", "SELECT median(a) AS a FROM t"},
 		{"fncoll", "SELECT max(1, a = 'x' COLLATE nope) AS a, b FROM t"},
 	} {
@@ -190,8 +191,7 @@ func TestTriggeredViewErrors(t *testing.T) {
 		// Two unknown collations: either may be the one reported.
 		"DELETE FROM collwhere WHERE a = 'x' COLLATE nope2": true,
 		// A false term, under which sqlite3 may drop the view's WHERE.
-		"DELETE FROM collwhere WHERE a = 1 AND 0":                                     true,
-		"INSERT INTO v VALUES (1), (1 IS 'x' COLLATE nope AND 1 = 'x' COLLATE nope2)": true,
+		"DELETE FROM collwhere WHERE a = 1 AND 0": true,
 	}
 	var stmts []string
 	for _, v := range []string{"vv", "collcol", "collcol2", "collexpr", "collwhere", "collwhere2", "collorder", "collorder2", "ordered", "dist", "collunused"} {
@@ -199,6 +199,8 @@ func TestTriggeredViewErrors(t *testing.T) {
 			"UPDATE "+v+" SET a = 1", "UPDATE "+v+" SET b = a = 1", "UPDATE "+v+" SET zz = 1",
 			"INSERT INTO "+v+" VALUES (1, 2)", "INSERT INTO "+v+" VALUES (1)")
 	}
+	stmts = append(stmts, "UPDATE likely SET a = 1", "UPDATE likely SET b = 1", "UPDATE likely SET \"abs(a)\" = 1", "UPDATE likely SET \"likely(a)\" = 1", "INSERT INTO likely(b, a) SELECT nofunc(), 1")
+	stmts = append(stmts, "INSERT INTO v VALUES (1), (1 IS 'x' COLLATE nope AND 1 = 'x' COLLATE nope2)")
 	for s := range refused {
 		stmts = append(stmts, s)
 	}

@@ -49,7 +49,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		// The first row goes through selectInnerLoop (SQLITE_ECEL_DUP:
 		// Copy), the others through sqlite3ExprCodeExprList (SCopy).
 		for r, row := range ins.Values {
-			res := &resolver{c: c}
+			res := &resolver{c: c, laterRow: r > 0}
 			for i, e := range row {
 				if err := res.resolve(e); err != nil {
 					return nil, err
@@ -63,13 +63,27 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 					c.copyMerged(in, mv.result+i)
 				}
 			}
+			// The parser stops after a row with an error, before
+			// sqlite3Insert.
+			if c.err != nil {
+				return nil, c.err
+			}
 			c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: mv.yield})
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: mv.yield})
 		c.jumpHere(mv.fill - 1)
-		// sqlite3Insert does nothing after an error in the rows.
-		if c.err != nil {
-			return nil, c.err
+		if ins.WrongTerms {
+			return nil, parse.ErrValuesTerms
+		}
+	}
+
+	if ins.ValuesMixed {
+		// The rows of the co-routine are coded while parsing: an error in
+		// them comes before all others.
+		names := map[string]bool{}
+		unknownCollations(reflect.ValueOf(ins), names)
+		if len(names) > 0 {
+			return nil, unionAllRefusal
 		}
 		if ins.WrongTerms {
 			return nil, parse.ErrValuesTerms
@@ -135,7 +149,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		// sqlite3Select resolves and codes the rows before the value
 		// counts.
 		nColumn = len(ins.Values[0])
-		aggs := map[string]bool{}
+		aggs, dropped := map[string]bool{}, false
 		// resolveSelectStep goes from the last row to the first.
 		for i := len(ins.Values) - 1; i >= 0; i-- {
 			res := &resolver{c: c, allowAgg: true}
@@ -144,6 +158,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 					return nil, err
 				}
 				eachAgg(e, func(e *parse.Expr) { aggs[e.Text] = true })
+				dropped = dropped || dropsAgg(e)
 			}
 			if i+1 < len(ins.Values) && len(ins.Values[i]) != len(ins.Values[i+1]) {
 				return nil, parse.ErrValuesTerms
@@ -154,7 +169,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 			// two errors, the last one coded is reported.
 			names := map[string]bool{}
 			unknownCollations(reflect.ValueOf(ins), names)
-			if len(aggs) > 1 || len(names) > 0 {
+			if len(aggs) > 1 || len(names) > 0 || dropped {
 				return nil, c.fnRefusal
 			}
 			for name := range aggs {
@@ -167,7 +182,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 			}
 		}
 		if c.err != nil {
-			return nil, c.oneCollationError(ins, unionAllRefusal)
+			return nil, c.err
 		}
 	case multi:
 		yield, regFromSelect = mv.yield, mv.result
@@ -231,7 +246,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		}
 		// The factored constants are coded last, with their errors.
 		if err := c.finishCoding(initAddr); err != nil {
-			return nil, c.oneCollationError(ins, unionAllRefusal)
+			return nil, err
 		}
 		return nil, unionAllRefusal
 	}

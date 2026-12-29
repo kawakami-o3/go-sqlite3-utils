@@ -144,6 +144,23 @@ func (v *viewInfo) compiler(s *parse.Select) *compiler {
 	return c
 }
 
+// skipCollateAndLikely is sqlite3ExprSkipCollateAndLikely: e without the
+// COLLATEs and the calls of likely(), unlikely() and likelihood() around it.
+func skipCollateAndLikely(e *parse.Expr) *parse.Expr {
+	for {
+		e = skipCollate(e)
+		if e == nil || e.Op != parse.OpFunction || len(e.List) == 0 {
+			return e
+		}
+		switch parse.FoldName(e.Text) {
+		case "likely", "unlikely", "likelihood":
+			e = e.List[0]
+		default:
+			return e
+		}
+	}
+}
+
 // viewColumnNames names the columns of a view as sqlite3ColumnsFromExprList
 // does. It returns nil if sqlite3 would make a name with a random number,
 // as it does after three that are taken.
@@ -152,7 +169,7 @@ func (c *compiler) viewColumnNames(cols []parse.ResultColumn) []string {
 	taken := map[string]bool{}
 	for i, rc := range cols {
 		if rc.Alias == "" {
-			rc.Expr = skipCollate(rc.Expr)
+			rc.Expr = skipCollateAndLikely(rc.Expr)
 		}
 		name := c.columnName(rc)
 		if parse.EqualName(name, "true") || parse.EqualName(name, "false") {

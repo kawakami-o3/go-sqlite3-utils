@@ -23,10 +23,11 @@ func TestFunctionErrors(t *testing.T) {
 	// Statements refused though sqlite3 reports an error: aggregates are
 	// not coded.
 	refused := map[string]bool{
-		"SELECT a FROM t ORDER BY sum(a)":                           true,
-		"SELECT max(a COLLATE nope) FROM t":                         true,
-		"INSERT INTO t SELECT count(*) FROM t":                      true,
-		"SELECT max(a = 'x' COLLATE n1, b = 'x' COLLATE n2) FROM t": true,
+		"INSERT INTO t VALUES (count(1) AND (1 IS NULL), 2, 3), (4, 5, 6)": true,
+		"SELECT a FROM t ORDER BY sum(a)":                                  true,
+		"SELECT max(a COLLATE nope) FROM t":                                true,
+		"INSERT INTO t SELECT count(*) FROM t":                             true,
+		"SELECT max(a = 'x' COLLATE n1, b = 'x' COLLATE n2) FROM t":        true,
 	}
 	stmts := []string{
 		"SELECT nofunc()", "SELECT nofunc(a) FROM t", "SELECT NoFunc(zz), yy FROM t", "SELECT a FROM t WHERE nofunc(a) OR zz",
@@ -49,7 +50,8 @@ func TestFunctionErrors(t *testing.T) {
 		"INSERT INTO t VALUES (3, 4), (count(1), 2), (nofunc(1), 3)", "INSERT INTO t VALUES (zz, 1), (yy, 2)",
 		"INSERT INTO t(a, a) VALUES (1), (1 IS 1, 2)", "INSERT INTO t VALUES (random(), 2), (random()), (count(1), 1)", "INSERT INTO t VALUES (zz, 2), (3)",
 		"INSERT INTO t VALUES (1), (1, 2)", "INSERT INTO t VALUES (1), (1, 2) syntax error", "INSERT INTO t VALUES (1 = 'x' COLLATE nope), (1, 2)",
-		"INSERT INTO t VALUES (likelihood(1, 1)), (1, 2)", "INSERT INTO t VALUES (1), (like(1)), (1, 2)",
+		"INSERT INTO t VALUES (likelihood(1, 1)), (1, 2)", "INSERT INTO t VALUES (1, 2), (likelihood(1, 1), 2)",
+		"INSERT INTO t VALUES (1, 2), (likelihood(1, 1), zz)", "INSERT INTO t VALUES (likelihood(1, 1), 2), (3, 4)", "INSERT INTO t VALUES (1, 2), (likelihood(1, 1), 2 = 1 COLLATE nope)", "INSERT INTO t VALUES (1), (like(1)), (1, 2)",
 		"SELECT a FROM t WHERE (abs(a) IS NULL) AND zz",
 
 		"INSERT INTO t VALUES (count(1), 2), (3, 4)", "INSERT INTO t(zz) VALUES (abs(1)), (1, 2)", "INSERT INTO nosuch VALUES (1 = 'x' COLLATE nope), (abs(1))",
