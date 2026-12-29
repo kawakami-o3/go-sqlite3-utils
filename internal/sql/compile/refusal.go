@@ -63,16 +63,6 @@ func (c *compiler) settle(coll string, sole bool, prog *vdbe.Program, err error)
 	return nil, refusal
 }
 
-// oneCollationError is the error found while coding stmt, c.err, if stmt
-// names one unknown collation, and refusal if it names more: sqlite3 may
-// report another one of them.
-func (c *compiler) oneCollationError(stmt any, refusal error) error {
-	if _, sole := soleUnknownCollation(stmt); !sole {
-		return refusal
-	}
-	return c.err
-}
-
 // soleUnknownCollation returns the name of the one unknown collation that
 // stmt names, as written, and whether there is exactly one such name. The
 // names are taken from the statement as parsed, before coding rewrites it

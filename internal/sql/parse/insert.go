@@ -20,6 +20,9 @@ type Insert struct {
 	// the first one without affinity); otherwise it builds a compound
 	// SELECT.
 	ValuesCoroutine bool
+	// ValuesMixed is set when only some of the rows would be a co-routine,
+	// a term of the UNION ALL of the others.
+	ValuesMixed bool
 	// WrongTerms is set when the row after Values, of a co-routine, has
 	// another number of terms (ErrValuesTerms). sqlite3 has coded Values by
 	// then, whose errors come first, and parses no further.
@@ -107,6 +110,7 @@ func (p *parser) insertStmt() (Stmt, error) {
 func (p *parser) values(ins *Insert) error {
 	p.pos++ // VALUES
 	ins.ValuesCoroutine = true
+	run := false // the row before is of a co-routine
 	for {
 		if !p.acceptPunct("(") {
 			return p.syntaxError()
@@ -125,10 +129,13 @@ func (p *parser) values(ins *Insert) error {
 				return p.syntaxError()
 			}
 		}
-		if n := len(ins.Values); n > 0 && ins.ValuesCoroutine {
-			if !parseConstant(row, true) || n == 1 && !noAffinity(ins.Values[0]) {
+		if n := len(ins.Values); n > 0 {
+			before := run
+			run = parseConstant(row, true) && (run || noAffinity(ins.Values[n-1]))
+			if !run {
+				ins.ValuesMixed = ins.ValuesMixed || before
 				ins.ValuesCoroutine = false
-			} else if len(row) != len(ins.Values[0]) {
+			} else if ins.ValuesMixed = !ins.ValuesCoroutine; len(row) != len(ins.Values[n-1]) {
 				// The parser takes the row once it has seen a token that may
 				// follow it.
 				if t := p.peek(); !(t.Is(",") || t.Is(";") || p.pos == len(p.toks)-1 || t.Keyword("ON") || t.Keyword("RETURNING")) {

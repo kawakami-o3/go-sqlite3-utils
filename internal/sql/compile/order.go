@@ -227,25 +227,15 @@ func trueFalseToken(e *parse.Expr) string {
 	return e.Text
 }
 
-// keyInfo is sqlite3KeyInfoFromExprList for the ORDER BY. A collation that
-// does not exist is reported, the last one replacing the others
-// (sqlite3ErrorMsg overwrites).
-func (c *compiler) keyInfo(terms []orderTerm) (*vdbe.KeyInfo, error) {
+// keyInfo is sqlite3KeyInfoFromExprList for the ORDER BY.
+func (c *compiler) keyInfo(terms []orderTerm) *vdbe.KeyInfo {
 	ki := &vdbe.KeyInfo{NKey: len(terms)}
-	saved := c.err
-	var last error
 	for _, t := range terms {
-		c.err = nil
-		k := c.collSeq(t.e)
-		if c.err != nil {
-			last = c.err
-		}
-		coll, _ := lookupCollation(nnColl(k))
+		coll, _ := lookupCollation(nnColl(c.collSeq(t.e)))
 		ki.Colls = append(ki.Colls, coll)
 		ki.Flags = append(ki.Flags, t.flags)
 	}
-	c.err = saved
-	return ki, last
+	return ki
 }
 
 // nnColl is the name of sqlite3ExprNNCollSeq: BINARY when there is none.

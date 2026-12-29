@@ -47,9 +47,9 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 	c.okConstFactor = false
 	rLhs := c.codeTemp(left)
 	c.okConstFactor = saved
-	coll := c.inCollation(left)
 
 	if noop {
+		coll := c.inCollation(left)
 		labelOk := c.newLabel()
 		regCkNull := 0
 		if destIfNull != destIfFalse {
@@ -84,6 +84,9 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 	}
 
 	// Step 2: a NULL left operand.
+	if c.err != nil {
+		return
+	}
 	destStep2, destStep6 := destIfFalse, 0
 	if destIfNull != destIfFalse {
 		destStep6 = c.newLabel()
@@ -107,7 +110,7 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 	c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: iTab, P2: destIfFalse})
 	r3 := c.newReg()
 	c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: 0, P3: r3})
-	c.emit(vdbe.Op{Opcode: vdbe.OpNe, P1: rLhs, P2: destIfFalse, P3: r3, P4: coll})
+	c.emit(vdbe.Op{Opcode: vdbe.OpNe, P1: rLhs, P2: destIfFalse, P3: r3, P4: c.inCollation(left)})
 	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfNull})
 	c.jumpHere(addrTruthOp)
 }

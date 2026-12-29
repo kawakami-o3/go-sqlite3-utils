@@ -130,6 +130,10 @@ type resolver struct {
 	noTable bool
 	// allowAgg is whether an aggregate function may be called (NC_AllowAgg).
 	allowAgg bool
+	// laterRow is set for the rows after the first of a co-routine VALUES,
+	// which sqlite3 codes without resolving them: likelihood() is not
+	// checked.
+	laterRow bool
 	results  []parse.ResultColumn
 	last     error // the last error reported (sqlite3ErrorMsg overwrites)
 	unsup    error // an unsupported construct, which no later error replaces

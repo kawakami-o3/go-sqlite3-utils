@@ -149,6 +149,9 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		desire = onePassSingle
 	}
 	l := c.whereBegin(w, c.plan(w, planReq{}), whereFlags{desire: desire}, colUsed(nil, where, nil), nCol)
+	if l == nil {
+		return nil, c.err
+	}
 	if l.onePass != onePassSingle {
 		c.multiWrite = true // sqlite3MultiWrite (update.c 769)
 	}
