@@ -232,12 +232,7 @@ func ParseNext(sql string, cat Catalog) (Stmt, string, error) {
 			err = p.syntaxError()
 		}
 	}
-	if p.heightErr != nil {
-		if err == nil || !(isSyntaxError(err) && p.synPos == p.heightPos) {
-			return nil, "", p.heightErr
-		}
-	}
-	if err != nil {
+	if err = p.withHeight(err); err != nil {
 		return nil, "", err
 	}
 	if t := p.peek(); t.Is(";") {

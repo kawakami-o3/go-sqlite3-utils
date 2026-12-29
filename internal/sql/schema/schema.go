@@ -118,13 +118,16 @@ type Table struct {
 	// or table constraint (NOT NULL ON CONFLICT IGNORE skips the row, an
 	// INTEGER PRIMARY KEY ON CONFLICT REPLACE overwrites the other row).
 	Conflict bool
-	// IsView is set for a view.
-	IsView bool
+	// IsView is set for a view, isVirtual for a virtual table.
+	IsView    bool
+	isVirtual bool
 	// ViewSQL is the CREATE VIEW statement of a view.
 	ViewSQL string
 	// autoIndexes is the number of automatic indexes of the table, or -1
-	// when not known.
-	autoIndexes int
+	// when not known; pkIndex is the number of that of the PRIMARY KEY of
+	// a WITHOUT ROWID table, or 0.
+	autoIndexes, pkIndex int
+	withoutRowid         bool
 }
 
 // Index is an index on a table, described as far as needed to tell which
@@ -205,31 +208,15 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 		return nil, err
 	}
 	s.Cookie = binary.BigEndian.Uint32(h[40:])
-	triggers := map[string][]Trigger{}
 	c := btree.OpenTable(p, 1, nil)
 	defer c.Close()
-	var indexes []*parse.CreateIndex
 	// What sqlite3InitCallback checks of each row (corruptSchema): the
 	// first failure is kept and the rows are read on.
 	var bad error
 	mxPage := p.PageCount()
-	// The indexes made so far (sqlite3FindIndex), by name: their table,
-	// both folded. The automatic indexes of a table whose constraints
-	// were not read are not known: unknownAuto holds the prefix of their
-	// names.
-	indexTable := map[string]string{}
-	var unknownAuto []string
-	// The root page of each index, once set, by name
-	// (sqlite3IndexHasDuplicateRootPage).
-	indexRoot := map[string]uint32{}
-	dupRoot := func(name, tbl string, root uint32) bool {
-		for n, r := range indexRoot {
-			if r == root && n != name && indexTable[n] == tbl {
-				return true
-			}
-		}
-		return false
-	}
+	ix := indexSet{byName: map[string]*indexRow{}, ofTable: map[string][]*indexRow{}}
+	// The triggers made so far, by folded name.
+	triggerNames := map[string]bool{}
 	for err = c.First(); err == nil && !c.Eof(); err = c.Next() {
 		var row [5]record.Value
 		if row, err = readSchemaRow(c); err != nil {
@@ -260,85 +247,195 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 			// An index made for a PRIMARY KEY or UNIQUE constraint when
 			// its table's row was read: the row gives its root page.
 			name := parse.FoldName(*argv[1])
-			tbl, ok := indexTable[name]
+			x, ok := ix.byName[name]
 			if !ok {
-				if !slices.ContainsFunc(unknownAuto, func(p string) bool { return strings.HasPrefix(name, p) }) {
+				if !slices.ContainsFunc(ix.unknown, func(p string) bool { return strings.HasPrefix(name, p) }) {
 					fail("orphan index")
 				}
 				continue
 			}
 			root, ok := getUInt32(*argv[3])
-			if !ok || root < 2 || root > mxPage || dupRoot(name, tbl, root) {
+			x.root = root
+			if !ok || root < 2 || root > mxPage || ix.dupRoot(x) {
 				fail("invalid rootpage")
 			}
-			indexRoot[name] = root
 			continue
 		}
 		root, ok := getUInt32(*argv[3])
 		if !ok || root > mxPage && mxPage > 0 {
 			fail("invalid rootpage")
 		}
-		// sqlite3CheckObjectName: the type, name and tbl_name columns
-		// must be those of the SQL. An index or a trigger looks for its
-		// table first. An object that fails is not made.
-		if kind, name, tbl, err := parse.ParseObjectHead(*sql); err == nil {
-			if kind == "index" || kind == "trigger" {
-				t, ok := s.tables[parse.FoldName(tbl)]
-				if !ok {
-					fail("no such table: main." + tbl)
+		// The SQL is parsed as a CREATE statement. An object that fails is
+		// not made.
+		head, err := parse.ParseObjectHead(*sql)
+		if err != nil {
+			fail(err.Error())
+			continue
+		}
+		checkName := func(name, tbl string) bool { // sqlite3CheckObjectName
+			return sameName(argv[0], head.Kind) && sameName(argv[1], name) && sameName(argv[2], tbl)
+		}
+		var t *Table
+		var view *parse.Select
+		switch head.Kind {
+		case "table", "view":
+			if head.Kind == "view" {
+				// The whole statement is parsed before its name is checked.
+				if _, view, err = parse.ParseCreateView(*sql); err != nil && parse.Reportable(err) {
+					fail(err.Error())
 					continue
 				}
-				if kind == "index" && t.IsView {
-					fail("views may not be indexed")
-					continue
-				}
-				tbl = t.Name
 			}
-			if !sameName(argv[0], kind) || !sameName(argv[1], name) || !sameName(argv[2], tbl) {
+			name := head.Name
+			if root == 1 {
+				// The row of sqlite_schema itself.
+				name = "sqlite_master"
+			} else if head.Qualified {
+				fail("corrupt database")
+				continue
+			}
+			if !checkName(name, name) {
 				fail("")
 				continue
 			}
-		}
-		var t *Table
-		switch row[0].TextString() {
-		case "table":
-			t = tableFromRow(row[:], root)
-			prefix := parse.FoldName("sqlite_autoindex_" + t.Name + "_")
-			if t.autoIndexes < 0 {
-				unknownAuto = append(unknownAuto, prefix)
+			o, exists := s.tables[parse.FoldName(name)]
+			if exists && !head.IfNotExists {
+				kind := "table"
+				if o.IsView {
+					kind = "view"
+				}
+				fail(kind + " " + head.NameToken + " already exists")
+				continue
 			}
-			for k := 1; k <= t.autoIndexes; k++ {
-				indexTable[prefix+strconv.Itoa(k)] = parse.FoldName(t.Name)
+			if _, ok := ix.byName[parse.FoldName(name)]; ok && !exists {
+				fail("there is already an index named " + name)
+				continue
 			}
-		case "view":
-			name := row[1].TextString()
-			t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name), IsView: true,
-				ViewSQL: row[4].TextString()}
+			if head.Kind == "table" {
+				ct, err := parse.ParseCreateTable(*sql, exists)
+				if err != nil && parse.Reportable(err) {
+					fail(err.Error())
+					continue
+				}
+				if !exists {
+					t = tableFromRow(*argv[1], root, ct, err)
+					t.isVirtual = head.Virtual
+					ix.addAutomatic(t)
+				}
+			} else if !exists {
+				// sqlite3FixSelect.
+				if view != nil && view.From != nil && view.From.Schema != "" && !parse.EqualName(view.From.Schema, "main") {
+					fail("view " + head.NameToken + " cannot reference objects in database " + view.From.Schema)
+					continue
+				}
+				if root != 0 {
+					fail("")
+					continue
+				}
+				name := *argv[1]
+				t = &Table{Name: name, RowidAlias: -1, Unsupported: fmt.Errorf("unsupported: view %s", name), IsView: true,
+					ViewSQL: *sql}
+			}
 		case "index":
-			name := parse.FoldName(row[1].TextString())
-			indexTable[name] = parse.FoldName(row[2].TextString())
-			indexRoot[name] = root
-			ci, err := parse.ParseCreateIndex(row[4].TextString())
+			ci, err := parse.ParseCreateIndex(*sql)
+			if err == nil {
+				err = ci.CheckNulls()
+			}
 			if err != nil {
-				ci = &parse.CreateIndex{Table: row[2].TextString(), Opaque: true}
+				fail(err.Error())
+				continue
 			}
-			ci.Table = row[2].TextString()
-			indexes = append(indexes, ci)
-			continue
+			if head.Qualified {
+				fail("corrupt database")
+				continue
+			}
+			on, ok := s.tables[parse.FoldName(ci.Table)]
+			switch {
+			case !ok:
+				fail("no such table: main." + ci.Table)
+				continue
+			case on.IsView:
+				fail("views may not be indexed")
+				continue
+			case on.isVirtual:
+				fail("virtual tables may not be indexed")
+				continue
+			case !checkName(head.Name, on.masterName()):
+				fail("")
+				continue
+			}
+			name := parse.FoldName(head.Name)
+			if _, ok := ix.byName[name]; ok {
+				if head.IfNotExists {
+					fail("")
+				} else {
+					fail("index " + head.Name + " already exists")
+				}
+				continue
+			}
+			if on.Columns != nil {
+				if err := ci.Check(on.masterName(), on.hasColumn, !on.withoutRowid); err != nil {
+					fail(err.Error())
+					continue
+				}
+			}
+			if x := ix.add(name, parse.FoldName(on.Name), root); ix.dupRoot(x) {
+				fail("invalid rootpage")
+				continue
+			}
+			on.Indexes = append(on.Indexes, Index{Columns: ci.Columns, Opaque: ci.Opaque})
 		case "trigger":
-			// A trigger whose event cannot be read fires on every
-			// statement (Op "").
-			var tr Trigger
-			if op, cols, err := parse.ParseTriggerEvent(row[4].TextString()); err == nil {
-				tr = Trigger{Op: op, Columns: cols}
+			ct, err := parse.ParseCreateTrigger(*sql)
+			if err != nil {
+				fail(err.Error())
+				continue
 			}
-			name := parse.FoldName(row[2].TextString())
-			triggers[name] = append(triggers[name], tr)
-			continue
-		default:
+			if head.Qualified {
+				fail("corrupt database")
+				continue
+			}
+			on, ok := s.tables[parse.FoldName(ct.Table)]
+			switch {
+			case !ok:
+				fail("no such table: main." + ct.Table)
+				continue
+			case on.isVirtual:
+				fail("cannot create triggers on virtual tables")
+				continue
+			case !checkName(head.Name, on.masterName()):
+				fail("")
+				continue
+			case triggerNames[parse.FoldName(head.Name)]:
+				if head.IfNotExists {
+					fail("")
+				} else {
+					fail("trigger " + head.NameToken + " already exists")
+				}
+				continue
+			case len(on.Name) >= 7 && parse.EqualName(on.Name[:7], "sqlite_"):
+				fail("cannot create trigger on system table")
+				continue
+			case on.IsView && ct.Time != "INSTEAD OF":
+				fail("cannot create " + ct.Time + " trigger on view: " + ct.Table)
+				continue
+			case !on.IsView && ct.Time == "INSTEAD OF":
+				fail("cannot create INSTEAD OF trigger on table: " + ct.Table)
+				continue
+			case ct.BodyErr != nil:
+				fail(ct.BodyErr.Error())
+				continue
+			}
+			triggerNames[parse.FoldName(head.Name)] = true
+			on.HasTriggers = true
+			on.Triggers = append(on.Triggers, Trigger{Op: ct.Op, Columns: ct.Columns})
+		}
+		if parse.StoredTail(*sql, head.Kind == "trigger") {
+			fail("")
 			continue
 		}
-		s.tables[parse.FoldName(t.Name)] = t
+		if t != nil {
+			s.tables[parse.FoldName(t.Name)] = t
+		}
 	}
 	if bad != nil {
 		return nil, bad
@@ -346,19 +443,64 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name, trs := range triggers {
-		if t, ok := s.tables[name]; ok {
-			t.HasTriggers = true
-			t.Triggers = trs
-		}
-	}
-	// Index rows may come before their table's row.
-	for _, ci := range indexes {
-		if t, ok := s.tables[parse.FoldName(ci.Table)]; ok {
-			t.Indexes = append(t.Indexes, Index{Columns: ci.Columns, Opaque: ci.Opaque})
-		}
-	}
 	return s, nil
+}
+
+// indexRow is an index made while reading the schema. Its root is 0 until
+// the row that gives it is read.
+type indexRow struct {
+	table string // folded
+	root  uint32
+}
+
+// indexSet holds the indexes made so far (sqlite3FindIndex), by folded name
+// and by folded table name.
+type indexSet struct {
+	byName  map[string]*indexRow
+	ofTable map[string][]*indexRow
+	// unknown holds the prefix of the names of the automatic indexes of
+	// each table whose constraints were not read.
+	unknown []string
+}
+
+func (s *indexSet) add(name, table string, root uint32) *indexRow {
+	x := &indexRow{table: table, root: root}
+	s.byName[name] = x
+	s.ofTable[table] = append(s.ofTable[table], x)
+	return x
+}
+
+// addAutomatic adds the indexes of the constraints of t. That of the
+// PRIMARY KEY of a WITHOUT ROWID table is the table itself.
+func (s *indexSet) addAutomatic(t *Table) {
+	prefix := parse.FoldName("sqlite_autoindex_" + t.Name + "_")
+	if t.autoIndexes < 0 {
+		s.unknown = append(s.unknown, prefix)
+	}
+	for k := 1; k <= t.autoIndexes; k++ {
+		root := uint32(0)
+		if k == t.pkIndex {
+			root = t.Root
+		}
+		s.add(prefix+strconv.Itoa(k), parse.FoldName(t.Name), root)
+	}
+}
+
+// dupRoot is sqlite3IndexHasDuplicateRootPage.
+func (s *indexSet) dupRoot(x *indexRow) bool {
+	return slices.ContainsFunc(s.ofTable[x.table], func(o *indexRow) bool { return o != x && o.root == x.root })
+}
+
+// masterName is the name sqlite3 has for t.
+func (t *Table) masterName() string {
+	if t.Root == 1 {
+		return "sqlite_master"
+	}
+	return t.Name
+}
+
+func (t *Table) hasColumn(name string) bool {
+	return slices.ContainsFunc(t.Columns, func(c Column) bool { return parse.EqualName(c.Name, name) })
 }
 
 // readSchemaRow reads the five columns of the row of sqlite_schema at c as
@@ -437,61 +579,6 @@ func sameName(a *string, b string) bool {
 	return a != nil && parse.EqualName(*a, b)
 }
 
-// autoIndexCount is the number of automatic indexes sqlite3 makes for the
-// constraints of a table: one for each PRIMARY KEY that is not the rowid
-// and each UNIQUE, but one for constraints of the same columns with the
-// same collations (sqlite3CreateIndex, ASC and DESC alike). ok is false
-// when a constraint is not a list of the table's columns.
-func autoIndexCount(ct *parse.CreateTable, t *Table) (n int, ok bool) {
-	type key struct {
-		cols  []int
-		colls []string
-	}
-	var keys []key
-	add := func(names, colls []string) bool {
-		var k key
-		for i, name := range names {
-			c := slices.IndexFunc(t.Columns, func(col Column) bool { return parse.EqualName(col.Name, name) })
-			if name == "" || c < 0 {
-				return false
-			}
-			coll := ""
-			if i < len(colls) {
-				coll = colls[i]
-			}
-			if coll == "" {
-				coll = t.Columns[c].Collate
-			}
-			if coll == "" {
-				coll = "BINARY"
-			}
-			k.cols, k.colls = append(k.cols, c), append(k.colls, coll)
-		}
-		if !slices.ContainsFunc(keys, func(o key) bool {
-			return slices.Equal(o.cols, k.cols) && slices.EqualFunc(o.colls, k.colls, parse.EqualName)
-		}) {
-			keys = append(keys, k)
-		}
-		return true
-	}
-	for i, cd := range ct.Columns {
-		if cd.Unique || cd.PrimaryKey && i != t.RowidAlias {
-			add([]string{cd.Name}, nil)
-		}
-	}
-	if len(ct.PrimaryKey) > 0 && !(len(ct.PrimaryKey) == 1 && t.RowidAlias >= 0) {
-		if !add(ct.PrimaryKey, ct.PrimaryKeyCollate) {
-			return 0, false
-		}
-	}
-	for i, u := range ct.Unique {
-		if !add(u, ct.UniqueCollate[i]) {
-			return 0, false
-		}
-	}
-	return len(keys), true
-}
-
 func lower(b byte) byte {
 	if 'A' <= b && b <= 'Z' {
 		return b + 'a' - 'A'
@@ -499,9 +586,10 @@ func lower(b byte) byte {
 	return b
 }
 
-func tableFromRow(row []record.Value, root uint32) *Table {
-	t := &Table{Name: row[1].TextString(), Root: root, RowidAlias: -1, autoIndexes: -1}
-	ct, err := parse.ParseCreateTable(row[4].TextString())
+// tableFromRow is the table called name of the parsed SQL ct, or, with
+// err, one whose SQL this package cannot read.
+func tableFromRow(name string, root uint32, ct *parse.CreateTable, err error) *Table {
+	t := &Table{Name: name, Root: root, RowidAlias: -1, autoIndexes: -1}
 	if err != nil {
 		t.Unsupported = fmt.Errorf("table %s: %w", t.Name, err)
 		return t
@@ -521,15 +609,15 @@ func tableFromRow(row []record.Value, root uint32) *Table {
 		t.Columns = append(t.Columns, Column{Name: cd.Name, Type: cd.Type, Affinity: AffinityOf(cd.Type), HasDefault: cd.HasDefault, NotNull: cd.NotNull, Collate: cd.Collate, Default: cd.Default, DefaultUnusable: cd.DefaultUnusable})
 		// A column-constraint INTEGER PRIMARY KEY is an alias for the rowid,
 		// except INTEGER PRIMARY KEY DESC (a quirk kept for compatibility).
-		if cd.PrimaryKey && !cd.PKDesc && parse.EqualName(cd.Type, "INTEGER") {
+		if cd.PrimaryKey && !cd.PKDesc && cd.StdType && parse.EqualName(cd.Type, "INTEGER") {
 			t.RowidAlias = i
 		}
 	}
 	// A table-constraint PRIMARY KEY on a single INTEGER column is an alias
 	// too, with or without DESC.
 	if len(ct.PrimaryKey) == 1 {
-		for i, col := range t.Columns {
-			if parse.EqualName(col.Name, ct.PrimaryKey[0]) && parse.EqualName(col.Type, "INTEGER") {
+		for i, cd := range ct.Columns {
+			if parse.EqualName(cd.Name, ct.PrimaryKey[0]) && cd.StdType && parse.EqualName(cd.Type, "INTEGER") {
 				t.RowidAlias = i
 			}
 		}
@@ -547,10 +635,10 @@ func tableFromRow(row []record.Value, root uint32) *Table {
 	for _, u := range ct.Unique {
 		t.Indexes = append(t.Indexes, Index{Columns: u})
 	}
-	// A WITHOUT ROWID table's PRIMARY KEY index has no row, and may be
-	// made last.
-	if n, ok := autoIndexCount(ct, t); ok && !ct.WithoutRowid {
-		t.autoIndexes = n
+	t.autoIndexes = ct.AutoIndexes
+	t.withoutRowid = ct.WithoutRowid
+	if ct.WithoutRowid {
+		t.pkIndex = ct.PKIndex
 	}
 	return t
 }

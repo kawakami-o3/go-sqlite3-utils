@@ -200,13 +200,20 @@ func errorMessage(line string) (string, bool) {
 // message of each error.
 func RunAll(t testing.TB, path, sql string) (errMsgs []string) {
 	t.Helper()
-	_, errOut, _ := run(t, path, ".bail off\n"+sql)
+	_, errMsgs = RunBoth(t, path, sql)
+	return errMsgs
+}
+
+// RunBoth is like RunAll, and returns the output too.
+func RunBoth(t testing.TB, path, sql string) (stdout string, errMsgs []string) {
+	t.Helper()
+	stdout, errOut, _ := run(t, path, ".bail off\n"+sql)
 	for _, line := range strings.Split(errOut, "\n") {
 		if msg, ok := errorMessage(line); ok {
 			errMsgs = append(errMsgs, msg)
 		}
 	}
-	return errMsgs
+	return stdout, errMsgs
 }
 
 // RunUnsafe is like Run, with sqlite3's --unsafe-testing option, which

@@ -38,10 +38,13 @@ type OrderTerm struct {
 // could use the index.
 type CreateIndex struct {
 	Table   string
-	Columns []string // indexed columns, in order
+	Columns []string // indexed columns, in order ("" for an expression)
 	// Opaque is set for an index sqlite3 may use in ways not described by
 	// Columns: one on expressions or a partial index.
 	Opaque bool
+
+	terms sortCols
+	where *Expr
 }
 
 func (*Explain) stmt() {}
@@ -58,9 +61,9 @@ type parser struct {
 	// stk counts the entries sqlite3's LALR parser would hold on its stack
 	// below the construct being parsed (see need).
 	stk int
-	// heightErr is the first expression found too tall, reported (as
-	// sqlite3 does) unless a syntax error comes at the token where it was
-	// found, heightPos.
+	// heightErr is the first expression found too tall, or the first error
+	// recorded by fail, reported (as sqlite3 does) unless a syntax error
+	// comes at the token where it was found, heightPos.
 	heightErr error
 	heightPos int
 	synPos    int // the token of the last syntax error
@@ -69,6 +72,9 @@ type parser struct {
 	// cat, if set, answers the semantic checks of CREATE TABLE.
 	loading bool
 	cat     Catalog
+	// exists is set while reading the schema for a CREATE TABLE IF NOT
+	// EXISTS that does nothing.
+	exists bool
 }
 
 func (p *parser) peek() Token { return p.toks[p.pos] }
@@ -164,15 +170,21 @@ func Parse(sql string) (Stmt, error) {
 		return nil, err
 	}
 	s, err := p.parse()
-	if p.heightErr != nil {
-		// sqlite3 notices the height when it reduces the expression, on
-		// the token after it; only a syntax error on that same token is
-		// reported instead, and parsing stops at the next one.
-		if err == nil || !(isSyntaxError(err) && p.synPos == p.heightPos) {
-			return nil, p.heightErr
-		}
+	if err = p.withHeight(err); err != nil {
+		return nil, err
 	}
-	return s, err
+	return s, nil
+}
+
+// withHeight returns the error of a parse that ended with err: that of an
+// expression too tall, if there was one. sqlite3 notices the height when it
+// reduces the expression, on the token after it; only a syntax error on
+// that same token is reported instead, and parsing stops at the next one.
+func (p *parser) withHeight(err error) error {
+	if p.heightErr != nil && !(err != nil && isSyntaxError(err) && p.synPos == p.heightPos) {
+		return p.heightErr
+	}
+	return err
 }
 
 func isSyntaxError(err error) bool {
@@ -439,85 +451,6 @@ func (p *parser) resultColumn() (ResultColumn, error) {
 	return rc, nil
 }
 
-// ParseCreateIndex parses a `CREATE INDEX` statement as stored in
-// sqlite_schema.
-func ParseCreateIndex(sql string) (*CreateIndex, error) {
-	p, err := newParser(sql)
-	if err != nil {
-		return nil, err
-	}
-	if err := p.expectKeyword("CREATE"); err != nil {
-		return nil, err
-	}
-	p.acceptKeyword("UNIQUE")
-	if err := p.expectKeyword("INDEX"); err != nil {
-		return nil, err
-	}
-	if p.acceptKeyword("IF") {
-		p.acceptKeyword("NOT")
-		p.acceptKeyword("EXISTS")
-	}
-	if _, err := p.qualifiedName(); err != nil {
-		return nil, err
-	}
-	if err := p.expectKeyword("ON"); err != nil {
-		return nil, err
-	}
-	ci := &CreateIndex{}
-	if ci.Table, err = p.name(); err != nil {
-		return nil, err
-	}
-	if err := p.expectPunct("("); err != nil {
-		return nil, err
-	}
-	for {
-		// A plain column is a name followed by COLLATE x, ASC, DESC, a
-		// comma or the closing parenthesis; anything else is an expression.
-		t := p.peek()
-		plain := t.Name()
-		if plain {
-			p.pos++
-		}
-		for d := 0; ; {
-			t := p.peek()
-			if t.Kind == EOF {
-				return nil, p.errorf("unterminated index")
-			}
-			if d == 0 && t.Kind == Punct && (t.Text == "," || t.Text == ")") {
-				break
-			}
-			switch {
-			case t.Kind == Punct && t.Text == "(":
-				d++
-				plain = false
-			case t.Kind == Punct && t.Text == ")":
-				d--
-			case t.Keyword("COLLATE"):
-				p.pos++
-			case t.Keyword("ASC") || t.Keyword("DESC"):
-			default:
-				plain = false
-			}
-			p.pos++
-		}
-		if plain {
-			ci.Columns = append(ci.Columns, t.Text)
-		} else {
-			ci.Opaque = true
-		}
-		if p.acceptPunct(")") {
-			break
-		}
-		if err := p.expectPunct(","); err != nil {
-			return nil, err
-		}
-	}
-	if p.peek().Kind != EOF {
-		ci.Opaque = true // WHERE: a partial index
-	}
-	return ci, nil
-}
-
 // skipParens skips a balanced (...) group starting at the current token.
 func (p *parser) skipParens() error {
 	depth := 0
@@ -535,212 +468,4 @@ func (p *parser) skipParens() error {
 			}
 		}
 	}
-}
-
-// ParseCreateView parses a `CREATE VIEW` statement as stored in
-// sqlite_schema and returns its column list (nil without one) and SELECT.
-func ParseCreateView(sql string) (names []string, sel *Select, err error) {
-	p, err := newParser(sql)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := p.expectKeyword("CREATE"); err != nil {
-		return nil, nil, err
-	}
-	if !p.acceptKeyword("TEMP") {
-		p.acceptKeyword("TEMPORARY")
-	}
-	if err := p.expectKeyword("VIEW"); err != nil {
-		return nil, nil, err
-	}
-	if p.acceptKeyword("IF") {
-		p.acceptKeyword("NOT")
-		p.acceptKeyword("EXISTS")
-	}
-	if _, err := p.qualifiedName(); err != nil {
-		return nil, nil, err
-	}
-	if p.acceptPunct("(") {
-		for {
-			// COLLATE, ASC and DESC are errors in CREATE VIEW, and let
-			// through in a stored one.
-			n := p.peek()
-			if !p.isNm(p.pos) {
-				return nil, nil, p.syntaxError()
-			}
-			p.pos++
-			names = append(names, n.Text)
-			if p.acceptPunct(")") {
-				break
-			}
-			if !p.acceptPunct(",") {
-				return nil, nil, unsupportedf("a view whose column list has more than names")
-			}
-		}
-	}
-	if err := p.expectKeyword("AS"); err != nil {
-		return nil, nil, err
-	}
-	if !p.peek().Keyword("SELECT") {
-		return nil, nil, unsupportedf("a view that is not a simple SELECT")
-	}
-	s, err := p.selectStmt()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := p.end(); err != nil {
-		return nil, nil, err
-	}
-	if p.heightErr != nil {
-		return nil, nil, p.heightErr
-	}
-	return names, s.(*Select), nil
-}
-
-// ParseTriggerEvent reads the head of a `CREATE TRIGGER` statement as
-// stored in sqlite_schema: the statement the trigger fires on (DELETE,
-// INSERT or UPDATE) and the columns of UPDATE OF (nil without OF).
-func ParseTriggerEvent(sql string) (op string, cols []string, err error) {
-	p, err := newParser(sql)
-	if err != nil {
-		return "", nil, err
-	}
-	if err := p.expectKeyword("CREATE"); err != nil {
-		return "", nil, err
-	}
-	if !p.acceptKeyword("TEMP") {
-		p.acceptKeyword("TEMPORARY")
-	}
-	if err := p.expectKeyword("TRIGGER"); err != nil {
-		return "", nil, err
-	}
-	if p.acceptKeyword("IF") {
-		if err := p.expectKeyword("NOT"); err != nil {
-			return "", nil, err
-		}
-		if err := p.expectKeyword("EXISTS"); err != nil {
-			return "", nil, err
-		}
-	}
-	if _, err := p.qualifiedName(); err != nil {
-		return "", nil, err
-	}
-	switch {
-	case p.acceptKeyword("BEFORE"), p.acceptKeyword("AFTER"):
-	case p.acceptKeyword("INSTEAD"):
-		if err := p.expectKeyword("OF"); err != nil {
-			return "", nil, err
-		}
-	}
-	switch t := p.peek(); {
-	case t.Keyword("DELETE"), t.Keyword("INSERT"):
-		p.pos++
-		op = UpperName(t.Text)
-	case t.Keyword("UPDATE"):
-		p.pos++
-		op = "UPDATE"
-		if p.acceptKeyword("OF") {
-			for {
-				c, err := p.name()
-				if err != nil {
-					return "", nil, err
-				}
-				cols = append(cols, c)
-				if !p.acceptPunct(",") {
-					break
-				}
-			}
-		}
-	default:
-		return "", nil, p.syntaxError()
-	}
-	if err := p.expectKeyword("ON"); err != nil {
-		return "", nil, err
-	}
-	return op, cols, nil
-}
-
-// ParseObjectHead reads the head of a CREATE statement as stored in
-// sqlite_schema: the kind of object ("table", "view", "index" or
-// "trigger"), its name and, for an index or a trigger, the name of its
-// table (the name itself for a table or a view). A name qualified by a
-// schema other than main is an error.
-func ParseObjectHead(sql string) (kind, name, table string, err error) {
-	p, err := newParser(sql)
-	if err != nil {
-		return "", "", "", err
-	}
-	if err := p.expectKeyword("CREATE"); err != nil {
-		return "", "", "", err
-	}
-	if !p.acceptKeyword("TEMP") {
-		p.acceptKeyword("TEMPORARY")
-	}
-	unique := p.acceptKeyword("UNIQUE")
-	switch t := p.peek(); {
-	case t.Keyword("TABLE") && !unique, t.Keyword("VIEW") && !unique, t.Keyword("INDEX"), t.Keyword("TRIGGER") && !unique:
-		p.pos++
-		kind = strings.ToLower(t.Text)
-	default:
-		return "", "", "", p.syntaxError()
-	}
-	if p.acceptKeyword("IF") {
-		if err := p.expectKeyword("NOT"); err != nil {
-			return "", "", "", err
-		}
-		if err := p.expectKeyword("EXISTS"); err != nil {
-			return "", "", "", err
-		}
-	}
-	qname := func() (string, error) {
-		n, err := p.name()
-		if err != nil {
-			return "", err
-		}
-		if p.acceptPunct(".") {
-			if !EqualName(n, "main") {
-				return "", unsupportedf("schema %s", n)
-			}
-			return p.name()
-		}
-		return n, nil
-	}
-	if name, err = qname(); err != nil {
-		return "", "", "", err
-	}
-	switch kind {
-	case "table", "view":
-		return kind, name, name, nil
-	case "trigger":
-		switch {
-		case p.acceptKeyword("BEFORE"), p.acceptKeyword("AFTER"):
-		case p.acceptKeyword("INSTEAD"):
-			if err := p.expectKeyword("OF"); err != nil {
-				return "", "", "", err
-			}
-		}
-		switch {
-		case p.acceptKeyword("DELETE"), p.acceptKeyword("INSERT"):
-		case p.acceptKeyword("UPDATE"):
-			if p.acceptKeyword("OF") {
-				for {
-					if _, err := p.name(); err != nil {
-						return "", "", "", err
-					}
-					if !p.acceptPunct(",") {
-						break
-					}
-				}
-			}
-		default:
-			return "", "", "", p.syntaxError()
-		}
-	}
-	if err := p.expectKeyword("ON"); err != nil {
-		return "", "", "", err
-	}
-	if table, err = qname(); err != nil {
-		return "", "", "", err
-	}
-	return kind, name, table, nil
 }
