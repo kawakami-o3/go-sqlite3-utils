@@ -54,6 +54,10 @@ const (
 	// one call to the next with the same arguments (neither
 	// SQLITE_FUNC_CONSTANT nor SQLITE_FUNC_SLOCHNG).
 	varyingFuncs = "changes last_insert_rowid random randomblob total_changes"
+	// slowFuncs keep their value for one statement only
+	// (SQLITE_FUNC_SLOCHNG without SQLITE_FUNC_CONSTANT).
+	slowFuncs = "current_date current_time current_timestamp sqlite_compileoption_get " +
+		"sqlite_compileoption_used sqlite_source_id sqlite_version"
 	// shellFuncs are not of the library, but the shell or an extension
 	// built with it: a call is neither known to fail nor to work.
 	shellFuncs = "base64 base85 decimal decimal_add decimal_cmp decimal_exp decimal_mul decimal_pow2 " +
@@ -118,6 +122,13 @@ func Find(name string, n int) (def Def, ok, exists bool) {
 func Constant(name string, n int) bool {
 	def, ok, _ := Find(name, n)
 	return ok && def.Kind == Scalar && !slices.Contains(strings.Fields(varyingFuncs), fold(name))
+}
+
+// Deterministic reports whether a call of the function called name with n
+// arguments may be stored in an index or a generated column
+// (SQLITE_FUNC_CONSTANT).
+func Deterministic(name string, n int) bool {
+	return Constant(name, n) && !slices.Contains(strings.Fields(slowFuncs), fold(name))
 }
 
 // fold is parse.FoldName.

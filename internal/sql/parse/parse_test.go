@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestParseTriggerEvent(t *testing.T) {
+func TestParseCreateTrigger(t *testing.T) {
 	for _, c := range []struct {
 		sql, op string
 		cols    []string
@@ -16,13 +16,15 @@ func TestParseTriggerEvent(t *testing.T) {
 		{"CREATE TEMPORARY TRIGGER x BEFORE UPDATE OF a, \"B c\" ON t BEGIN SELECT 1; END", "UPDATE", []string{"a", "B c"}},
 		{"CREATE TRIGGER x INSTEAD OF UPDATE OF zz ON v BEGIN SELECT 1; END", "UPDATE", []string{"zz"}},
 	} {
-		op, cols, err := ParseTriggerEvent(c.sql)
-		if err != nil || op != c.op || !slices.Equal(cols, c.cols) {
-			t.Errorf("%s: %q %q %v, want %q %q", c.sql, op, cols, err, c.op, c.cols)
+		ct, err := ParseCreateTrigger(c.sql)
+		if err != nil || ct.BodyErr != nil {
+			t.Errorf("%s: %v", c.sql, err)
+		} else if ct.Op != c.op || !slices.Equal(ct.Columns, c.cols) {
+			t.Errorf("%s: %q %q, want %q %q", c.sql, ct.Op, ct.Columns, c.op, c.cols)
 		}
 	}
 	for _, sql := range []string{"CREATE TRIGGER x AFTER ON t", "CREATE TRIGGER x INSTEAD UPDATE ON t", "CREATE TRIGGER x UPDATE OF ON t", "CREATE TABLE t(a)"} {
-		if _, _, err := ParseTriggerEvent(sql); err == nil {
+		if _, err := ParseCreateTrigger(sql); err == nil {
 			t.Errorf("%s: no error", sql)
 		}
 	}

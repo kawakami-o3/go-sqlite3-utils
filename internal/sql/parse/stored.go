@@ -1,0 +1,724 @@
+package parse
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
+)
+
+// This file parses the CREATE statements of sqlite_schema as sqlite3 does
+// when it reads the schema (sqlite3InitCallback), with its checks.
+
+// Reportable reports whether err, from one of the functions here, is an
+// error sqlite3 reports as well: not the refusal of something this package
+// does not support, nor the parser's stack limit, which is only estimated
+// for the statements here.
+func Reportable(err error) bool {
+	m := err.Error()
+	return !strings.HasPrefix(m, "unsupported:") && m != "Recursion limit"
+}
+
+// fail records err, an error of a semantic action, while reading the schema,
+// and lets the parser go on; sqlite3 runs the action at the token after the
+// phrase, and reports a syntax error at that token instead (see withHeight).
+// Otherwise it returns err.
+func (p *parser) fail(err error) error {
+	if err == nil || !p.loading {
+		return err
+	}
+	if p.heightErr == nil {
+		p.heightErr, p.heightPos = err, p.pos
+	}
+	return nil
+}
+
+// storedEnd checks that the statement ends here. The text after its ";" is
+// not read (see StoredTail).
+func (p *parser) storedEnd() error {
+	if t := p.peek(); t.Kind != EOF && !t.Is(";") {
+		return p.syntaxError()
+	}
+	return nil
+}
+
+// StoredTail reports whether sql has text after the ";" that ends its
+// statement, be it only a space. sqlite3 stops reading there. The
+// statements inside a trigger end with ";" too: that of the trigger comes
+// after "; END".
+func StoredTail(sql string, trigger bool) bool {
+	toks, err := Lex(sql)
+	if err != nil {
+		return false
+	}
+	for i := 0; i < len(toks); i++ {
+		if toks[i].Is(";") && (!trigger || i >= 2 && toks[i-1].Keyword("END") && toks[i-2].Is(";")) {
+			return toks[i].End < len(sql)
+		}
+	}
+	return false
+}
+
+// ObjectHead is the start of a CREATE statement.
+type ObjectHead struct {
+	Kind string // "table", "view", "index" or "trigger"
+	Name string
+	// NameToken is the name as written, with its quotes.
+	NameToken string
+	// Qualified is set for a name with a schema, which the statements of
+	// sqlite_schema never have.
+	Qualified   bool
+	IfNotExists bool
+	Virtual     bool // CREATE VIRTUAL TABLE
+}
+
+// ParseObjectHead reads a CREATE statement up to the name, and for a table
+// checks what follows it.
+func ParseObjectHead(sql string) (*ObjectHead, error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return nil, err
+	}
+	h, err := p.objectHead()
+	if err != nil {
+		return nil, err
+	}
+	// The name of a table is checked before the rest is parsed, but after
+	// the token that follows it.
+	if h.Virtual {
+		if err := p.expectKeyword("USING"); err != nil {
+			return nil, err
+		}
+		if _, err := p.nm(); err != nil {
+			return nil, err
+		}
+	} else if h.Kind == "table" && !p.peek().Is("(") && !p.peek().Keyword("AS") {
+		return nil, p.syntaxError()
+	}
+	return h, nil
+}
+
+func (p *parser) objectHead() (*ObjectHead, error) {
+	if err := p.expectKeyword("CREATE"); err != nil {
+		return nil, err
+	}
+	h := &ObjectHead{}
+	temp := p.acceptKeyword("TEMP") || p.acceptKeyword("TEMPORARY")
+	t := p.peek()
+	switch {
+	case t.Keyword("TABLE"), t.Keyword("VIEW"), t.Keyword("TRIGGER"), t.Keyword("INDEX") && !temp:
+		p.pos++
+		h.Kind = strings.ToLower(t.Text)
+	case t.Keyword("UNIQUE") && !temp:
+		p.pos++
+		if err := p.expectKeyword("INDEX"); err != nil {
+			return nil, err
+		}
+		h.Kind = "index"
+	case t.Keyword("VIRTUAL") && !temp:
+		p.pos++
+		if err := p.expectKeyword("TABLE"); err != nil {
+			return nil, err
+		}
+		h.Kind, h.Virtual = "table", true
+	default:
+		return nil, p.syntaxError()
+	}
+	if p.acceptKeyword("IF") {
+		if err := p.expectKeyword("NOT"); err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword("EXISTS"); err != nil {
+			return nil, err
+		}
+		h.IfNotExists = true
+	}
+	n, err := p.nm()
+	if err != nil {
+		return nil, err
+	}
+	if p.acceptPunct(".") {
+		h.Qualified = true
+		if n, err = p.nm(); err != nil {
+			return nil, err
+		}
+	}
+	h.Name, h.NameToken = n.Text, p.sql[n.Pos:n.End]
+	return h, nil
+}
+
+// nm reads a name.
+func (p *parser) nm() (Token, error) {
+	if !p.isNm(p.pos) {
+		return Token{}, p.syntaxError()
+	}
+	return p.next(), nil
+}
+
+// ParseCreateIndex parses a CREATE INDEX statement of sqlite_schema. Terms
+// and a WHERE this package cannot read are skipped.
+func ParseCreateIndex(sql string) (*CreateIndex, error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return nil, err
+	}
+	p.loading = true
+	ci, err := p.createIndex()
+	if err = p.withHeight(err); err != nil {
+		return nil, err
+	}
+	return ci, nil
+}
+
+func (p *parser) createIndex() (*CreateIndex, error) {
+	if _, err := p.objectHead(); err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("ON"); err != nil {
+		return nil, err
+	}
+	n, err := p.nm()
+	if err != nil {
+		return nil, err
+	}
+	ci := &CreateIndex{Table: n.Text}
+	if !p.peek().Is("(") {
+		return nil, p.syntaxError()
+	}
+	if ci.terms, err = p.sortlist(false); err != nil {
+		return nil, err
+	}
+	ci.Columns = ci.terms.names
+	if p.acceptKeyword("WHERE") {
+		ci.Opaque = true
+		ci.where, err = p.expr(precOr)
+		if err != nil {
+			if Reportable(err) {
+				return nil, err
+			}
+			ci.where = nil
+			return ci, nil
+		}
+	}
+	return ci, p.storedEnd()
+}
+
+// CheckNulls is sqlite3HasExplicitNulls, the first check of
+// sqlite3CreateIndex.
+func (ci *CreateIndex) CheckNulls() error { return ci.terms.checkNulls() }
+
+func (sc *sortCols) checkNulls() error {
+	if sc.nulls != "" {
+		return fmt.Errorf("unsupported use of NULLS %s", sc.nulls)
+	}
+	return nil
+}
+
+// Check makes the checks of sqlite3CreateIndex of the names in the WHERE
+// and the terms, hasColumn telling the columns of the table, and marks as
+// opaque an index with a term that is no column. rowid is set for a table
+// with a rowid.
+func (ci *CreateIndex) Check(table string, hasColumn func(string) bool, rowid bool) error {
+	r := &selfResolver{table: table, hasColumn: hasColumn, rowid: rowid, in: inWhere}
+	r.resolve(ci.where)
+	r.rowid, r.in = false, inIndex
+	for i, x := range ci.terms.exprs {
+		r.resolve(stringToID(x))
+		if r.err != nil {
+			return r.err
+		}
+		if n := ci.Columns[i]; n == "" || !hasColumn(n) {
+			ci.Opaque = true
+		}
+	}
+	return nil
+}
+
+// CreateTrigger is a CREATE TRIGGER statement of sqlite_schema.
+type CreateTrigger struct {
+	Table string
+	Time  string // "BEFORE", "AFTER" or "INSTEAD OF"
+	// Op is the statement the trigger fires on (DELETE, INSERT or UPDATE)
+	// and Columns the columns of UPDATE OF (nil without OF).
+	Op      string
+	Columns []string
+	// BodyErr is an error found after BEGIN. sqlite3 checks the names of
+	// the head before it. The statements themselves are not read.
+	BodyErr error
+}
+
+// ParseCreateTrigger parses a CREATE TRIGGER statement of sqlite_schema.
+func ParseCreateTrigger(sql string) (*CreateTrigger, error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return nil, err
+	}
+	ct, err := p.createTrigger()
+	if err = p.withHeight(err); err != nil {
+		return nil, err
+	}
+	return ct, nil
+}
+
+func (p *parser) createTrigger() (*CreateTrigger, error) {
+	if _, err := p.objectHead(); err != nil {
+		return nil, err
+	}
+	ct := &CreateTrigger{Time: "BEFORE"}
+	switch {
+	case p.acceptKeyword("BEFORE"):
+	case p.acceptKeyword("AFTER"):
+		ct.Time = "AFTER"
+	case p.acceptKeyword("INSTEAD"):
+		if err := p.expectKeyword("OF"); err != nil {
+			return nil, err
+		}
+		ct.Time = "INSTEAD OF"
+	}
+	switch t := p.peek(); {
+	case t.Keyword("DELETE"), t.Keyword("INSERT"), t.Keyword("UPDATE"):
+		p.pos++
+		ct.Op = UpperName(t.Text)
+	default:
+		return nil, p.syntaxError()
+	}
+	if ct.Op == "UPDATE" && p.acceptKeyword("OF") {
+		for {
+			n, err := p.nm()
+			if err != nil {
+				return nil, err
+			}
+			ct.Columns = append(ct.Columns, n.Text)
+			if !p.acceptPunct(",") {
+				break
+			}
+		}
+	}
+	if err := p.expectKeyword("ON"); err != nil {
+		return nil, err
+	}
+	n, err := p.nm()
+	if err != nil {
+		return nil, err
+	}
+	if p.acceptPunct(".") { // the schema is ignored
+		if n, err = p.nm(); err != nil {
+			return nil, err
+		}
+	}
+	ct.Table = n.Text
+	if p.acceptKeyword("FOR") {
+		if err := p.expectKeyword("EACH"); err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword("ROW"); err != nil {
+			return nil, err
+		}
+	}
+	if p.acceptKeyword("WHEN") {
+		start := p.pos
+		if _, err := p.expr(precOr); err != nil {
+			if Reportable(err) {
+				return nil, err
+			}
+			p.pos = start
+			for t := p.peek(); t.Kind != EOF && !t.Keyword("BEGIN"); t = p.peek() {
+				p.pos++
+			}
+		}
+	}
+	if err := p.expectKeyword("BEGIN"); err != nil {
+		return nil, err
+	}
+	ct.BodyErr = p.triggerBody()
+	return ct, nil
+}
+
+// triggerBody finds the end of the statements of a trigger, the END after
+// a ";".
+func (p *parser) triggerBody() error {
+	t := p.peek()
+	if !slices.ContainsFunc([]string{"SELECT", "VALUES", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE"}, t.Keyword) {
+		return p.syntaxError()
+	}
+	for {
+		switch t := p.peek(); {
+		case t.Kind == EOF || t.Kind == Illegal:
+			return p.syntaxError()
+		case t.Is(";") && p.toks[p.pos+1].Keyword("END"):
+			p.pos += 2
+			return p.storedEnd()
+		}
+		p.pos++
+	}
+}
+
+// ParseCreateView parses a CREATE VIEW statement of sqlite_schema and
+// returns its column list (nil without one) and SELECT.
+func ParseCreateView(sql string) (names []string, sel *Select, err error) {
+	p, err := newParser(sql)
+	if err != nil {
+		return nil, nil, err
+	}
+	names, sel, err = p.createView()
+	if err = p.withHeight(err); err != nil {
+		return nil, nil, err
+	}
+	return names, sel, nil
+}
+
+func (p *parser) createView() (names []string, sel *Select, err error) {
+	if _, err := p.objectHead(); err != nil {
+		return nil, nil, err
+	}
+	if p.peek().Is("(") {
+		// COLLATE, ASC and DESC are errors in CREATE VIEW, and let
+		// through in a stored one.
+		if names, err = p.eidlist(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := p.expectKeyword("AS"); err != nil {
+		return nil, nil, err
+	}
+	switch t := p.peek(); {
+	case t.Keyword("VALUES"), t.Keyword("WITH"):
+		return nil, nil, unsupportedf("a view that is not a simple SELECT")
+	case !t.Keyword("SELECT"):
+		return nil, nil, p.syntaxError()
+	}
+	s, err := p.selectStmt()
+	if err != nil {
+		return nil, nil, err
+	}
+	return names, s.(*Select), p.storedEnd()
+}
+
+// autoIndex is an index made for a PRIMARY KEY or UNIQUE constraint.
+type autoIndex struct {
+	cols    []int
+	colls   []string
+	onError string // the ON CONFLICT, or ""
+}
+
+var (
+	errGeneratedKey = errors.New("generated columns cannot be part of the PRIMARY KEY")
+	errKeyExpr      = errors.New("expressions prohibited in PRIMARY KEY and UNIQUE constraints")
+)
+
+func (st *ctState) hasColumn(name string) bool { return st.cols[FoldName(name)] }
+
+func (st *ctState) columnIndex(name string) int {
+	return slices.IndexFunc(st.ct.Columns, func(c ColumnDef) bool { return EqualName(c.Name, name) })
+}
+
+// addStoredKey is the part of sqlite3AddPrimaryKey after the check for a
+// second key.
+func (p *parser) addStoredKey(st *ctState, key *sortCols, onError string, autoinc, desc bool) error {
+	iCol, nTerm := len(st.ct.Columns)-1, 1
+	if key != nil {
+		iCol, nTerm = -1, len(key.names)
+		if slices.Contains(key.exprs, nil) {
+			st.indexUnknown = true
+			return nil
+		}
+	}
+	var err error
+	mark := func(c int) {
+		st.pkCol[c] = true
+		if st.ct.Columns[c].Generated {
+			err = errGeneratedKey
+		}
+	}
+	if key == nil {
+		mark(iCol)
+	} else {
+		for _, name := range key.names {
+			if c := st.columnIndex(name); name != "" && c >= 0 {
+				iCol = c
+				mark(c)
+			}
+		}
+	}
+	switch {
+	case nTerm == 1 && iCol >= 0 && st.colType[iCol] && !desc:
+		st.iPKey, st.keyConf = iCol, onError
+		if key != nil {
+			if e := key.checkNulls(); e != nil {
+				err = e
+			}
+		}
+	case autoinc:
+		err = errors.New("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
+	case err == nil:
+		// sqlite3CreateIndex does nothing after an error.
+		err = p.addAutoIndex(st, key, onError, true)
+	}
+	return err
+}
+
+// addAutoIndex is sqlite3CreateIndex for a constraint: it makes an index
+// unless there is one of the same columns and collations. key is nil for a
+// constraint of the last column.
+func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk bool) error {
+	var ix autoIndex
+	ix.onError = onError
+	add := func(c int, coll string) {
+		if coll == "" {
+			coll = st.ct.Columns[c].Collate
+		}
+		if coll == "" {
+			coll = "BINARY"
+		}
+		ix.cols, ix.colls = append(ix.cols, c), append(ix.colls, coll)
+	}
+	if key == nil {
+		add(len(st.ct.Columns)-1, "")
+	} else {
+		if err := key.checkNulls(); err != nil {
+			return err
+		}
+		r := &selfResolver{table: st.ct.Name, hasColumn: st.hasColumn, in: inIndex}
+		for i, x := range key.exprs {
+			if x == nil {
+				st.indexUnknown = true
+				return nil
+			}
+			r.resolve(stringToID(x))
+			if r.err != nil {
+				return r.err
+			}
+			c := -1
+			if key.names[i] != "" {
+				c = st.columnIndex(key.names[i])
+			}
+			if c < 0 {
+				return errKeyExpr
+			}
+			coll := ""
+			if x.Op == OpCollate {
+				coll = x.Text
+			}
+			add(c, coll)
+		}
+	}
+	for i := range st.indexes {
+		o := &st.indexes[i]
+		if !slices.Equal(o.cols, ix.cols) || !slices.EqualFunc(o.colls, ix.colls, EqualName) {
+			continue
+		}
+		if o.onError != ix.onError {
+			if o.onError != "" && ix.onError != "" {
+				return errors.New("conflicting ON CONFLICT clauses specified")
+			}
+			if o.onError == "" {
+				o.onError = ix.onError
+			}
+		}
+		if pk {
+			st.ct.PKIndex = i + 1
+		}
+		return nil
+	}
+	st.indexes = append(st.indexes, ix)
+	if pk {
+		st.ct.PKIndex = len(st.indexes)
+	}
+	return nil
+}
+
+// endStoredTable makes the checks of sqlite3EndTable. Some of them go on
+// after an error, and the last error is the one reported.
+func (p *parser) endStoredTable(st *ctState) error {
+	ct := st.ct
+	if ct.Strict {
+		for _, c := range ct.Columns {
+			switch {
+			case c.StdType:
+			case c.Type == "":
+				return fmt.Errorf("missing datatype for %s.%s", ct.Name, c.Name)
+			default:
+				return fmt.Errorf("unknown datatype for %s.%s: \"%s\"", ct.Name, c.Name, c.Type)
+			}
+		}
+	}
+	r := &selfResolver{table: ct.Name, hasColumn: st.hasColumn, rowid: !ct.WithoutRowid, in: inCheck}
+	if ct.WithoutRowid {
+		if ct.Autoincrement {
+			return errors.New("AUTOINCREMENT not allowed on WITHOUT ROWID tables")
+		}
+		if !st.hasPK {
+			return fmt.Errorf("PRIMARY KEY missing on table %s", ct.Name)
+		}
+		if st.iPKey >= 0 {
+			// convertToWithoutRowidTable makes the index of the key now.
+			c := ct.Columns[st.iPKey].Name
+			key := &sortCols{names: []string{c}, exprs: []*Expr{{Op: OpID, Column: c}}}
+			r.err = p.addAutoIndex(st, key, st.keyConf, true)
+		}
+	}
+	for _, x := range st.checks {
+		r.resolve(x)
+		if r.err != nil {
+			break
+		}
+	}
+	r.rowid, r.in = false, inGenerated
+	for i, c := range ct.Columns {
+		if !c.Generated {
+			continue
+		}
+		x := st.gen[i]
+		if x != nil && x.Op == OpID {
+			// A column alone is wrapped in a unary +.
+			x = &Expr{Op: OpUPlus, Left: x}
+		}
+		r.resolve(x)
+	}
+	if len(st.gen) == len(ct.Columns) {
+		return errors.New("must have at least one non-generated column")
+	}
+	ct.AutoIndexes = len(st.indexes)
+	if st.indexUnknown {
+		ct.AutoIndexes = -1
+	}
+	return r.err
+}
+
+// stringToID is sqlite3StringToId: a string as an index term is a name.
+func stringToID(x *Expr) *Expr {
+	switch {
+	case x == nil:
+	case x.Op == OpString:
+		return &Expr{Op: OpID, Column: x.Text, Flags: FlagQuoted}
+	case x.Op == OpCollate && x.Left.Op == OpString:
+		return &Expr{Op: OpCollate, Text: x.Text, Left: stringToID(x.Left)}
+	}
+	return x
+}
+
+// Where an expression over the columns of one table is, as sqlite3 names it
+// in errors.
+const (
+	inIndex     = "index expressions"
+	inWhere     = "partial index WHERE clauses"
+	inGenerated = "generated columns"
+	inCheck     = "CHECK constraints"
+)
+
+// selfResolver finds the errors in the names of an expression over the
+// columns of one table (sqlite3ResolveSelfReference). It stops at a
+// function it does not know enough of, as if there were no error in it or
+// after it.
+type selfResolver struct {
+	table     string
+	hasColumn func(string) bool
+	rowid     bool   // the names of the rowid are known
+	in        string // one of the constants above
+	err       error  // the last error found
+}
+
+// resolve resolves x, nil for an expression that was not read.
+func (r *selfResolver) resolve(x *Expr) {
+	if x != nil {
+		r.walk(x)
+	}
+}
+
+// walk is resolveExprStep. After an error, earlier or in x, it goes no
+// deeper than the operators that resolve their operands themselves. stop is
+// set when the walk ends; sure is false when that is for something not
+// known.
+func (r *selfResolver) walk(x *Expr) (stop, sure bool) {
+	switch x.Op {
+	case OpID:
+		return r.name(x), true
+	case OpIsNull, OpNotNull:
+		// An error in the operand does not end the walk.
+		_, sure := r.walk(x.Left)
+		return !sure, sure
+	case OpFunction:
+		sure := r.function(x)
+		return !sure, sure
+	case OpIs, OpIsNot:
+		right := x.Right
+		for right.Op == OpCollate {
+			right = right.Left
+		}
+		if right.Op == OpID && right.Table == "" && r.name(right) {
+			return true, true
+		}
+	}
+	if r.err != nil {
+		return true, true
+	}
+	return r.walkList(append([]*Expr{x.Left, x.Right}, x.List...))
+}
+
+func (r *selfResolver) walkList(list []*Expr) (stop, sure bool) {
+	for _, x := range list {
+		if x == nil {
+			continue
+		}
+		if stop, sure := r.walk(x); stop {
+			return stop, sure
+		}
+	}
+	return false, true
+}
+
+// name resolves a name (lookupName) and reports whether there is none.
+func (r *selfResolver) name(x *Expr) (bad bool) {
+	known := r.hasColumn(x.Column) || r.rowid && isRowidName(x.Column)
+	if x.Table == "" {
+		if known || x.Flags&FlagDblQuoted != 0 ||
+			x.Flags&FlagQuoted == 0 && (EqualName(x.Column, "true") || EqualName(x.Column, "false")) {
+			return false
+		}
+		r.err = fmt.Errorf("no such column: %s", x.Column)
+		return true
+	}
+	if r.in == inIndex || r.in == inGenerated {
+		r.err = fmt.Errorf("the \".\" operator prohibited in %s", r.in)
+	}
+	if known && EqualName(x.Table, r.table) && (x.Schema == "" || EqualName(x.Schema, "main")) {
+		return false
+	}
+	full := x.Table + "." + x.Column
+	if x.Schema != "" {
+		full = x.Schema + "." + full
+	}
+	r.err = fmt.Errorf("no such column: %s", full)
+	return true
+}
+
+// function resolves a call. It reports whether the errors of the call are
+// known. A function that does not exist is no error here.
+func (r *selfResolver) function(x *Expr) (sure bool) {
+	n := len(x.List)
+	def, ok, exists := function.Find(x.Text, n)
+	switch {
+	case ok && (def.Kind == function.Aggregate || def.Kind == function.Window):
+		kind := "aggregate"
+		if def.Kind == function.Window {
+			kind = "window"
+		}
+		r.err = fmt.Errorf("misuse of %s function %s()", kind, x.Text)
+	case ok && (def.Kind != function.Scalar || EqualName(x.Text, "likelihood")):
+		return false
+	case ok && r.in != inCheck && !function.Deterministic(x.Text, n):
+		r.err = fmt.Errorf("non-deterministic functions prohibited in %s", r.in)
+	case !ok && exists:
+		r.err = fmt.Errorf("wrong number of arguments to function %s()", x.Text)
+	}
+	// An error in the arguments does not end the walk.
+	_, sure = r.walkList(x.List)
+	return sure
+}
+
+// isRowidName is sqlite3IsRowid.
+func isRowidName(name string) bool {
+	return EqualName(name, "_rowid_") || EqualName(name, "rowid") || EqualName(name, "oid")
+}
