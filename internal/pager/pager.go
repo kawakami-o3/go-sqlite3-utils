@@ -3,8 +3,11 @@
 // Pages are read through a page cache that follows sqlite3's (pcache.go,
 // refs.go). A write transaction changes them there; the pages sqlite3 would
 // write out early, when its cache fills, are kept in memory (Pager.spilled)
-// and reach the file at commit or rollback. There is no journal file and no
-// locking yet.
+// and reach the file at commit or rollback.
+//
+// Reading takes sqlite3's shared lock (lock.go), and first rolls back the
+// journal of a writer that stopped partway (hot.go). Writing takes no lock
+// beyond that one and makes no journal yet.
 //
 // See https://www.sqlite.org/fileformat2.html#the_database_header.
 package pager
@@ -16,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 const headerSize = 100
@@ -28,8 +32,11 @@ var ErrNotADatabase = errors.New("file is not a database")
 
 // Pager gives access to the pages of one database file.
 type Pager struct {
-	f          *os.File
+	f *os.File
+	// path is absolute, without symbolic links: the journal is beside the
+	// file itself (unixFullPathname).
 	path       string
+	lock       lockLevel
 	readOnly   bool
 	pageSize   int
 	usableSize int
@@ -82,10 +89,10 @@ type journalRecord struct {
 	data []byte
 }
 
-// Open opens the database file at path and checks its header. The file is
-// opened for reading and writing, and created if missing (as sqlite3
-// does); if it cannot be written it is opened read-only, and writes fail
-// with ErrReadOnly. An empty file is a valid database with no pages.
+// Open opens the database file at path. The file is opened for reading and
+// writing, and created if missing (as sqlite3 does); if it cannot be
+// written it is opened read-only, and writes fail with ErrReadOnly. Nothing
+// is read until a transaction begins (BeginRead).
 func Open(path string) (*Pager, error) {
 	readOnly := false
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
@@ -95,60 +102,82 @@ func Open(path string) (*Pager, error) {
 		}
 		readOnly = true
 	}
-	p, err := newPager(f)
+	if path, err = filepath.EvalSymlinks(path); err == nil {
+		path, err = filepath.Abs(path)
+	}
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
-	p.path, p.readOnly = path, readOnly
-	return p, nil
+	return &Pager{f: f, path: path, readOnly: readOnly}, nil
 }
 
-func newPager(f *os.File) (*Pager, error) {
+// header is what the file header says of the pages. It is zero for an empty
+// file, a valid database with no pages.
+type header struct {
+	pageSize, usableSize int
+	nPages               uint32
+}
+
+// fileSize is unixFileSize: a file of one byte counts as empty, as sqlite3
+// once made an empty database so on some file systems.
+func fileSize(f *os.File) (int64, error) {
 	st, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return 0, ioError{err}
 	}
-	if st.Size() == 0 {
-		return &Pager{f: f}, nil
+	if st.Size() == 1 {
+		return 0, nil
+	}
+	return st.Size(), nil
+}
+
+// readHeader reads and checks the file header.
+func readHeader(f *os.File) (header, error) {
+	size, err := fileSize(f)
+	if err != nil {
+		return header{}, err
+	}
+	if size == 0 {
+		return header{}, nil
 	}
 	// A file shorter than the header reads as zeros after its end
 	// (readDbPage), and is checked as such.
 	var h [headerSize]byte
 	if _, err := f.ReadAt(h[:], 0); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+		return header{}, err
 	}
 	if string(h[:16]) != string(magic) {
-		return nil, ErrNotADatabase
+		return header{}, ErrNotADatabase
 	}
 	pageSize := int(binary.BigEndian.Uint16(h[16:18]))
 	if pageSize == 1 {
 		pageSize = 65536
 	}
 	if pageSize < 512 || pageSize&(pageSize-1) != 0 {
-		return nil, fmt.Errorf("%w: bad page size %d", ErrNotADatabase, pageSize)
+		return header{}, fmt.Errorf("%w: bad page size %d", ErrNotADatabase, pageSize)
 	}
 	reserved := int(h[20])
 	usable := pageSize - reserved
 	if usable < 480 {
-		return nil, fmt.Errorf("%w: usable size %d too small", ErrNotADatabase, usable)
+		return header{}, fmt.Errorf("%w: usable size %d too small", ErrNotADatabase, usable)
 	}
 	// Text encoding: 1 = UTF-8, 2 = UTF-16le, 3 = UTF-16be. 0 means not yet
 	// set, which a database without any content may have.
 	if enc := binary.BigEndian.Uint32(h[56:60]); enc != 0 && enc != 1 {
-		return nil, fmt.Errorf("unsupported: text encoding %d (only UTF-8 is supported)", enc)
+		return header{}, fmt.Errorf("unsupported: text encoding %d (only UTF-8 is supported)", enc)
 	}
 	// lockBtree: the header's page count, when the version-valid-for
 	// number says it is current; otherwise the file size, a last partial
 	// page counting as a page (pagerPagecount rounds up).
-	nPages := uint32((st.Size() + int64(pageSize) - 1) / int64(pageSize))
+	nPages := uint32((size + int64(pageSize) - 1) / int64(pageSize))
 	if n := binary.BigEndian.Uint32(h[28:32]); n != 0 && string(h[24:28]) == string(h[92:96]) {
 		if n > nPages {
-			return nil, errors.New("database disk image is malformed")
+			return header{}, errors.New("database disk image is malformed")
 		}
 		nPages = n
 	}
-	return &Pager{f: f, pageSize: pageSize, usableSize: usable, nPages: nPages}, nil
+	return header{pageSize, usable, nPages}, nil
 }
 
 // PageSize returns the page size in bytes.
@@ -192,27 +221,42 @@ func (p *Pager) FilePage(pgno uint32) ([]byte, error) {
 	return buf, nil
 }
 
-// Close closes the file.
+// Close closes the file, which drops its lock.
 func (p *Pager) Close() error { return p.f.Close() }
 
-// Refresh reads the header again at the start of a transaction, as
-// sqlite3 does when it takes its shared lock: another connection may have
-// changed the file since the last one. It does nothing inside a write
-// transaction.
-func (p *Pager) Refresh() error {
-	if p.writing {
-		return nil
+// begin takes the shared lock and reads the header (sqlite3PagerSharedLock
+// and lockBtree, but for the reference to page 1). When it fails, there is
+// no lock.
+func (p *Pager) begin() error {
+	err := p.lockTo(lockShared)
+	if err == nil {
+		err = p.recoverHot()
 	}
-	np, err := newPager(p.f)
+	if err == nil {
+		err = p.refresh()
+	}
+	if err == nil && p.nPages > 0 && exists(p.path+"-wal") {
+		// Its pages are newer than the file's.
+		err = errors.New("unsupported: reading a database with a WAL file")
+	}
+	if err != nil {
+		_ = p.unlockTo(lockNone)
+	}
+	return err
+}
+
+// refresh reads the header again: another connection may have changed the
+// file since the last transaction.
+func (p *Pager) refresh() error {
+	h, err := readHeader(p.f)
 	if err != nil {
 		return err
 	}
-	if np.pageSize != p.pageSize {
+	if h.pageSize != p.pageSize {
 		p.pc = nil
 	}
-	p.pageSize, p.usableSize, p.nPages = np.pageSize, np.usableSize, np.nPages
-	// pagerSharedLock: a new lock (no page referenced) checks dbFileVers.
-	if p.pc != nil && p.pc.refs() == 0 {
+	p.pageSize, p.usableSize, p.nPages = h.pageSize, h.usableSize, h.nPages
+	if p.pc != nil {
 		var v [16]byte
 		if p.nPages > 0 {
 			if _, err := p.f.ReadAt(v[:], 24); err != nil && !errors.Is(err, io.EOF) {
@@ -227,8 +271,14 @@ func (p *Pager) Refresh() error {
 }
 
 // SchemaCookie returns the schema cookie (header offset 40), 0 for an
-// empty file.
+// empty file. Outside a transaction, it takes the shared lock to read it.
 func (p *Pager) SchemaCookie() (uint32, error) {
+	if !p.page1Held {
+		if err := p.begin(); err != nil {
+			return 0, err
+		}
+		defer func() { _ = p.unlockTo(lockNone) }()
+	}
 	if p.nPages == 0 {
 		return 0, nil
 	}

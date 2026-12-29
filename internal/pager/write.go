@@ -59,19 +59,19 @@ func (p *Pager) BeginWrite() error {
 	// The refusal also keeps every page read while writing whole: the page
 	// count is at most the file's pages, and pages past them are only
 	// added through Allocate, as zeros without reading.
-	st, err := p.f.Stat()
+	size, err := fileSize(p.f)
 	if err != nil {
 		return err
 	}
-	if st.Size() > 0 && p.pageSize > 0 && st.Size()%int64(p.pageSize) != 0 {
-		return fmt.Errorf("unsupported: writing a file whose size, %d bytes, is not a multiple of the page size %d", st.Size(), p.pageSize)
+	if size > 0 && p.pageSize > 0 && size%int64(p.pageSize) != 0 {
+		return fmt.Errorf("unsupported: writing a file whose size, %d bytes, is not a multiple of the page size %d", size, p.pageSize)
 	}
 	if err := p.BeginRead(); err != nil {
 		return err
 	}
 	p.origPages = 0
 	if p.pageSize > 0 {
-		p.origPages = uint32(st.Size() / int64(p.pageSize))
+		p.origPages = uint32(size / int64(p.pageSize))
 	}
 	p.dbSize = p.origPages
 	p.inJournal, p.spilled = map[uint32]bool{}, map[uint32][]byte{}
@@ -283,11 +283,11 @@ func (p *Pager) Commit() error {
 		// same (sqlite3PagerCommitPhaseOne).
 		nNew--
 	}
-	st, err := p.f.Stat()
+	size, err := fileSize(p.f)
 	if err != nil {
 		return err
 	}
-	if newSize := int64(nNew) * int64(p.pageSize); st.Size()+int64(p.pageSize) <= newSize {
+	if newSize := int64(nNew) * int64(p.pageSize); size+int64(p.pageSize) <= newSize {
 		if _, err := p.f.WriteAt(make([]byte, p.pageSize), newSize-int64(p.pageSize)); err != nil {
 			return err
 		}

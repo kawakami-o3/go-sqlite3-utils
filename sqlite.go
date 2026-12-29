@@ -31,7 +31,9 @@ const (
 
 // Conn is an open database.
 type Conn struct {
-	pager  *pager.Pager
+	pager *pager.Pager
+	// schema is nil until it can be read: the file was locked when the
+	// connection was opened.
 	schema *schema.Schema
 	// running is the statements running: added when a statement starts
 	// (sqlite3Step, READY to RUN) and removed when it halts
@@ -42,14 +44,16 @@ type Conn struct {
 }
 
 // Open opens the database file at path, creating it if it does not exist.
-// A file that cannot be written is opened read-only.
+// A file that cannot be written is opened read-only. A file another
+// connection is writing can be opened, as with sqlite3_open: the statements
+// prepared on it fail with "database is locked" until the write is done.
 func Open(path string) (*Conn, error) {
 	p, err := pager.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	s, err := schema.Load(p)
-	if err != nil {
+	if err != nil && !errors.Is(err, pager.ErrBusy) {
 		p.Close()
 		return nil, err
 	}
@@ -59,18 +63,21 @@ func Open(path string) (*Conn, error) {
 // Close closes the database.
 func (c *Conn) Close() error { return c.pager.Close() }
 
-// halted removes s from the statements running. When it was the last, the
-// read transaction ends (btreeEndTransaction with db->nVdbeRead == 1):
-// page 1 is given back. An EXPLAIN has no program to end a transaction left
-// open (vdbe.VM.Close), so it ends here.
+// halted removes s from the statements running. When it was the last that
+// reads, the read transaction ends (btreeEndTransaction with db->nVdbeRead
+// == 1): page 1 and the lock are given back. An EXPLAIN has no program to
+// end a transaction left open (vdbe.VM.Close), so it ends here.
 func (c *Conn) halted(s *Stmt) {
 	if s.explain && s.reader && c.running[s] && !s.others().Writer {
 		_ = c.pager.Commit()
 	}
 	delete(c.running, s)
-	if len(c.running) == 0 {
-		c.pager.EndRead()
+	for o := range c.running {
+		if o.reader {
+			return
+		}
 	}
+	c.pager.EndRead()
 }
 
 // Prepare compiles the first SQL statement in sql.
@@ -92,6 +99,13 @@ func (c *Conn) PrepareTail(sql string) (*Stmt, string, error) {
 	// As sqlite3 checks the schema cookie when it prepares: a schema
 	// another connection changed is read again first.
 	if err := c.checkSchema(); err != nil {
+		if errors.Is(err, pager.ErrBusy) {
+			// sqlite3 reads the schema when the parser first needs it, so
+			// a syntax error comes first.
+			if st, tail, perr := parse.ParseNext(sql, &schema.Schema{}); perr != nil || st == nil {
+				return nil, tail, perr
+			}
+		}
 		return nil, "", err
 	}
 	st, tail, err := parse.ParseNext(sql, c.schema)
@@ -105,22 +119,24 @@ func (c *Conn) PrepareTail(sql string) (*Stmt, string, error) {
 	return s, tail, nil
 }
 
-// checkSchema reads the schema again if its cookie changed.
+// checkSchema reads the schema if it has not been read, and again if its
+// cookie changed. While the file is locked it keeps the one it has: sqlite3
+// does not look at the file here, and running the statement finds the lock.
 func (c *Conn) checkSchema() error {
+	if c.schema == nil {
+		return c.reloadSchema()
+	}
 	if c.pager.InWrite() {
 		return nil
 	}
-	if err := c.pager.Refresh(); err != nil {
-		return err
-	}
 	cookie, err := c.pager.SchemaCookie()
-	if err != nil {
-		return err
+	if err == nil && cookie != c.schema.Cookie {
+		err = c.reloadSchema()
 	}
-	if cookie != c.schema.Cookie {
-		return c.reloadSchema()
+	if errors.Is(err, pager.ErrBusy) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 // compile makes the program of a parsed statement.

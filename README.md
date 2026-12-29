@@ -11,6 +11,14 @@ opens a file it cannot write read-only. What is not implemented yet (views,
 indexes, `WITHOUT ROWID` tables, page splits, journals, ...) returns an
 error starting with "unsupported:" and leaves the file unchanged.
 
+Reads take `sqlite3`'s locks, so another program can write the file at the
+same time: a query then returns the rows of a finished transaction or fails
+with "database is locked", and a transaction another program left partway is
+rolled back first. **Writes do not lock the file or keep a journal yet: do not
+write a file that another program may be using.** Locking needs open file
+description locks, which Linux and macOS have; on other systems no file can be
+read.
+
 ## Usage
 
 ```go
