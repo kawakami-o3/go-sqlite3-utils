@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"strings"
 	"testing"
 
 	sqlite "github.com/kawakami-o3/go-sqlite3-utils"
@@ -54,17 +53,6 @@ func stepRows(s *sqlite.Stmt) ([]string, error) {
 			rows = append(rows, v.TextString())
 		}
 	}
-}
-
-// refusesWrite reports whether a write on conn is refused because another
-// statement is running.
-func refusesWrite(t *testing.T, conn *sqlite.Conn) bool {
-	t.Helper()
-	err := conn.Exec("INSERT INTO w VALUES(1), (2)")
-	if err != nil && !strings.HasPrefix(err.Error(), "unsupported: writing while another statement") {
-		t.Fatalf("write: %v", err)
-	}
-	return err != nil
 }
 
 // sameFile fails unless the files at a and b are equal.
@@ -142,9 +130,6 @@ func TestStepAgainReads(t *testing.T) {
 	if rows, err := stepRows(s); err != nil || !slices.Equal(rows, []string{"1", "2"}) {
 		t.Fatalf("first run: %v, %v", rows, err)
 	}
-	if refusesWrite(t, conn) {
-		t.Errorf("finished: write refused")
-	}
 	if err := conn.Exec("INSERT INTO t VALUES(3)"); err != nil {
 		t.Fatal(err)
 	}
@@ -153,8 +138,9 @@ func TestStepAgainReads(t *testing.T) {
 	}
 }
 
-// TestResetPartway: a query reset partway stops running, so writes are no
-// longer refused, and steps again from its first row.
+// TestResetPartway: a query reset partway steps again from its first row,
+// after a write. TestStmtJournalReaders tests which statements count as
+// running.
 func TestResetPartway(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -166,14 +152,11 @@ func TestResetPartway(t *testing.T) {
 	if ok, err := s.Step(); !ok || err != nil {
 		t.Fatalf("Step = %v, %v", ok, err)
 	}
-	if !refusesWrite(t, conn) {
-		t.Errorf("running: write not refused")
-	}
 	if err := s.Reset(); err != nil {
 		t.Errorf("Reset = %v", err)
 	}
-	if refusesWrite(t, conn) {
-		t.Errorf("reset: write refused")
+	if err := conn.Exec("INSERT INTO w VALUES(1), (2)"); err != nil {
+		t.Errorf("write after Reset: %v", err)
 	}
 	if rows, err := stepRows(s); err != nil || !slices.Equal(rows, []string{"1", "2"}) {
 		t.Errorf("after Reset: %v, %v", rows, err)
@@ -210,7 +193,7 @@ func TestResetAfterError(t *testing.T) {
 }
 
 // TestExplainReset: EXPLAIN does not halt. Past its last row it returns
-// false and counts as running; Reset lists it again from the first row.
+// false; Reset lists it again from the first row.
 func TestExplainReset(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -225,14 +208,8 @@ func TestExplainReset(t *testing.T) {
 	if ok, err := s.Step(); ok || err != nil {
 		t.Errorf("Step past the end = %v, %v", ok, err)
 	}
-	if !refusesWrite(t, conn) {
-		t.Errorf("finished EXPLAIN: write not refused")
-	}
 	if err := s.Reset(); err != nil {
 		t.Errorf("Reset = %v", err)
-	}
-	if refusesWrite(t, conn) {
-		t.Errorf("reset EXPLAIN: write refused")
 	}
 	if again, err := stepRows(s); err != nil || !slices.Equal(again, first) {
 		t.Errorf("after Reset: %v, %v; want %v", again, err, first)
@@ -240,7 +217,7 @@ func TestExplainReset(t *testing.T) {
 }
 
 // TestStepClosed: a closed statement does not run (sqlite3 has freed it:
-// SQLITE_MISUSE), and does not count as running.
+// SQLITE_MISUSE).
 func TestStepClosed(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -253,8 +230,5 @@ func TestStepClosed(t *testing.T) {
 		if ok, err := s.Step(); ok || errString(err) != "bad parameter or other API misuse" {
 			t.Errorf("Step after Close = %v, %v", ok, err)
 		}
-	}
-	if refusesWrite(t, conn) {
-		t.Errorf("closed: write refused")
 	}
 }

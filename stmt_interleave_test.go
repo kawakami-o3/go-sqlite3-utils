@@ -122,8 +122,8 @@ func runInterleave(t *testing.T, c interleaveCase) {
 		t.Fatal(err)
 	}
 	script := strings.Join(c.script, "\n") + "\n"
-	want := sqlitecli.Steps(t, b, script)
-	got := goSteps(t, a, script)
+	want := withoutExplain(sqlitecli.Steps(t, b, script))
+	got := withoutExplain(goSteps(t, a, script))
 	if got != want {
 		t.Errorf("%s: output differs\nscript:\n%s\ngot:\n%s\nwant:\n%s", c.name, script, got, want)
 	}
@@ -132,6 +132,18 @@ func runInterleave(t *testing.T, c interleaveCase) {
 	if !bytes.Equal(da, db) {
 		t.Errorf("%s: files differ (%d and %d bytes)", c.name, len(da), len(db))
 	}
+}
+
+// withoutExplain leaves out the rows of statement e, an EXPLAIN: only its
+// opcodes are compared, by other tests.
+func withoutExplain(out string) string {
+	var b strings.Builder
+	for _, line := range strings.SplitAfter(out, "\n") {
+		if !strings.HasPrefix(line, "e row: ") {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
 }
 
 // read steps statement r n times.
@@ -161,6 +173,8 @@ func TestWriteWhileReading(t *testing.T) {
 	const big = "PRAGMA page_size=512; CREATE TABLE t(a INTEGER PRIMARY KEY, b); " +
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200) " +
 		"INSERT INTO t SELECT i * 10, printf('%040d', i) FROM c; CREATE TABLE u(x);"
+	const notNull = "; CREATE TABLE n(a INTEGER PRIMARY KEY, b NOT NULL);"
+	const bigNotNull = big + notNull + "INSERT INTO n SELECT a, b FROM t;"
 	long := strings.Repeat("x", 200)
 	// Writes that spill while a reader holds pages of another table, or of
 	// the one written, which it then reads again.
@@ -232,6 +246,62 @@ func TestWriteWhileReading(t *testing.T) {
 		{"frees the reader's leaf", big, lines(
 			[]string{"prepare r SELECT a FROM t"}, read(50),
 			[]string{"exec DELETE FROM t WHERE a > 300"}, read(5))},
+		// Writes sqlite3 runs under a statement journal: the pages they put
+		// on the freelist are written.
+		{"journal: rows", small + notNull, lines(
+			[]string{"prepare r SELECT a, b FROM t"}, read(2),
+			[]string{"exec INSERT INTO t VALUES(4, 'four'), (6, 'six')", "exec INSERT INTO n VALUES(7, 'x'), (8, 'y')"}, read(5))},
+		{"journal: rows, one a duplicate", small, lines(
+			[]string{"prepare r SELECT a, b FROM t"}, read(2),
+			[]string{"exec INSERT INTO t VALUES(4, 'four'), (6, 'six'), (1, 'dup')", "exec INSERT INTO u VALUES(1)"}, read(4))},
+		{"journal: UPDATE of a NOT NULL column", bigNotNull, lines(
+			[]string{"prepare r SELECT a, b FROM n"}, read(20),
+			[]string{"exec UPDATE n SET b = 'short' WHERE a > 100"}, read(5),
+			[]string{"exec UPDATE n SET b = b || '" + long + "' WHERE a > 500"}, read(5))},
+		{"journal: UPDATE that fails", bigNotNull, lines(
+			[]string{"prepare r SELECT a, b FROM n"}, read(20),
+			[]string{"exec UPDATE n SET b = CASE WHEN a < 900 THEN 'short' END"}, read(5),
+			[]string{"exec UPDATE n SET b = 'z' WHERE a > 1000"}, read(5))},
+		{"journal: CREATE TABLE", small, lines(
+			[]string{"prepare w INSERT INTO u VALUES(1), (2)", "prepare r SELECT a, b FROM t"}, read(2),
+			[]string{"exec CREATE TABLE v(x NOT NULL)", "exec INSERT INTO v VALUES(1), (2)", "step w", "step w"}, read(4),
+			[]string{"step r", "finalize r", "prepare r SELECT x FROM v"}, read(3))},
+		{"journal: CREATE TABLE that splits the schema", bigNotNull, lines(
+			[]string{"prepare r SELECT name FROM sqlite_schema"}, read(1),
+			[]string{"exec CREATE TABLE v1(x DEFAULT '" + long + "')", "exec CREATE TABLE v2(x DEFAULT '" + long + "')",
+				"exec CREATE TABLE v3(x DEFAULT '" + long + "')"}, read(6))},
+		// A CREATE TABLE run again: its schema has changed, and compiling it
+		// again fails. The transaction it began, with its savepoint, stays
+		// open until the next statement that halts.
+		{"journal: left open for a write", bigNotNull, lines(
+			[]string{"prepare q CREATE TABLE v(x)", "prepare r SELECT a FROM t"}, read(2),
+			[]string{"step q", "step q", "exec DELETE FROM n WHERE a > 300", "exec DELETE FROM t WHERE a > 900"}, read(3))},
+		{"journal: left open, a reader finishes", bigNotNull, lines(
+			[]string{"prepare q CREATE TABLE v(x)", "prepare r SELECT a FROM t"}, read(2),
+			[]string{"step q", "step q", "exec SELECT a FROM t WHERE a = 10", "exec DELETE FROM n WHERE a > 300"}, read(3))},
+		{"journal: left open, a reader is reset", bigNotNull, lines(
+			[]string{"prepare q CREATE TABLE v(x)", "prepare r SELECT a FROM t"}, read(2),
+			[]string{"step q", "step q", "reset r", "exec DELETE FROM n WHERE a > 300"}, read(3))},
+		{"journal: left open, an EXPLAIN is reset", bigNotNull, lines(
+			[]string{"prepare q CREATE TABLE v(x)", "prepare e EXPLAIN SELECT a FROM t", "step e",
+				"step q", "step q", "reset e", "exec DELETE FROM n WHERE a > 300"})},
+		{"journal: left open, statements never run are finalized", bigNotNull, lines(
+			[]string{"prepare q CREATE TABLE v(x)", "prepare r SELECT a FROM t", "prepare s SELECT a FROM t",
+				"prepare e EXPLAIN SELECT a FROM t"}, read(1),
+			[]string{"step q", "step q", "finalize s", "finalize e", "exec DELETE FROM n WHERE a > 300"}, read(1))},
+		{"journal: left open, SELECT 1 finishes", bigNotNull, lines(
+			[]string{"prepare q CREATE TABLE v(x)", "prepare r SELECT 1"}, read(1),
+			[]string{"step q", "step q"}, read(1), []string{"exec SELECT 1", "exec DELETE FROM n WHERE a > 300", "exec DELETE FROM t WHERE a > 900"})},
+		{"journal: left open, SELECT 1 finishes, two readers", bigNotNull, lines(
+			[]string{"prepare q CREATE TABLE v(x)", "prepare r SELECT a FROM t"}, read(1),
+			[]string{"step q", "step q", "exec SELECT 1", "exec DELETE FROM n WHERE a > 300", "exec DELETE FROM t WHERE a > 900"}, read(2))},
+		{"journal: spill", wide + notNull, lines(
+			[]string{"prepare r SELECT k FROM src WHERE k > 1500"}, read(2),
+			[]string{"exec INSERT INTO n SELECT k, v FROM src WHERE k > 1000", "exec UPDATE n SET b = 'x' || b || b WHERE a % 5 = 4",
+				"exec UPDATE n SET b = 'x' WHERE a % 5 < 3"}, read(5))},
+		{"journal: spill, then fails", wide + notNull, lines(
+			[]string{"exec INSERT INTO n VALUES(2999, 'dup')", "prepare r SELECT k FROM src WHERE k > 1500"}, read(2),
+			[]string{"exec INSERT INTO n SELECT k, v FROM src", "exec INSERT INTO n SELECT k, v FROM src WHERE k < 200"}, read(5))},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -241,69 +311,65 @@ func TestWriteWhileReading(t *testing.T) {
 	}
 }
 
-// TestWriteWhileReadingRefused: a write that sqlite3 runs under a
-// statement journal while another reader is running is refused, and the
-// file is left as it was; one with no other reader is not.
-func TestWriteWhileReadingRefused(t *testing.T) {
+// TestStmtJournalReaders: which statements count as running readers
+// (db->nVdbeRead) shows in the file a write leaves: under a statement
+// journal, the pages it frees are written.
+func TestStmtJournalReaders(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL); "+
-		"INSERT INTO t VALUES(1, 'x'), (2, 'y'); CREATE TABLE u(x);")
-	before, _ := os.ReadFile(db)
-	conn := openConn(t, db)
-	r := mustPrepare(t, conn, "SELECT a FROM t")
-	defer r.Close()
-	if ok, err := r.Step(); !ok || err != nil {
-		t.Fatalf("Step = %v, %v", ok, err)
-	}
-	for _, sql := range []string{
-		"INSERT INTO t VALUES(3, 'a'), (4, 'b')",
-		"UPDATE t SET b = 'z'",
-		"CREATE TABLE v(a)",
-	} {
-		if err := conn.Exec(sql); !strings.HasPrefix(errString(err), "unsupported: writing while another statement") {
-			t.Errorf("%s: err = %v", sql, err)
-		}
-	}
-	if after, _ := os.ReadFile(db); !bytes.Equal(before, after) {
-		t.Errorf("the file changed")
-	}
-	// A write with no statement journal runs.
-	if err := conn.Exec("INSERT INTO u VALUES(1)"); err != nil {
-		t.Errorf("INSERT INTO u while reading: %v", err)
-	}
-	r.Reset()
-
-	// EXPLAIN of a statement that reads a table counts as a reader, as
-	// long as it is not reset; EXPLAIN SELECT 1 opens no transaction and
-	// does not (Vdbe.bIsReader).
+	const setup = "PRAGMA page_size=512; CREATE TABLE n(a INTEGER PRIMARY KEY, b NOT NULL); " +
+		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200) " +
+		"INSERT INTO n SELECT i, printf('%0100d', i) FROM c;"
 	for _, c := range []struct {
-		sql    string
-		reader bool
-	}{{"EXPLAIN SELECT a FROM t", true}, {"EXPLAIN SELECT 1", false}} {
-		e := mustPrepare(t, conn, c.sql)
-		if ok, err := e.Step(); !ok || err != nil {
-			t.Fatalf("%s: Step = %v, %v", c.sql, ok, err)
-		}
-		err := conn.Exec("UPDATE t SET b = 'z'")
-		if refused := err != nil; refused != c.reader {
-			t.Errorf("UPDATE while %s runs: %v", c.sql, err)
-		}
-		e.Close()
+		name   string
+		script []string
+	}{
+		{"no other statement", nil},
+		{"prepared", []string{"prepare r SELECT a FROM n"}},
+		{"running", []string{"prepare r SELECT a FROM n", "step r"}},
+		{"finished", []string{"prepare r SELECT a FROM n WHERE a = 1", "step r", "step r"}},
+		{"stepped again", []string{"prepare r SELECT a FROM n WHERE a = 1", "step r", "step r", "step r"}},
+		{"reset", []string{"prepare r SELECT a FROM n", "step r", "reset r"}},
+		{"finalized", []string{"prepare r SELECT a FROM n", "step r", "finalize r"}},
+		{"no table read", []string{"prepare r SELECT 1", "step r"}},
+		{"EXPLAIN", []string{"prepare e EXPLAIN SELECT a FROM n", "step e"}},
+		{"EXPLAIN finished", lines([]string{"prepare e EXPLAIN SELECT a FROM n WHERE a = 1"}, strings.Fields(strings.Repeat("step_e ", 12)))},
+		{"EXPLAIN reset", []string{"prepare e EXPLAIN SELECT a FROM n", "step e", "reset e"}},
+		{"EXPLAIN, no table read", []string{"prepare e EXPLAIN SELECT 1", "step e"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			for i := range c.script {
+				c.script[i] = strings.ReplaceAll(c.script[i], "step_e", "step e")
+			}
+			runInterleave(t, interleaveCase{c.name, setup, append(c.script, "exec UPDATE n SET b = 'x'", "exec UPDATE n SET b = 'yy'")})
+		})
 	}
+}
 
-	// EXPLAIN of a write counts in db->nVdbeWrite, so sqlite3 would not
-	// commit a write at its halt until the EXPLAIN ends: refused.
+// TestWriteWhileExplainingRefused: a write while an EXPLAIN of a write is
+// running is refused, and the file is left as it was: the EXPLAIN counts in
+// db->nVdbeWrite, so sqlite3 would not commit the write at its halt until
+// the EXPLAIN ends.
+func TestWriteWhileExplainingRefused(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	db := sqlitecli.NewDB(t, "CREATE TABLE u(x);")
+	conn := openConn(t, db)
 	e := mustPrepare(t, conn, "EXPLAIN INSERT INTO u VALUES(2)")
 	defer e.Close()
 	if ok, err := e.Step(); !ok || err != nil {
 		t.Fatalf("EXPLAIN INSERT: Step = %v, %v", ok, err)
 	}
-	before, _ = os.ReadFile(db)
+	before, _ := os.ReadFile(db)
 	if err := conn.Exec("INSERT INTO u VALUES(3)"); !strings.HasPrefix(errString(err), "unsupported: writing while an EXPLAIN of a write") {
 		t.Errorf("INSERT while EXPLAIN INSERT runs: %v", err)
 	}
 	if after, _ := os.ReadFile(db); !bytes.Equal(before, after) {
 		t.Errorf("the file changed under EXPLAIN INSERT")
+	}
+	e.Reset()
+	if err := conn.Exec("INSERT INTO u VALUES(3)"); err != nil {
+		t.Errorf("INSERT after the EXPLAIN is reset: %v", err)
 	}
 }

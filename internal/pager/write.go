@@ -131,6 +131,14 @@ func (p *Pager) BeginWrite() error {
 	return err
 }
 
+// OpenSavepoint opens the savepoint of a statement's journal
+// (sqlite3PagerOpenSavepoint), until the write transaction ends. There is
+// no journal to go with it: sqlite3 rolls back to the savepoint only when
+// the statement's failure leaves the transaction open, which takes a BEGIN
+// or another statement that writes. The savepoint shows in the file all
+// the same, as DontWrite does nothing under it.
+func (p *Pager) OpenSavepoint() { p.savepoint = p.writing }
+
 // Writable returns page pgno, which the caller holds, for writing: its
 // buffer in the page cache, changed in place. Changes reach the file at
 // Commit.
@@ -185,8 +193,12 @@ func (p *Pager) WritableNoContent(pgno uint32) ([]byte, error) {
 // (sqlite3PagerDontWrite, for a page put on the freelist as a leaf): the
 // file keeps what it had, which is the page as it was when the cache
 // spilled it if it did (stress). It does nothing to a page that is not
-// changed. Making the page writable again clears the mark.
+// changed, and nothing at all under a savepoint. Making the page writable
+// again clears the mark.
 func (p *Pager) DontWrite(pgno uint32) {
+	if p.savepoint {
+		return
+	}
 	if e := p.cachebook().pages[pgno]; e != nil && e.dirty {
 		e.dontWrite, e.writeable = true, false
 	}
@@ -422,5 +434,5 @@ func (p *Pager) end() {
 	p.cachemod, p.dbmod = false, false
 	p.spilled = nil
 	p.hasContent = nil
-	p.writing = false
+	p.writing, p.savepoint = false, false
 }

@@ -38,7 +38,9 @@ type Pager struct {
 	// The write transaction: whether one is open, and the page count to go
 	// back to on rollback.
 	writing bool
-	saved   uint32
+	// savepoint is whether a statement's savepoint is open (nSavepoint>0).
+	savepoint bool
+	saved     uint32
 	// hasContent is the pages freed in the transaction
 	// (btreeSetHasContent).
 	hasContent map[uint32]bool
