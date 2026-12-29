@@ -347,12 +347,33 @@ type VM struct {
 
 	// ParseSchema, if set, reloads the schema for OP_ParseSchema.
 	ParseSchema func() error
-	// BeforeWrite, if set, is called before OP_Transaction begins writing;
-	// an error stops the program.
-	BeforeWrite func() error
+	// Others, if set, returns the other statements running on the
+	// connection; otherwise there are none.
+	Others func() Running
 	// Peers, if set, are the cursors of every statement running on the
 	// connection (btree.Peers); otherwise the program's own.
 	Peers btree.Peers
+}
+
+// Running is what sqlite3 knows of the statements running on a connection
+// besides one: whether there is any (db->nVdbeActive), one that opened a
+// transaction (db->nVdbeRead), and one that may write (db->nVdbeWrite).
+type Running struct {
+	Any, Reader, Writer bool
+}
+
+func (vm *VM) others() Running {
+	if vm.Others == nil {
+		return Running{}
+	}
+	return vm.Others()
+}
+
+// endsTransaction is whether the transaction ends as the program halts
+// (sqlite3VdbeHalt with db->autoCommit): not if another statement may
+// write, and a program that opened none leaves it alone.
+func (vm *VM) endsTransaction() bool {
+	return vm.prog.Reader && !vm.others().Writer
 }
 
 // peers is what the program's writes check and save: Peers, or the VM.
@@ -408,12 +429,18 @@ func (vm *VM) closeCursors() {
 func (vm *VM) Row() []record.Value { return vm.result }
 
 // Step runs until the next result row (true) or the end of the program
-// (false). An error ends the program and discards its changes.
+// (false). An error ends the program and discards its changes, but for
+// ErrSchema while other statements are running: sqlite3 then leaves the
+// write transaction it began open, for the statement compiled again. If
+// that fails, the transaction ends when a statement next halts.
 func (vm *VM) Step() (bool, error) {
 	row, err := vm.step()
 	if err != nil {
 		vm.done = true
 		vm.closeCursors()
+		if !vm.endsTransaction() || errors.Is(err, ErrSchema) && vm.others().Any {
+			return row, err
+		}
 		// Where this package stops and sqlite3 goes on, the file is left
 		// as it was; sqlite3's own rollback may leave pages changed.
 		undo := vm.pager.Rollback
@@ -434,21 +461,21 @@ func (vm *VM) Step() (bool, error) {
 	return row, err
 }
 
-// Close ends the program, discarding its changes if it did not finish.
+// Close ends the program. sqlite3 commits when it halts a statement reset
+// partway; only a read can stop partway here, as no write returns rows, so
+// that commits at most a transaction another statement left open (Step).
 func (vm *VM) Close() {
 	vm.closeCursors()
-	if !vm.done {
-		vm.done = true
-		_ = vm.pager.Abandon()
+	if !vm.done && vm.pc > 0 && vm.endsTransaction() {
+		_ = vm.pager.Commit()
 	}
+	vm.done = true
 }
 
 // Reset is sqlite3VdbeReset followed by the start of a new run: a program
 // that has not halted is halted first (Close), then the registers, cursors
 // (with their ephemeral indexes and sorters) and the rest of the state are
-// as New made them. sqlite3 commits when it halts a statement reset
-// partway; only a read can stop partway here, as no write returns rows, so
-// that ends the read.
+// as New made them.
 func (vm *VM) Reset() {
 	vm.Close()
 	*vm = VM{
@@ -458,7 +485,7 @@ func (vm *VM) Reset() {
 		cursors:     make([]*cursor, vm.prog.NumCursors),
 		format4:     true,
 		ParseSchema: vm.ParseSchema,
-		BeforeWrite: vm.BeforeWrite,
+		Others:      vm.Others,
 		Peers:       vm.Peers,
 	}
 }
@@ -480,6 +507,9 @@ func (vm *VM) step() (bool, error) {
 			}
 			vm.done = true
 			vm.closeCursors()
+			if !vm.endsTransaction() {
+				return false, nil
+			}
 			return false, vm.pager.Commit()
 		case OpTransaction:
 			if err := vm.pager.Refresh(); err != nil {
@@ -490,13 +520,18 @@ func (vm *VM) step() (bool, error) {
 				return false, err
 			}
 			if op.P2 != 0 {
-				if vm.BeforeWrite != nil {
-					if err := vm.BeforeWrite(); err != nil {
-						return false, err
-					}
+				others := vm.others()
+				if others.Writer {
+					// Only an EXPLAIN of a write: a write returns no rows,
+					// so it never stops partway. sqlite3 would leave this
+					// one uncommitted until the EXPLAIN ends.
+					return false, errors.New("unsupported: writing while an EXPLAIN of a write on the connection is running")
 				}
 				if err := vm.pager.BeginWrite(); err != nil {
 					return false, err
+				}
+				if vm.prog.UsesStmtJournal && others.Reader {
+					vm.pager.OpenSavepoint()
 				}
 			}
 			// P5: check the schema cookie against P3, the one the

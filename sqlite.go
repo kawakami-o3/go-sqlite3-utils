@@ -60,8 +60,12 @@ func (c *Conn) Close() error { return c.pager.Close() }
 
 // halted removes s from the statements running. When it was the last, the
 // read transaction ends (btreeEndTransaction with db->nVdbeRead == 1):
-// page 1 is given back.
+// page 1 is given back. An EXPLAIN has no program to end a transaction left
+// open (vdbe.VM.Close), so it ends here.
 func (c *Conn) halted(s *Stmt) {
+	if s.explain && s.reader && c.running[s] && !s.others().Writer {
+		_ = c.pager.Commit()
+	}
 	delete(c.running, s)
 	if len(c.running) == 0 {
 		c.pager.EndRead()
@@ -145,15 +149,15 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return err
 	}
 	if explain {
-		s.explain, s.reader, s.writer, s.journal = true, prog.Reader, !prog.ReadOnly, false
+		s.explain, s.reader, s.writer = true, prog.Reader, !prog.ReadOnly
 		s.columns, s.list, s.pos, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), 0, nil
 		return nil
 	}
 	vm := vdbe.New(prog, c.pager)
 	vm.ParseSchema = c.reloadSchema
-	vm.BeforeWrite = s.checkWrite
+	vm.Others = s.others
 	vm.Peers = c
-	s.reader, s.writer, s.journal = prog.Reader, !prog.ReadOnly, prog.UsesStmtJournal
+	s.reader, s.writer = prog.Reader, !prog.ReadOnly
 	s.columns, s.vm = prog.Columns, vm
 	return nil
 }
@@ -221,10 +225,9 @@ const (
 type Stmt struct {
 	conn    *Conn
 	explain bool // whether the statement is EXPLAIN
-	// reader is Vdbe.bIsReader, writer !Vdbe.readOnly, journal
-	// Vdbe.usesStmtJournal: see vdbe.Program.
-	reader, writer, journal bool
-	state                   int
+	// reader is Vdbe.bIsReader, writer !Vdbe.readOnly: see vdbe.Program.
+	reader, writer bool
+	state          int
 	// err is the error the last Step returned, which Reset returns.
 	err error
 	// closed is whether Close was called; a closed statement does not run.
@@ -297,33 +300,16 @@ func (s *Stmt) reset() {
 	s.pos, s.cur, s.err, s.state = 0, nil, nil, stateReady
 }
 
-// checkWrite is the test of OP_Transaction before it begins writing:
-// sqlite3 opens a statement journal when the statement uses one
-// (Vdbe.usesStmtJournal) and another reader is running (db->nVdbeRead>1).
-// Under it, pages put on the freelist are written (sqlite3PagerDontWrite
-// does nothing) and a failure rolls back only the statement. This package
-// has no statement journal, so it refuses that case; any other write runs
-// while the other statements are running, and their cursors on the table
-// it writes seek their rows again afterwards (btree.SaveAll).
-//
-// Another running statement that may write (only an EXPLAIN of a write:
-// a write returns no rows, so it never stops partway) keeps sqlite3 from
-// committing at this statement's halt: sqlite3VdbeHalt commits only when
-// db->nVdbeWrite==1, so the write would stay open until the EXPLAIN ends.
-// That is refused too.
-func (s *Stmt) checkWrite() error {
+// others describes the other statements running on the connection.
+func (s *Stmt) others() (r vdbe.Running) {
 	for o := range s.conn.running {
-		if o == s {
-			continue
-		}
-		if s.journal && o.reader {
-			return errors.New("unsupported: writing while another statement on the connection is running")
-		}
-		if o.writer {
-			return errors.New("unsupported: writing while an EXPLAIN of a write on the connection is running")
+		if o != s {
+			r.Any = true
+			r.Reader = r.Reader || o.reader
+			r.Writer = r.Writer || o.writer
 		}
 	}
-	return nil
+	return r
 }
 
 // EachCursor calls f with each cursor of the statements running on the
