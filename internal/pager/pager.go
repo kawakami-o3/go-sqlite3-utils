@@ -162,6 +162,13 @@ func readHeader(f *os.File) (header, error) {
 	if usable < 480 {
 		return header{}, fmt.Errorf("%w: usable size %d too small", ErrNotADatabase, usable)
 	}
+	// The read version says WAL: sqlite3 would read the file through its WAL
+	// file, making one if there is none. A writer in that mode does not wait
+	// for the shared lock before it changes the file, so reading without
+	// taking part in the WAL's own locks could mix old pages with new.
+	if h[19] == 2 {
+		return header{}, errors.New("unsupported: reading a WAL database")
+	}
 	// Text encoding: 1 = UTF-8, 2 = UTF-16le, 3 = UTF-16be. 0 means not yet
 	// set, which a database without any content may have.
 	if enc := binary.BigEndian.Uint32(h[56:60]); enc != 0 && enc != 1 {

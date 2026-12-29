@@ -8,7 +8,7 @@ Work in progress: today it can run `SELECT` with expressions and `WHERE` on
 ordinary rowid tables, and write with `CREATE TABLE` and `INSERT` (rows
 that fit in a page). `Open` creates the file if it does not exist, and
 opens a file it cannot write read-only. What is not implemented yet (views,
-indexes, `WITHOUT ROWID` tables, page splits, journals, ...) returns an
+indexes, `WITHOUT ROWID` tables, WAL databases, ...) returns an
 error starting with "unsupported:" and leaves the file unchanged.
 
 Reads take `sqlite3`'s locks, so another program can write the file at the

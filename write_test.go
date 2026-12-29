@@ -413,7 +413,7 @@ func TestWriteRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"wal", "PRAGMA journal_mode=wal; CREATE TABLE t(a);", "unsupported: writing to a WAL database", nil},
+		{"wal", "PRAGMA journal_mode=wal; CREATE TABLE t(a);", "unsupported: reading a WAL database", nil},
 		{"autovacuum", "PRAGMA auto_vacuum=full; CREATE TABLE t(a);", "unsupported: writing to an autovacuum database", nil},
 		{"utf-16", "PRAGMA encoding='UTF-16le'; CREATE TABLE t(a);", "unsupported: text encoding 2", nil},
 		{"read-only", "CREATE TABLE t(a);", "attempt to write a readonly database", func(db string) {

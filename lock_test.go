@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -738,24 +739,45 @@ func TestHotJournalRace(t *testing.T) {
 	}
 }
 
-// TestWALRefused: rows still in the WAL file must not be missed.
+// TestWALRefused: a WAL database is not read, with rows still in its WAL
+// file or without one, nor one that has a WAL file but does not say WAL in
+// its header. The files must not change.
 func TestWALRefused(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	src := sqlitecli.NewDB(t, "PRAGMA journal_mode=wal; CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 'x');")
-	if got := goLinesIn(src, lockQuery); got != "1|x\n" {
-		t.Errorf("without a WAL file: reads %q", got)
-	}
-	s := startShell(t, src)
-	s.must("INSERT INTO t VALUES(2, 'y');")
-	before := dirFiles(t, filepath.Dir(src))
-	if got := goLinesIn(src, lockQuery); !strings.HasPrefix(got, "error: unsupported: ") {
-		t.Errorf("with a WAL file: reads %q", got)
-	}
-	after := dirFiles(t, filepath.Dir(src))
-	for n, b := range before {
-		if after[n] != b {
-			t.Errorf("%s changed", n)
+	db := sqlitecli.NewDB(t, "PRAGMA journal_mode=wal; CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 'x');")
+	refused := func(name, db string) {
+		t.Helper()
+		before := dirFiles(t, filepath.Dir(db))
+		if got := goLinesIn(db, lockQuery); !strings.HasPrefix(got, "error: unsupported: reading a ") {
+			t.Errorf("%s: reads %q", name, got)
 		}
+		if after := dirFiles(t, filepath.Dir(db)); !maps.Equal(before, after) {
+			t.Errorf("%s: the files changed", name)
+		}
+	}
+	refused("no WAL file", db)
+	s := startShell(t, db)
+	s.must("INSERT INTO t VALUES(2, 'y');")
+	refused("a WAL file", db)
+	wal, err := os.ReadFile(db + "-wal")
+	if err != nil || len(wal) == 0 {
+		t.Fatalf("the WAL file: %d bytes, %v", len(wal), err)
+	}
+
+	plain := sqlitecli.NewDB(t, "CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 'x');")
+	writeFile(t, plain+"-wal", wal)
+	refused("a WAL file beside another database", plain)
+
+	// A connection opened before the file went to WAL.
+	db = sqlitecli.NewDB(t, "CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 'x');")
+	conn, err := sqlite.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	sqlitecli.Run(t, db, "PRAGMA journal_mode=wal;")
+	if got := goLines(conn, lockQuery); got != "error: unsupported: reading a WAL database" {
+		t.Errorf("after the change to WAL: reads %q", got)
 	}
 }
