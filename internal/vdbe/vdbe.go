@@ -119,6 +119,12 @@ const (
 	OpGosub
 	OpRowSetTest
 	OpOpenDup
+	OpAggStep
+	OpAggFinal
+	OpCollSeq
+	OpCount
+	OpCompare
+	OpJump
 )
 
 var opNames = [...]string{
@@ -223,6 +229,12 @@ var opNames = [...]string{
 	OpGosub:         "Gosub",
 	OpRowSetTest:    "RowSetTest",
 	OpOpenDup:       "OpenDup",
+	OpAggStep:       "AggStep",
+	OpAggFinal:      "AggFinal",
+	OpCollSeq:       "CollSeq",
+	OpCount:         "Count",
+	OpCompare:       "Compare",
+	OpJump:          "Jump",
 }
 
 func (o Opcode) String() string {
@@ -234,7 +246,8 @@ func (o Opcode) String() string {
 
 // Op is one instruction. P4 depends on the opcode: an int, an int64 (Int64),
 // a float64 (Real), a string (String8), a []byte (Blob), a Collation
-// (comparisons), a *Func (Function), or for Column an error to return when
+// (comparisons, CollSeq), a *Func (Function), an *Aggregate (AggStep,
+// AggFinal), a *KeyInfo (sorters, indexes, Compare), or for Column an error to return when
 // the record has no field for the column.
 type Op struct {
 	Opcode     Opcode
@@ -341,6 +354,8 @@ type VM struct {
 	done    bool
 	once    map[int]bool    // addresses of OP_Once already passed
 	rowSets map[int]*rowSet // the RowSet objects of registers (OP_RowSetTest)
+	aggs    map[int]any     // the aggregates' states of registers (OP_AggStep)
+	compare int             // the result of the last OP_Compare
 	// format4 is false once a cursor is opened for writing on a database
 	// whose schema format is below 4 (minWriteFileFormat).
 	format4 bool
@@ -868,6 +883,12 @@ func (vm *VM) step() (bool, error) {
 			return true, nil
 		default:
 			if ok, err := vm.stepSort(op); ok {
+				if err != nil {
+					return false, err
+				}
+				break
+			}
+			if ok, err := vm.stepAggregate(op); ok {
 				if err != nil {
 					return false, err
 				}

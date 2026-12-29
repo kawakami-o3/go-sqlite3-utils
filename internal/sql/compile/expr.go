@@ -17,6 +17,9 @@ import (
 // the affinity and collation (sqlite3 keeps the old op in op2).
 const opRegister parse.Op = 1000
 
+// opNulls is sqlite3's TK_NULLS: Cursor registers set to NULL.
+const opNulls parse.Op = 1001
+
 // toRegister is sqlite3ExprToRegister.
 func toRegister(e *parse.Expr, reg int) {
 	p := skipCollate(e)

@@ -148,7 +148,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if chngRowid {
 		desire = onePassSingle
 	}
-	l := c.whereBegin(w, c.plan(w, planReq{}), whereFlags{desire: desire}, colUsed(nil, where, nil), nCol)
+	l := c.whereBegin(w, c.plan(w, planReq{}), whereFlags{desire: desire}, colUsed(&query{where: where}), nCol)
 	if l == nil {
 		return nil, c.err
 	}

@@ -104,6 +104,10 @@ type Expr struct {
 	// Fixed is the constant an OpColumn was replaced with by WHERE constant
 	// propagation (sqlite3's EP_FixedCol), or nil.
 	Fixed *Expr
+	// Agg is one more than the index of an OpColumn or of an aggregate
+	// function call in the query's table of aggregates (sqlite3's pAggInfo
+	// and iAgg), or 0 outside of it.
+	Agg int
 	// Truth fields of OpTruth: Right is the TRUE/FALSE, Not is IS NOT.
 	Not bool
 

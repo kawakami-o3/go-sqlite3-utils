@@ -79,13 +79,14 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*vi
 		}
 	}
 	c := v.compiler(s)
-	cols, _, _, err := c.resolveSelect(s, sch)
+	q, err := c.resolveSelect(s, sch)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "unsupported:") {
 			return nil, nil
 		}
 		return nil, err
 	}
+	cols := q.cols
 	// sqlite3SubqueryColumnTypes looks up the collation of each column.
 	for _, rc := range cols {
 		c.collSeq(rc.Expr)

@@ -125,14 +125,34 @@ type wherePlan struct {
 	nOBSat   int    // ORDER BY terms the loop delivers in order
 	rev      bool   // revMask: the loop runs backwards
 	distinct int    // WHERE_DISTINCT_*, for a DISTINCT
+	// sorted is WhereInfo.sorted: with sortByGroup, the loop delivers the
+	// rows in the order of the terms, their directions included.
+	sorted bool
+	// ordered is bOrderedInnerLoop of a min() or max() loop: the first row
+	// has the result.
+	ordered bool
 }
+
+// orderMode is how the ORDER BY of a plan may be satisfied, after the
+// WHERE_GROUPBY, WHERE_DISTINCTBY and WHERE_ORDERBY_MIN / _MAX flags; 0 is
+// an ORDER BY.
+type orderMode int
+
+const (
+	groupByMode    orderMode = 1 << iota // terms in any order and direction
+	distinctByMode                       // terms in any order
+	minMaxMode                           // a rowid IN the loop uses satisfies the rowid
+)
 
 // planReq is what the caller of sqlite3WhereBegin passes for planning.
 type planReq struct {
 	orderBy  []orderTerm
 	distinct []orderTerm // the result columns, for a DISTINCT
-	limit    *parse.Expr // LIMIT, for SF_FixedLimit
-	nCols    int         // result columns, for the sorting cost
+	// mode is what orderBy is, and sortByGroup WHERE_SORTBYGROUP.
+	mode        orderMode
+	sortByGroup bool
+	limit       *parse.Expr // LIMIT, for SF_FixedLimit
+	nCols       int         // result columns, for the sorting cost
 	// orSub is WHERE_OR_SUBCLAUSE: the clause is one branch of an OR
 	// loop, planned without whereShortCut.
 	orSub bool
@@ -159,17 +179,17 @@ func (s *orCost) insert(rRun, nOut int) {
 
 // planner is a WhereLoopBuilder with the parts of the WhereInfo it reads.
 type planner struct {
-	c          *compiler
-	w          *whereClause // the top-level clause
-	orderBy    []orderTerm  // pWInfo->pOrderBy (with DISTINCTBY the result columns)
-	distinctBy bool         // WHERE_DISTINCTBY
-	want       bool         // WHERE_WANT_DISTINCT
-	useLimit   bool         // WHERE_USE_LIMIT
-	iLimit     int
-	nCols      int
-	loops      []*wloop // pWInfo->pLoops, in list order
-	orSet      *orCost  // pOrSet: in an OR alternative, only costs are kept
-	nInsert    int
+	c        *compiler
+	w        *whereClause // the top-level clause
+	orderBy  []orderTerm  // pWInfo->pOrderBy (for a DISTINCT, maybe the result columns)
+	mode     orderMode
+	want     bool // WHERE_WANT_DISTINCT
+	useLimit bool // WHERE_USE_LIMIT
+	iLimit   int
+	nCols    int
+	loops    []*wloop // pWInfo->pLoops, in list order
+	orSet    *orCost  // pOrSet: in an OR alternative, only costs are kept
+	nInsert  int
 }
 
 // plan is the planning part of sqlite3WhereBegin for w over c.tab.
@@ -198,13 +218,13 @@ func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 		}
 		return pl
 	}
-	p := &planner{c: c, w: w, orderBy: orderBy, want: want, nCols: r.nCols}
+	p := &planner{c: c, w: w, orderBy: orderBy, mode: r.mode, want: want, nCols: r.nCols}
 	if want {
 		pl.distinct = distinctUnordered
 		if distinctRedundant(r.distinct) {
 			pl.distinct = distinctUnique
 		} else if orderBy == nil {
-			p.orderBy, p.distinctBy = r.distinct, true
+			p.orderBy, p.mode = r.distinct, distinctByMode
 		}
 	}
 	if r.limit != nil {
@@ -251,18 +271,24 @@ func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 			nRowEst = 1
 		}
 		best, isOrdered, rev = p.solve(nRowEst)
-		if p.want && !p.distinctBy && pl.distinct == distinctUnordered {
-			if n, _ := p.orderedBy(best, r.distinct, true); n == len(r.distinct) {
+		if p.want && p.mode&distinctByMode == 0 && pl.distinct == distinctUnordered {
+			if n, _ := p.orderedBy(best, r.distinct, distinctByMode); n == len(r.distinct) {
 				pl.distinct = distinctOrdered
 			}
 		}
-		if p.distinctBy {
+		pl.nOBSat = max(isOrdered, 0)
+		if p.mode&distinctByMode != 0 {
 			if isOrdered == len(p.orderBy) {
 				pl.distinct = distinctOrdered
 			}
 		} else {
 			pl.rev = rev
-			pl.nOBSat = max(isOrdered, 0)
+			pl.ordered = p.mode&minMaxMode != 0 && isOrdered == 1
+		}
+		if r.sortByGroup && isOrdered == len(p.orderBy) {
+			if n, rev := p.orderedBy(best, p.orderBy, 0); n == len(p.orderBy) {
+				pl.sorted, pl.rev = true, rev
+			}
 		}
 	}
 	pl.loop = best
@@ -671,7 +697,7 @@ func (p *planner) solve(nRowEst int) (*wloop, int, bool) {
 		nOut := l.nOut
 		isOrdered, rev := 0, false
 		if nOrderBy > 0 {
-			isOrdered, rev = p.orderedBy(l, p.orderBy, p.distinctBy)
+			isOrdered, rev = p.orderedBy(l, p.orderBy, p.mode)
 		}
 		var rCost int
 		if isOrdered >= 0 && isOrdered < nOrderBy {
@@ -714,11 +740,10 @@ func (p *planner) sortingCost(nRow, nOrderBy, nSorted int) int {
 }
 
 // orderedBy is wherePathSatisfiesOrderBy for the path of the one loop l
-// and the terms (DISTINCTBY: the result columns, in any order): the
-// number of terms satisfied when all are or when the loop's order is not
-// distinct, the leading terms satisfied otherwise, -1 when undecided; and
-// whether the loop runs backwards.
-func (p *planner) orderedBy(l *wloop, terms []orderTerm, distinctBy bool) (int, bool) {
+// and the terms, under mode: the number of terms satisfied when all are or
+// when the loop's order is not distinct, the leading terms satisfied
+// otherwise, -1 when undecided; and whether the loop runs backwards.
+func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, bool) {
 	c, w := p.c, p.w
 	n := len(terms)
 	if n > bms-1 {
@@ -731,8 +756,8 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, distinctBy bool) (int, 
 		if x.Op != parse.OpColumn {
 			continue
 		}
-		wt := w.eqTerm(x.ColIdx)
-		if wt == nil {
+		wt := w.eqTerm(x.ColIdx, mode&minMaxMode != 0)
+		if wt == nil || wt.e.Op == parse.OpIn && wt != l.eq.t {
 			continue
 		}
 		if (wt.e.Op == parse.OpEq || wt.e.Op == parse.OpIs) && x.ColIdx >= 0 {
@@ -762,7 +787,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, distinctBy bool) (int, 
 				match = i
 				break
 			}
-			if !distinctBy {
+			if mode&(groupByMode|distinctByMode) == 0 {
 				break
 			}
 		}
@@ -770,7 +795,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, distinctBy bool) (int, 
 			match = -1
 		}
 		if match >= 0 {
-			rev = terms[match].flags&vdbe.OrderDesc != 0
+			rev = mode&groupByMode == 0 && terms[match].flags&vdbe.OrderDesc != 0
 			sat[match] = true
 		} else {
 			orderDistinct = false

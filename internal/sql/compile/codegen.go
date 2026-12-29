@@ -93,6 +93,9 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			}
 			return reg
 		}
+		if e.Agg > 0 {
+			return c.codeAggColumn(e, target)
+		}
 		c.codeColumn(e.ColIdx, target)
 	case parse.OpInteger:
 		c.codeInteger(e, false, target)
@@ -164,7 +167,17 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		a := c.emit(vdbe.Op{Opcode: op, P1: r1})
 		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: target})
 		c.jumpHere(a)
+	case opNulls:
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target, P3: target + e.Cursor - 1})
 	case parse.OpFunction:
+		if e.Flags&parse.FlagAgg != 0 {
+			// TK_AGG_FUNCTION.
+			if e.Agg == 0 {
+				c.fail(fmt.Errorf("misuse of aggregate: %s()", e.Text))
+				break
+			}
+			return c.agg.funcReg(e.Agg - 1)
+		}
 		if c.okConstFactor && exprConst(e, true) {
 			return c.runJustOnce(e, -1)
 		}

@@ -344,8 +344,6 @@ func TestOrderByErrors(t *testing.T) {
 		"SELECT t FROM v ORDER BY abs(t)",
 		"SELECT t FROM v LIMIT abs(1)",
 		"SELECT t FROM v LIMIT 1 UNION ALL SELECT 1",
-		"SELECT DISTINCT t FROM v ORDER BY t",
-		"SELECT t FROM v GROUP BY t ORDER BY t",
 		"SELECT t FROM v ORDER BY abs(t)",
 		"SELECT t FROM v LIMIT abs(1)",
 		"SELECT t FROM v ORDER BY t UNION SELECT 1",

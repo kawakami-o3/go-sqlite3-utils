@@ -7,6 +7,7 @@ import (
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
 // function is the TK_FUNCTION case of resolveExprStep. A non-nil result
@@ -38,7 +39,11 @@ func (r *resolver) function(e *parse.Expr) error {
 	case !ok:
 		fail("wrong number of arguments to function %s()")
 	default:
-		if !(parse.EqualName(e.Text, "like") || parse.EqualName(e.Text, "glob")) || e.Flags&parse.FlagDistinct != 0 {
+		known := vdbe.FindAggregate(parse.FoldName(e.Text)) != nil
+		if !agg {
+			known = (parse.EqualName(e.Text, "like") || parse.EqualName(e.Text, "glob")) && e.Flags&parse.FlagDistinct == 0
+		}
+		if !known {
 			r.c.refuseFunction(e.Text)
 		}
 	}

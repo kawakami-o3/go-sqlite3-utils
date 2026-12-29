@@ -42,6 +42,29 @@ func (c *compiler) resolveLimit(lim *parse.Expr) error {
 // and a term that is a copy of a result column becomes that column's
 // expression.
 func (c *compiler) resolveOrderBy(items []parse.OrderTerm, cols []parse.ResultColumn) ([]orderTerm, error) {
+	return c.resolveOrderGroupBy(items, cols, "ORDER")
+}
+
+// resolveGroupBy is the same for a GROUP BY, which looks no AS name up
+// first and may call no aggregate.
+func (c *compiler) resolveGroupBy(exprs []*parse.Expr, cols []parse.ResultColumn) ([]orderTerm, error) {
+	items := make([]parse.OrderTerm, len(exprs))
+	for i, e := range exprs {
+		items[i].Expr = e
+	}
+	terms, err := c.resolveOrderGroupBy(items, cols, "GROUP")
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range terms {
+		if hasAgg(t.e) {
+			return nil, fmt.Errorf("aggregate functions are not allowed in the GROUP BY clause")
+		}
+	}
+	return terms, nil
+}
+
+func (c *compiler) resolveOrderGroupBy(items []parse.OrderTerm, cols []parse.ResultColumn, clause string) ([]orderTerm, error) {
 	terms := make([]orderTerm, len(items))
 	for i, it := range items {
 		t := &terms[i]
@@ -54,7 +77,7 @@ func (c *compiler) resolveOrderBy(items []parse.OrderTerm, cols []parse.ResultCo
 		}
 		e2 := skipCollate(t.e)
 		// resolveAsName: an unqualified name matching an AS name.
-		if e2.Op == parse.OpID && e2.Table == "" && e2.Schema == "" {
+		if clause == "ORDER" && e2.Op == parse.OpID && e2.Table == "" && e2.Schema == "" {
 			for j, rc := range cols {
 				if rc.Alias != "" && parse.EqualName(rc.Alias, e2.Column) {
 					t.col = j + 1
@@ -67,7 +90,7 @@ func (c *compiler) resolveOrderBy(items []parse.OrderTerm, cols []parse.ResultCo
 		}
 		if v, ok := exprIsInteger(e2); ok {
 			if v < 1 || v > 0xffff {
-				return nil, outOfRange(i+1, len(cols))
+				return nil, outOfRange(clause, i+1, len(cols))
 			}
 			t.col = int(v)
 			continue
@@ -85,7 +108,7 @@ func (c *compiler) resolveOrderBy(items []parse.OrderTerm, cols []parse.ResultCo
 		}
 	}
 	if len(terms) > maxColumns {
-		return nil, fmt.Errorf("too many terms in ORDER BY clause")
+		return nil, fmt.Errorf("too many terms in %s BY clause", clause)
 	}
 	for i := range terms {
 		t := &terms[i]
@@ -93,7 +116,7 @@ func (c *compiler) resolveOrderBy(items []parse.OrderTerm, cols []parse.ResultCo
 			continue
 		}
 		if t.col > len(cols) {
-			return nil, outOfRange(i+1, len(cols))
+			return nil, outOfRange(clause, i+1, len(cols))
 		}
 		// resolveAlias: a copy of the result column, under the term's
 		// outer COLLATE.
@@ -106,8 +129,8 @@ func (c *compiler) resolveOrderBy(items []parse.OrderTerm, cols []parse.ResultCo
 	return terms, nil
 }
 
-func outOfRange(i, n int) error {
-	return fmt.Errorf("%s ORDER BY term out of range - should be between 1 and %d", ordinal(i), n)
+func outOfRange(clause string, i, n int) error {
+	return fmt.Errorf("%s %s BY term out of range - should be between 1 and %d", ordinal(i), clause, n)
 }
 
 // ordinal is printf's %r (etORDINAL).
@@ -192,7 +215,7 @@ func exprCompare(a, b *parse.Expr) int {
 			return 2
 		}
 	}
-	if a.Flags&parse.FlagCommuted != b.Flags&parse.FlagCommuted {
+	if (a.Flags^b.Flags)&(parse.FlagCommuted|parse.FlagDistinct) != 0 {
 		return 2
 	}
 	if a.Fixed == nil && b.Fixed == nil && exprCompare(a.Left, b.Left) != 0 {
@@ -251,9 +274,12 @@ func nnColl(k collation) string {
 // ready: a term col = X, col IS X or col IS NULL whose X reads no table,
 // following equivalences (whereScanNext with WO_EQUIV terms). An = or IS
 // term comes first; otherwise the first IS NULL; nil if none.
-func (w *whereClause) eqTerm(col int) *term {
+//
+// With withIN (WO_IN too), col IN (list) counts as IS NULL does: the first
+// of either is found.
+func (w *whereClause) eqTerm(col int, withIN bool) *term {
 	equiv := []int{col}
-	var isNull *term
+	var other *term
 	for k := 0; k < len(equiv); k++ {
 		for i := range w.terms {
 			t := &w.terms[i]
@@ -277,6 +303,11 @@ func (w *whereClause) eqTerm(col int) *term {
 			}
 			switch e.Op {
 			case parse.OpEq, parse.OpIs, parse.OpIsNull:
+			case parse.OpIn:
+				if withIN && other == nil && !listUsesTable(e.List) {
+					other = t
+				}
+				continue
 			default:
 				continue
 			}
@@ -294,12 +325,12 @@ func (w *whereClause) eqTerm(col int) *term {
 			if e.Op != parse.OpIsNull {
 				return t
 			}
-			if isNull == nil {
-				isNull = t
+			if other == nil {
+				other = t
 			}
 		}
 	}
-	return isNull
+	return other
 }
 
 // isEquivalence reports WO_EQUIV on term i.
