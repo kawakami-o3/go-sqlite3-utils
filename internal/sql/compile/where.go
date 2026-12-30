@@ -37,6 +37,9 @@ type term struct {
 	vnull   bool // TERM_VNULL: the x > NULL of x IS NOT NULL
 	likeOpt bool // TERM_LIKEOPT: a range term of the LIKE optimization
 	like    bool // TERM_LIKE: a LIKE (not GLOB) that has such terms
+	// likeCond is TERM_LIKECOND: the range of an index loop makes the LIKE
+	// true for a string.
+	likeCond bool
 
 	// orWc is the OR clause of an OR term (u.pOrInfo->wc), and indexable
 	// whether every alternative offers a table constraint (WO_OR).
@@ -676,12 +679,13 @@ func cstring(s string) string {
 }
 
 // disable is disableTerm. A LIKE reached through its range terms gets
-// TERM_LIKECOND instead of TERM_CODED, and outside an index loop that
-// still codes it: the range holds strings and BLOBs alike, which the LIKE
-// tells apart.
+// TERM_LIKECOND instead of TERM_CODED, and is still tested, in an index loop
+// only on the pass over the BLOBs: a range holds strings and BLOBs alike, which
+// the LIKE tells apart.
 func (w *whereClause) disable(i int) {
 	for nLoop := 0; !w.terms[i].coded; nLoop++ {
 		if nLoop > 0 && w.terms[i].like {
+			w.terms[i].likeCond = true
 			return
 		}
 		w.terms[i].coded = true

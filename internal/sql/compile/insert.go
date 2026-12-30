@@ -268,7 +268,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 
 	// sqlite3OpenTableAndIndices.
 	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: nCol, Comment: t.Name})
-	c.openIndexes(t, cur, nil)
+	c.openIndexes(t, cur, nil, -1)
 	c.nTab = cur + 1 + len(t.Indexes) // the values of one row are coded after the open
 	regIdx := make([]int, len(t.Indexes))
 	for i, ix := range t.Indexes {

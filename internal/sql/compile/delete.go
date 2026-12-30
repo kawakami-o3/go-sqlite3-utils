@@ -14,8 +14,11 @@ import (
 //
 //	Init → Clear, one for each index (no WHERE)
 //	Init → Null → [WHERE loop opened with OpenWrite, one-pass]
-//	→ Rowid → [Once → OpenWrite of the indexes] → [key, IdxDelete]
-//	→ Delete → [Next] → Halt → Transaction → [constants] → Goto 1
+//	→ [FinishSeek] → Rowid → [Once → OpenWrite of the indexes]
+//	→ [key, IdxDelete] → Delete → [Delete] → [Next] → Halt → Transaction
+//	→ [constants] → Goto 1
+//
+// A loop on an index deletes that entry last, through the loop's cursor.
 func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(d)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
@@ -97,19 +100,25 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if l.onePass != onePassSingle {
 			c.multiWrite = true // sqlite3MultiWrite (delete.c 532)
 		}
+		if l.deferred {
+			c.emit(vdbe.Op{Opcode: vdbe.OpFinishSeek, P1: l.cur})
+		}
 		iKey := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: l.cur, P2: iKey})
 		if l.onePass == onePassMulti {
-			c.openIndexesOnce(t, l.cur, nil)
+			c.openIndexesOnce(t, l.cur, nil, l.atIx)
 		} else {
-			c.openIndexes(t, l.cur, nil)
+			c.openIndexes(t, l.cur, nil, l.atIx)
 		}
-		c.deleteIndexes(t, l.cur, nil)
-		var p5 uint16
+		c.deleteIndexes(t, l.cur, nil, l.atIx)
+		last := c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: l.cur, P2: vdbe.FlagNChange, P4: t.Name})
+		if l.atIx >= 0 {
+			last = c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: l.idxCur})
+		}
 		if l.onePass == onePassMulti {
-			p5 = vdbe.FlagSavePosition
+			// The cursor of the loop goes on from the row deleted.
+			c.ops[last].P5 = vdbe.FlagSavePosition
 		}
-		c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: l.cur, P2: vdbe.FlagNChange, P4: t.Name, P5: p5})
 		c.whereEnd(l)
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})

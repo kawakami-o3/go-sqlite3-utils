@@ -316,6 +316,12 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		for _, rc := range q.cols {
 			dterms = append(dterms, orderTerm{e: rc.Expr})
 		}
+		if len(dterms) == len(q.terms) {
+			// sqlite3CopySortOrder, tried for DISTINCT as GROUP BY, stays.
+			for i, t := range q.terms {
+				dterms[i].flags = t.flags & vdbe.OrderDesc
+			}
+		}
 		o.dist = &distinctCtx{cursor: c.nTab, kind: distinctUnordered}
 		c.nTab++
 		o.dist.addr = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: o.dist.cursor, P4: c.keyInfo(dterms), P5: btreeUnordered})
@@ -637,7 +643,8 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpSorterSort, vdbe.OpSorterNext, vdbe.OpSort, vdbe.OpLast, vdbe.OpPrev,
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
 		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound, vdbe.OpGosub,
-		vdbe.OpRowSetTest, vdbe.OpJump, vdbe.OpNoConflict:
+		vdbe.OpRowSetTest, vdbe.OpJump, vdbe.OpNoConflict,
+		vdbe.OpIdxGT, vdbe.OpIdxLT, vdbe.OpIdxGE, vdbe.OpIfNoHope:
 		return true
 	}
 	return false

@@ -8,8 +8,9 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 )
 
-// The opcodes on an index of the database file, which OP_OpenWrite with a
-// KeyInfo opens. Ephemeral indexes, held in memory, are in sort.go.
+// The opcodes on an index of the database file, which OP_OpenRead and
+// OP_OpenWrite with a KeyInfo open. Ephemeral indexes, held in memory, are in
+// sort.go.
 
 // diskEntry is a record of an index, which may be corrupt: what sqlite3 reads
 // past its end is what follows it on the page.
@@ -169,9 +170,113 @@ func compareField(e diskEntry, body, t uint64, v record.Value, coll Collation) (
 	return Compare(f, v, coll), nil
 }
 
-// key returns the comparison of the index's entries with vals.
-func (c *cursor) key(vals []record.Value) btree.KeyCompare {
-	return func(entry []byte) (int, error) { return compareEntry(entry, vals, c.ki) }
+// keyCompare returns the comparison of the entries of an index with vals.
+func keyCompare(ki *KeyInfo, vals []record.Value) btree.KeyCompare {
+	return func(entry []byte) (int, error) { return compareEntry(entry, vals, ki) }
+}
+
+func (c *cursor) key(vals []record.Value) btree.KeyCompare { return keyCompare(c.ki, vals) }
+
+// entryCompare returns the comparison of the entries of an index with the
+// one given, as btreeMoveto unpacks it.
+func entryCompare(ki *KeyInfo) func(entry []byte) btree.KeyCompare {
+	return func(entry []byte) btree.KeyCompare {
+		vals, err := record.Decode(entry)
+		if err != nil || len(vals) == 0 || len(vals) > len(ki.Colls) {
+			return func([]byte) (int, error) { return 0, record.ErrCorrupt }
+		}
+		return keyCompare(ki, vals)
+	}
+}
+
+// seekIndex is OP_SeekLT, SeekLE, SeekGE and SeekGT on an index: it moves to
+// the first entry (the last, for LT and LE) whose first P4 fields compare so
+// with the registers from P3, and jumps to P2 if there is none.
+func (vm *VM) seekIndex(c *cursor, op *Op) error {
+	c.invalidate()
+	// default_rc: what an entry with equal fields counts as.
+	equal := 1
+	if op.Opcode == OpSeekGT || op.Opcode == OpSeekLE {
+		equal = -1
+	}
+	eqSeen := false
+	cmp := c.key(vm.regs[op.P3 : op.P3+op.P4.(int)])
+	res, err := c.bt.IndexMoveto(func(entry []byte) (int, error) {
+		rc, err := cmp(entry)
+		if rc == 0 && err == nil {
+			rc, eqSeen = equal, true
+		}
+		return rc, err
+	})
+	if err != nil {
+		return err
+	}
+	if c.seekEq && !eqSeen {
+		vm.pc = op.P2
+		return nil
+	}
+	if op.Opcode == OpSeekGE || op.Opcode == OpSeekGT {
+		if res < 0 {
+			err = c.bt.Next()
+		}
+	} else if res > 0 {
+		err = c.bt.Prev()
+	}
+	if err != nil {
+		return err
+	}
+	if c.bt.Eof() {
+		vm.pc = op.P2
+	} else if c.seekEq {
+		vm.pc++ // the OP_IdxGT or OP_IdxLT that follows
+	}
+	return nil
+}
+
+// compareIndex is the comparison of OP_IdxLE, IdxGT, IdxLT and IdxGE: that of
+// the current entry with the P4 registers from P3, negated for LE and LT, and
+// positive when the opcode jumps.
+func (vm *VM) compareIndex(op *Op) (int, error) {
+	c := vm.cursors[op.P1]
+	n := op.P4.(int)
+	key := vm.regs[op.P3 : op.P3+n]
+	res, corrupt := 0, false
+	if c.index != nil {
+		res = recordCompare(c.index.cur().vals, key, c.index.ki, n, 0)
+	} else {
+		size, err := c.bt.PayloadSize()
+		if err != nil {
+			return 0, err
+		}
+		if size == 0 || size > math.MaxInt32 {
+			return 0, record.ErrCorrupt
+		}
+		entry, err := c.bt.Entry(size)
+		if err != nil {
+			return 0, err
+		}
+		// sqlite3 does not look at errCode here: a corrupt entry has 0.
+		res, err = compareFrom(entry, key, c.ki, false)
+		corrupt = err != nil
+	}
+	if res == 0 && !corrupt && (op.Opcode == OpIdxLE || op.Opcode == OpIdxGT) {
+		res = -1 // default_rc
+	}
+	if op.Opcode == OpIdxLE || op.Opcode == OpIdxLT {
+		return -res, nil
+	}
+	return res + 1, nil
+}
+
+// finishMoveto is sqlite3VdbeFinishMoveto: the table's cursor seeks the row
+// OP_DeferredSeek named. An index without that row is corrupt.
+func (c *cursor) finishMoveto() error {
+	c.invalidate()
+	found, err := c.bt.SeekRowid(c.target)
+	if err == nil && !found {
+		err = record.ErrCorrupt
+	}
+	return err
 }
 
 // idxInsert is OP_IdxInsert: the record of register P2, whose first P4
@@ -206,12 +311,61 @@ func (vm *VM) stepIndex(op *Op) (ok bool, err error) {
 		if jump {
 			vm.pc = op.P2
 		}
-	case OpIdxRowid:
-		r, err := vm.cursors[op.P1].idxRowid()
+	case OpIdxRowid, OpDeferredSeek:
+		c := vm.cursors[op.P1]
+		if err := c.moveto(); err != nil {
+			return true, err
+		}
+		if c.nullRow {
+			vm.regs[op.P2] = null
+			break
+		}
+		r, err := c.idxRowid()
 		if err != nil {
 			return true, err
 		}
-		vm.regs[op.P2] = intVal(r)
+		if op.Opcode == OpIdxRowid {
+			vm.regs[op.P2] = intVal(r)
+			break
+		}
+		// The table's cursor P3 seeks the row only when a column of it is
+		// read (moveto).
+		tab := vm.cursors[op.P3]
+		tab.invalidate()
+		tab.deferred, tab.target = true, r
+	case OpFinishSeek:
+		if c := vm.cursors[op.P1]; c.deferred {
+			return true, c.finishMoveto()
+		}
+	case OpIdxGT, OpIdxLT, OpIdxGE, OpIdxLE:
+		res, err := vm.compareIndex(op)
+		if err != nil {
+			return true, err
+		}
+		if res > 0 {
+			vm.pc = op.P2
+		}
+	case OpSeekHit:
+		c := vm.cursors[op.P1]
+		c.seekHit = min(max(c.seekHit, op.P2), op.P3)
+	case OpIfNoHope:
+		// Jump when no entry has the P4 registers from P3 as its first
+		// fields, unless one is known to.
+		c := vm.cursors[op.P1]
+		n := op.P4.(int)
+		if c.seekHit >= n {
+			break
+		}
+		c.invalidate()
+		if c.seekResult, err = c.bt.IndexMoveto(c.key(vm.regs[op.P3 : op.P3+n])); err != nil {
+			return true, err
+		}
+		if c.seekResult != 0 {
+			c.nullRow = true
+			vm.pc = op.P2
+			break
+		}
+		c.seekHit = n
 	case OpIdxDelete:
 		// The entry with the P5 registers from P2 as its first fields. One
 		// that is not there means a corrupt index (SQLITE_CORRUPT_INDEX).
@@ -241,7 +395,7 @@ func (c *cursor) idxRowid() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	entry, err := c.bt.ReadPayload(0, n)
+	entry, err := c.bt.Entry(n)
 	if err != nil {
 		return 0, err
 	}

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,8 +126,7 @@ func TestIndexWritesRefused(t *testing.T) {
 		"CREATE TABLE p(a, b); CREATE INDEX pa ON p(a) WHERE b > 1; INSERT INTO p VALUES(1, 2);" +
 		"CREATE TABLE o(a UNIQUE ON CONFLICT REPLACE, b); INSERT INTO o VALUES(1, 2);"
 	cases := []struct{ sql, want string }{
-		{"UPDATE t SET c = 1 WHERE b = 2", "SEARCH t USING INDEX tb (b=?)"},
-		{"DELETE FROM t WHERE b > 2", "SEARCH t USING INDEX tb (b>?)"},
+		{"DELETE FROM t WHERE b = 2 OR b > 3", "SEARCH t USING COVERING INDEX tb (b=?)"},
 		{"INSERT INTO x VALUES(1, 2)", "on expressions"},
 		{"UPDATE x SET a = 1", "on expressions"},
 		{"DELETE FROM x WHERE a = 1", "on expressions"},
@@ -228,11 +226,6 @@ func TestIndexWritesRandom(t *testing.T) {
 			t.Parallel()
 			a, b := filepath.Join(t.TempDir(), "go.db"), sqlitecli.NewDB(t, setup)
 			writeFile(t, a, readFile(t, b))
-			// A rowid range may use an index that starts with a.
-			stmts = slices.DeleteFunc(stmts, func(s string) bool {
-				_, err := goExplain(a, s)
-				return indexPlan.MatchString(errString(err)) && regexp.MustCompile(`(KEY,|\(a).*\(a`).MatchString(strings.ReplaceAll(setup, "\n", ""))
-			})
 			// The opcodes depend on the schema only.
 			script := cliPrelude
 			for _, s := range stmts {
@@ -313,11 +306,6 @@ func TestIndexWritesSpill(t *testing.T) {
 		}
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			t.Parallel()
-			a := sqlitecli.NewDB(t, setup)
-			script := slices.DeleteFunc(slices.Clone(script), func(s string) bool {
-				_, err := goExplain(a, strings.TrimPrefix(s, "exec "))
-				return indexPlan.MatchString(errString(err))
-			})
 			runInterleaveIn(t, interleaveCase{t.Name(), setup, append(script, "exec COMMIT")}, 10)
 		})
 	}

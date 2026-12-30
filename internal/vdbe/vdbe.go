@@ -130,6 +130,13 @@ const (
 	OpIdxRowid
 	OpIdxDelete
 	OpIntCopy
+	OpIdxGT
+	OpIdxLT
+	OpIdxGE
+	OpDeferredSeek
+	OpFinishSeek
+	OpSeekHit
+	OpIfNoHope
 )
 
 var opNames = [...]string{
@@ -246,6 +253,13 @@ var opNames = [...]string{
 	OpIdxRowid:      "IdxRowid",
 	OpIdxDelete:     "IdxDelete",
 	OpIntCopy:       "IntCopy",
+	OpIdxGT:         "IdxGT",
+	OpIdxLT:         "IdxLT",
+	OpIdxGE:         "IdxGE",
+	OpDeferredSeek:  "DeferredSeek",
+	OpFinishSeek:    "FinishSeek",
+	OpSeekHit:       "SeekHit",
+	OpIfNoHope:      "IfNoHope",
 }
 
 func (o Opcode) String() string {
@@ -335,14 +349,27 @@ type cursor struct {
 	// OP_SeekRowid did not find the row, or OP_NoConflict the entry, for
 	// OP_Insert and OP_IdxInsert with OPFLAG_USESEEKRESULT.
 	seekResult int
+	// deferred is VdbeCursor.deferredMoveto: the cursor of a table is to
+	// seek the row target when a column of it is read (OP_DeferredSeek).
+	deferred bool
+	target   int64
+	// seekEq is OPFLAG_SEEKEQ of an index, and seekHit how many of its
+	// first columns an entry is known to match (OP_SeekHit).
+	seekEq  bool
+	seekHit int
 }
 
-func (c *cursor) invalidate() { c.row, c.rec, c.decoded, c.nullRow = nil, nil, false, false }
+func (c *cursor) invalidate() {
+	c.row, c.rec, c.decoded, c.nullRow, c.deferred = nil, nil, false, false, false
+}
 
-// moveto is sqlite3VdbeCursorMoveto for a B-tree cursor whose position a
-// write saved (handleMovedCursor): it seeks its row again, and is a null
-// row if the row is gone.
+// moveto is sqlite3VdbeCursorMoveto for a B-tree cursor with a deferred
+// seek, which it makes, or whose position a write saved (handleMovedCursor):
+// it seeks its row again, and is a null row if the row is gone.
 func (c *cursor) moveto() error {
+	if c.deferred {
+		return c.finishMoveto()
+	}
 	if c.bt == nil || !c.bt.Moved() {
 		return nil
 	}
@@ -619,6 +646,10 @@ func (vm *VM) step() (bool, error) {
 				break
 			}
 			c := vm.cursors[op.P1]
+			if c.deferred {
+				vm.regs[op.P2] = record.IntValue(c.target)
+				break
+			}
 			if err := c.moveto(); err != nil {
 				return false, err
 			}
@@ -680,7 +711,13 @@ func (vm *VM) step() (bool, error) {
 		case OpReal:
 			vm.regs[op.P2] = realVal(op.P4.(float64))
 		case OpString8:
-			vm.regs[op.P2] = textVal([]byte(op.P4.(string)))
+			// The bounds of a LIKE range are BLOBs on one of its two passes,
+			// told by the counter P3.
+			if v := []byte(op.P4.(string)); op.P3 > 0 && vm.regs[op.P3].Int == int64(op.P5) {
+				vm.regs[op.P2] = record.BlobValue(v)
+			} else {
+				vm.regs[op.P2] = textVal(v)
+			}
 		case OpBlob:
 			vm.regs[op.P2] = record.BlobValue(op.P4.([]byte))
 		case OpBeginSubrtn:
@@ -845,6 +882,12 @@ func (vm *VM) step() (bool, error) {
 			}
 		case OpSeekGE, OpSeekGT:
 			c := vm.cursors[op.P1]
+			if c.ki != nil {
+				if err := vm.seekIndex(c, op); err != nil {
+					return false, err
+				}
+				break
+			}
 			c.invalidate()
 			key, gt, ok := seekKey(vm.regs[op.P3], op.Opcode == OpSeekGT)
 			if !ok {

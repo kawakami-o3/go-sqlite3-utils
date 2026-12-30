@@ -24,8 +24,11 @@ const (
 	ErrConstraintUnique  = 2067
 )
 
-// Flags of OpenRead / OpenWrite P5.
-const P2IsReg = 0x10
+// Flags of OpenRead / OpenWrite P5 (OPFLAG_SEEKEQ, OPFLAG_P2ISREG).
+const (
+	FlagSeekEq = 0x02 // each seek is for equal entries only
+	P2IsReg    = 0x10
+)
 
 // Flags of Delete and Insert P2 / P5 (OPFLAG_NCHANGE, OPFLAG_SAVEPOSITION,
 // OPFLAG_ISUPDATE).
@@ -83,7 +86,8 @@ func (vm *VM) openCursor(op *Op) error {
 	}
 	vm.setCursor(op.P1, nil)
 	if ki, ok := op.P4.(*KeyInfo); ok {
-		vm.cursors[op.P1] = &cursor{bt: btree.OpenIndex(vm.pager, uint32(root), vm.db.Peers), ki: ki}
+		vm.cursors[op.P1] = &cursor{bt: btree.OpenIndex(vm.pager, uint32(root), vm.db.Peers, entryCompare(ki)),
+			ki: ki, seekEq: op.P5&FlagSeekEq != 0}
 	} else {
 		vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.db.Peers)}
 	}

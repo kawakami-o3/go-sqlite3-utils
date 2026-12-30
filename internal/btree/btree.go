@@ -1,8 +1,5 @@
 // Package btree reads and writes the B-trees stored in a database file.
 //
-// It reads and writes table B-trees, and writes index B-trees; scans of an
-// index are not supported yet.
-//
 // See https://www.sqlite.org/fileformat2.html#b_tree_pages.
 package btree
 
@@ -96,17 +93,21 @@ func (f *frame) key(i int) (int64, error) {
 	return int64(k), nil
 }
 
-// Cursor iterates over the rows of a table B-tree in rowid order. A cursor
-// on an index (OpenIndex) moves only by IndexMoveto, and is then on a leaf
-// or on an interior page, whose cells are entries too.
+// Cursor iterates over the rows of a table B-tree in rowid order, or over
+// the entries of an index (OpenIndex) in the order of their keys. In an index
+// the cells of the interior pages are entries too, each between the entries
+// of the children on its two sides: the top of the stack may then be an
+// interior page, on cell idx.
 type Cursor struct {
 	p     *pager.Pager
 	root  uint32
 	index bool
-	peers Peers
-	bt    *bt // for reading (btree)
-	stack []frame
-	eof   bool
+	// compare returns the comparison with a whole entry of the index.
+	compare func(entry []byte) KeyCompare
+	peers   Peers
+	bt      *bt // for reading (btree)
+	stack   []frame
+	eof     bool
 	// positioned is set once the cursor has moved to a row or to EOF, from
 	// when it holds at least its root.
 	positioned bool
@@ -115,7 +116,8 @@ type Cursor struct {
 	// the leaf's index already names the next cell, or is past the last
 	// one); when negative, Prev stays. requireSeek (CURSOR_REQUIRESEEK) is
 	// set when the cursor's position was saved (save, Delete): it holds
-	// no pages, and seeks savedKey again before it moves or is read.
+	// no pages, and seeks savedKey, or savedEntry in an index, again before
+	// it moves or is read.
 	skipNext int8
 	// oldSkip is the value BtCursor.skipNext has kept: it is only read in
 	// CURSOR_SKIPNEXT, but nothing clears it when the cursor moves on. A
@@ -125,6 +127,7 @@ type Cursor struct {
 	oldSkip     int8
 	requireSeek bool
 	savedKey    int64
+	savedEntry  []byte
 	fault       error // set by Fault
 	// rootHeld: the stack is empty but the cursor still references its
 	// root, as sqlite3's does at EOF (iPage 0, CURSOR_INVALID). Every page
@@ -294,10 +297,16 @@ func (c *Cursor) descend(pgno uint32) error {
 }
 
 // nextLeaf moves from the current leaf to the first cell of the next leaf,
-// or to EOF.
+// or to EOF; in an index, to the entry between the two leaves.
 func (c *Cursor) nextLeaf() error {
 	for c.up() {
 		top := &c.stack[len(c.stack)-1]
+		if c.index {
+			if top.idx < top.nCells {
+				return nil
+			}
+			continue
+		}
 		top.idx++
 		if top.idx <= top.nCells {
 			child, err := top.child(top.idx)
@@ -313,6 +322,9 @@ func (c *Cursor) nextLeaf() error {
 // settle skips past leaves with no cells left to visit.
 func (c *Cursor) settle() error {
 	for !c.eof {
+		if c.index && !c.stack[len(c.stack)-1].leaf {
+			return nil
+		}
 		leaf := &c.stack[len(c.stack)-1]
 		if leaf.idx < leaf.nCells {
 			return nil
@@ -357,7 +369,16 @@ func (c *Cursor) Next() error {
 	if c.eof {
 		return nil
 	}
-	c.stack[len(c.stack)-1].idx++
+	top := &c.stack[len(c.stack)-1]
+	top.idx++
+	if !top.leaf {
+		// Of an index: the first entry of the child after this one.
+		pgno, err := top.child(top.idx)
+		if err != nil {
+			return err
+		}
+		return c.descend(pgno)
+	}
 	return c.settle()
 }
 
@@ -504,12 +525,12 @@ func (c *Cursor) valid() bool {
 	if c.eof || c.requireSeek || c.skipNext != 0 || len(c.stack) == 0 {
 		return false
 	}
-	leaf := &c.stack[len(c.stack)-1]
-	return leaf.leaf && leaf.idx < leaf.nCells
+	top := &c.stack[len(c.stack)-1]
+	return (top.leaf || c.index) && top.idx < top.nCells
 }
 
 // Prev moves to the previous row (sqlite3BtreePrevious), or to EOF before
-// the first one. It is used by read-only scans only.
+// the first one.
 func (c *Cursor) Prev() error {
 	c.validNKey, c.validOvfl, c.atLast = false, false, false
 	if c.requireSeek {
@@ -529,23 +550,28 @@ func (c *Cursor) Prev() error {
 
 // settleBack moves from the current leaf position to the row before it:
 // to cell idx-1 of the leaf, or to the last row of the nearest leaf on the
-// left, or to EOF.
+// left, or to EOF. In an index the entry before the first one of a leaf is
+// on an interior page, and the one before that is the last of its child.
 func (c *Cursor) settleBack() error {
 	for {
-		leaf := &c.stack[len(c.stack)-1]
-		if leaf.idx > 0 {
-			leaf.idx--
-			return nil
-		}
-		// Up to the first ancestor with a child on the left of the path.
-		for {
-			if !c.up() {
+		if leaf := &c.stack[len(c.stack)-1]; leaf.leaf {
+			if leaf.idx > 0 {
+				leaf.idx--
 				return nil
 			}
-			top := &c.stack[len(c.stack)-1]
-			if top.idx > 0 {
-				top.idx--
-				break
+			// Up to the first ancestor with a child on the left of the path.
+			for {
+				if !c.up() {
+					return nil
+				}
+				top := &c.stack[len(c.stack)-1]
+				if top.idx > 0 {
+					top.idx--
+					break
+				}
+			}
+			if c.index {
+				return nil
 			}
 		}
 		// Down the right-most path of that child.

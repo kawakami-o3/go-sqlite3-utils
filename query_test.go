@@ -912,8 +912,9 @@ func TestKeywordPositions(t *testing.T) {
 	}
 }
 
-// TestIndexedTables checks that a query sqlite3 answers through an index is
-// refused, and that other queries on tables with indexes match sqlite3.
+// TestIndexedTables checks that queries on tables with indexes match
+// sqlite3, those it answers through an index too, and that a table with an
+// index on expressions or a partial one is refused.
 func TestIndexedTables(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -936,16 +937,6 @@ func TestIndexedTables(t *testing.T) {
 		CREATE INDEX "m i" ON m("a" COLLATE nocase DESC, b);
 		INSERT INTO m VALUES (1, 'B', 2), (2, 'a', 1);`)
 	refused := []string{
-		"SELECT b FROM t",
-		"SELECT rowid FROM t",
-		"SELECT a FROM t WHERE b > 'b'",
-		"SELECT * FROM t WHERE b = 'a'",
-		"SELECT a FROM u",
-		"SELECT * FROM u WHERE a = 1",
-		"SELECT id FROM w",
-		"SELECT * FROM w WHERE id > 5",
-		"SELECT a, b FROM k",
-		"SELECT * FROM k WHERE a = 1",
 		"SELECT * FROM e",
 		"SELECT * FROM q",
 	}
@@ -956,6 +947,16 @@ func TestIndexedTables(t *testing.T) {
 		}
 	}
 	diffQueries(t, db, []string{
+		"SELECT b FROM t",
+		"SELECT rowid FROM t",
+		"SELECT a FROM t WHERE b > 'b'",
+		"SELECT * FROM t WHERE b = 'a'",
+		"SELECT a FROM u",
+		"SELECT * FROM u WHERE a = 1",
+		"SELECT id FROM w",
+		"SELECT * FROM w WHERE id > 5",
+		"SELECT a, b FROM k",
+		"SELECT * FROM k WHERE a = 1",
 		"SELECT * FROM t",
 		"SELECT a, c FROM t WHERE c > 10",
 		"SELECT * FROM t WHERE a = 2 OR c = 30",
