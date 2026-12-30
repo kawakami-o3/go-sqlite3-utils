@@ -127,12 +127,8 @@ func TestIndexWritesRefused(t *testing.T) {
 		"CREATE TABLE p(a, b); CREATE INDEX pa ON p(a) WHERE b > 1; INSERT INTO p VALUES(1, 2);" +
 		"CREATE TABLE o(a UNIQUE ON CONFLICT REPLACE, b); INSERT INTO o VALUES(1, 2);"
 	cases := []struct{ sql, want string }{
-		{"UPDATE t SET c = 1 WHERE b = 2", "one of its indexes"},
-		{"DELETE FROM t WHERE b > 2", "one of its indexes"},
-		{"DELETE FROM t WHERE a = 1 AND b = 2", "one of its indexes"},
-		{"UPDATE r SET z = 1 WHERE a > 0", "one of its indexes"},
-		{"DELETE FROM r WHERE rowid < 1 OR a > 5", "one of its indexes"},
-		{"DELETE FROM r WHERE a > 0 AND b = 1", "one of its indexes"},
+		{"UPDATE t SET c = 1 WHERE b = 2", "SEARCH t USING INDEX tb (b=?)"},
+		{"DELETE FROM t WHERE b > 2", "SEARCH t USING INDEX tb (b>?)"},
 		{"INSERT INTO x VALUES(1, 2)", "on expressions"},
 		{"UPDATE x SET a = 1", "on expressions"},
 		{"DELETE FROM x WHERE a = 1", "on expressions"},
@@ -151,7 +147,8 @@ func TestIndexWritesRefused(t *testing.T) {
 	// Without WHERE every index is emptied, of any kind.
 	// The rowid itself is found in the table, an index on it or not.
 	runWriteCase(t, writeCase{name: "rowid", setup: setup, stmts: []string{"UPDATE r SET z = 1 WHERE a = 1", "UPDATE r SET b = 1 WHERE a > 1 AND z > 1",
-		"DELETE FROM r WHERE a IN (1, 9)", "DELETE FROM r WHERE a = 2 OR a = 3", "DELETE FROM r WHERE a > 0 AND z > 1"}})
+		"DELETE FROM r WHERE a IN (1, 9)", "DELETE FROM r WHERE a = 2 OR a = 3", "DELETE FROM r WHERE a > 0 AND z > 1", "DELETE FROM t WHERE a = 1 AND b = 3",
+		"UPDATE r SET z = 1 WHERE a > 0", "DELETE FROM r WHERE rowid < 1 OR a > 5", "DELETE FROM r WHERE a > 0 AND b = 1"}})
 	runWriteCase(t, writeCase{name: "clear", setup: setup, stmts: []string{"DELETE FROM x", "DELETE FROM p", "DELETE FROM o", "DELETE FROM t WHERE c = 2", "DELETE FROM t WHERE c = 3"}})
 }
 
@@ -234,7 +231,7 @@ func TestIndexWritesRandom(t *testing.T) {
 			// A rowid range may use an index that starts with a.
 			stmts = slices.DeleteFunc(stmts, func(s string) bool {
 				_, err := goExplain(a, s)
-				return strings.HasSuffix(errString(err), "could use one of its indexes") && regexp.MustCompile(`(KEY,|\(a).*\(a`).MatchString(strings.ReplaceAll(setup, "\n", ""))
+				return indexPlan.MatchString(errString(err)) && regexp.MustCompile(`(KEY,|\(a).*\(a`).MatchString(strings.ReplaceAll(setup, "\n", ""))
 			})
 			// The opcodes depend on the schema only.
 			script := cliPrelude
@@ -319,7 +316,7 @@ func TestIndexWritesSpill(t *testing.T) {
 			a := sqlitecli.NewDB(t, setup)
 			script := slices.DeleteFunc(slices.Clone(script), func(s string) bool {
 				_, err := goExplain(a, strings.TrimPrefix(s, "exec "))
-				return strings.HasSuffix(errString(err), "could use one of its indexes")
+				return indexPlan.MatchString(errString(err))
 			})
 			runInterleaveIn(t, interleaveCase{t.Name(), setup, append(script, "exec COMMIT")}, 10)
 		})

@@ -34,6 +34,7 @@ type term struct {
 	eq      bool // eOperator is WO_EQ
 	copied  bool // TERM_COPIED
 
+	vnull   bool // TERM_VNULL: the x > NULL of x IS NOT NULL
 	likeOpt bool // TERM_LIKEOPT: a range term of the LIKE optimization
 	like    bool // TERM_LIKE: a LIKE (not GLOB) that has such terms
 
@@ -231,12 +232,6 @@ func listUsesTable(list []*parse.Expr) bool {
 	return false
 }
 
-// addVirtual adds a virtual term that only exprAnalyzeOrTerm looks at: one
-// sqlite3 would use only with an index (the x>NULL term of x IS NOT NULL).
-func (w *whereClause) addVirtual(parent int, leftCol bool) {
-	w.terms = append(w.terms, term{virtual: true, parent: parent, allowed: true, leftCol: leftCol, single: leftCol})
-}
-
 // analyze is exprAnalyze for term i.
 func (w *whereClause) analyze(i int) error {
 restart:
@@ -272,7 +267,9 @@ restart:
 			nt.leftCol, nt.allowed, nt.single, nt.eq = true, true, opAll, opAll && dup.Op == parse.OpEq
 			nt.equiv = equiv
 		} else if e.Op == parse.OpIsNull && !canBeNull(left, w.c.tab) {
-			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
+			// Only the operator changes: a copy of the term, in a branch of
+			// an OR loop, still reads the table by its left side.
+			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Left: e.Left, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
 			// eOperator 0: no longer a constraint on the column.
 			t.usesTab, t.single, t.allowed, t.leftCol = false, false, false, false
 		}
@@ -284,8 +281,9 @@ restart:
 		}
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
-			w.terms[i].nChild++
-			w.addVirtual(i, true)
+			// x > NULL, for a search of an index on x.
+			nt := &w.terms[w.add(&parse.Expr{Op: parse.OpGt, Left: l.Copy(), Right: &parse.Expr{Op: parse.OpNull}}, i)]
+			nt.vnull, nt.usesTab, nt.leftCol, nt.allowed, nt.single = true, true, true, true, true
 		}
 	case parse.OpFunction:
 		if !w.or {
@@ -412,7 +410,7 @@ var disjunctOps = map[parse.Op]int{parse.OpEq: 1, parse.OpLt: 2, parse.OpLe: 4, 
 // x=y OR x=y), a virtual term A op B with the combined operator is
 // added to w and analyzed.
 func (w *whereClause) combineDisjuncts(one, two term) error {
-	if one.e == nil || two.e == nil || !one.single || !two.single {
+	if one.vnull || two.vnull || !one.single || !two.single {
 		return nil // TERM_VNULL, or not one of WO_EQ ... WO_GE
 	}
 	m1, ok1 := disjunctOps[one.e.Op]

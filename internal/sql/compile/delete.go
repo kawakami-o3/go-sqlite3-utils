@@ -90,7 +90,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if c.err != nil {
 			return nil, c.err
 		}
-		l := c.whereBegin(w, c.plan(w, planReq{}), whereFlags{desire: onePassMulti, dupOK: true}, 0, len(t.Columns))
+		l := c.whereBegin(w, c.plan(w, planReq{desire: onePassMulti}), whereFlags{desire: onePassMulti, dupOK: true}, 0, len(t.Columns))
 		if l == nil {
 			return nil, c.err
 		}

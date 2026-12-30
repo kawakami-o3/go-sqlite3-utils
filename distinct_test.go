@@ -189,14 +189,17 @@ func TestDistinctErrors(t *testing.T) {
 		"SELECT DISTINCT (s COLLATE X1) || '', k COLLATE x2 FROM dd ORDER BY (s COLLATE x1) || '', k COLLATE X2",
 		"SELECT DISTINCT 1 COLLATE x1 ORDER BY 1 NULLS LAST",
 	})
+	// sqlite3 scans the table for these.
+	diffQueries(t, db, []string{
+		"SELECT DISTINCT a, b FROM ix ORDER BY c",
+		"SELECT DISTINCT a, b FROM ux",
+	})
 	// What is refused, past the errors.
 	for _, q := range []string{
 		"SELECT DISTINCT s FROM dd WHERE s = 'a' ORDER BY s, k",
 		"SELECT DISTINCT b FROM ix",
 		"SELECT DISTINCT b COLLATE nocase FROM ix",
-		"SELECT DISTINCT a, b FROM ix ORDER BY c",
 		"SELECT DISTINCT b FROM ux",
-		"SELECT DISTINCT a, b FROM ux",
 		"SELECT DISTINCT s FROM dd WHERE k = 1 ORDER BY k, s",
 	} {
 		_, _, err := query(t, db, q)

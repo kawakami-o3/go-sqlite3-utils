@@ -85,6 +85,8 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 			return nil, fmt.Errorf("no such column: %s", s.Column)
 		}
 	}
+	// sqlite3Update: the SET expressions are not read in the loop.
+	c.colsRead = nil
 	where := u.Where
 	if where != nil {
 		if where.Height > maxExprDepth {
@@ -165,7 +167,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if chngRowid {
 		desire = onePassSingle
 	}
-	l := c.whereBegin(w, c.plan(w, planReq{}), whereFlags{desire: desire}, colUsed(&query{where: where}), nCol)
+	l := c.whereBegin(w, c.plan(w, planReq{desire: desire}), whereFlags{desire: desire}, colUsed(&query{where: where}), nCol)
 	if l == nil {
 		return nil, c.err
 	}

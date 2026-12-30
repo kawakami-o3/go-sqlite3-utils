@@ -912,9 +912,8 @@ func TestKeywordPositions(t *testing.T) {
 	}
 }
 
-// TestIndexedTables checks that a query sqlite3 might answer through an
-// index is refused, and that other queries on tables with indexes still
-// match sqlite3.
+// TestIndexedTables checks that a query sqlite3 answers through an index is
+// refused, and that other queries on tables with indexes match sqlite3.
 func TestIndexedTables(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -949,12 +948,6 @@ func TestIndexedTables(t *testing.T) {
 		"SELECT * FROM k WHERE a = 1",
 		"SELECT * FROM e",
 		"SELECT * FROM q",
-		"SELECT a, b FROM m",
-		"SELECT * FROM m WHERE a = 'a'",
-		// sqlite3 scans the table here (the index row is not narrower), but
-		// telling that needs its row-width estimates, so these are refused.
-		"SELECT * FROM m WHERE b = 1",
-		"SELECT id, b FROM m WHERE id > 1",
 	}
 	for _, q := range refused {
 		_, _, err := query(t, db, q)
@@ -967,6 +960,10 @@ func TestIndexedTables(t *testing.T) {
 		"SELECT a, c FROM t WHERE c > 10",
 		"SELECT * FROM t WHERE a = 2 OR c = 30",
 		"SELECT * FROM t WHERE rowid = 2",
+		"SELECT a, b FROM m",
+		"SELECT * FROM m WHERE a = 'a'",
+		"SELECT * FROM m WHERE b = 1",
+		"SELECT id, b FROM m WHERE id > 1",
 		"SELECT * FROM u WHERE b = 'y'",
 		"SELECT * FROM w",
 		"SELECT v FROM w WHERE v = 'a'",

@@ -6,6 +6,7 @@ import (
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
@@ -180,6 +181,9 @@ func (c *compiler) aggregate(q *query, o *selOut, nColUsed int, distinctGroup bo
 		}
 	} else {
 		if c.simpleCount(q, a) {
+			if ix := c.countIndex(); ix != nil {
+				c.refuseAfterErrors(fmt.Errorf("unsupported: SCAN %s USING COVERING INDEX %s", c.tabName, ix.Name))
+			}
 			cur := c.nTab
 			c.nTab++
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: 1, Comment: c.tab.Name})
@@ -214,6 +218,18 @@ func (c *compiler) simpleCount(q *query, a *aggInfo) bool {
 	e := q.cols[0].Expr
 	return e.Op == parse.OpFunction && e.Flags&parse.FlagAgg != 0 && e.Flags&parse.FlagDistinct == 0 &&
 		parse.EqualName(e.Text, "count") && len(e.List) == 0
+}
+
+// countIndex is the index whose entries sqlite3 counts for a simpleCount, the
+// one with the shortest if they are shorter than the rows, or nil.
+func (c *compiler) countIndex() *schema.Index {
+	var best *schema.Index
+	for _, ix := range c.tab.Indexes {
+		if w := indexWidth(c.tab, ix); w < tableWidth(c.tab) && (best == nil || w < indexWidth(c.tab, best)) {
+			best = ix
+		}
+	}
+	return best
 }
 
 // oneGroup codes the aggregates of a query without a GROUP BY
