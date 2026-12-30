@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
@@ -12,17 +13,22 @@ import (
 // rowid does not change (SQLITE_NULLEQ | SQLITE_JUMPIFNULL).
 const cmpNotNull = 0x90
 
-// Update compiles an UPDATE on a rowid table without indexes or triggers,
+// Update compiles an UPDATE on a rowid table without triggers,
 // following sqlite3Update (update.c 296) with
 // sqlite3GenerateConstraintChecks and sqlite3CompleteInsertion:
 //
 //	one pass:  Init → Null → Noop → [WHERE loop opened with OpenWrite]
-//	           → Rowid → IsNull → [new row] → [checks] → MakeRecord
+//	           → Rowid → [OpenWrite of the indexes] → IsNull → [new row]
+//	           → [checks] → MakeRecord → [IdxDelete] → [IdxInsert]
 //	           → Insert → [Next] → Halt → Transaction → [constants] → Goto 1
 //	two pass:  Init → Null → OpenEphemeral → [WHERE loop opened with
 //	           OpenRead] → Rowid → Insert(ephemeral) → Next → OpenWrite
 //	           → Rewind(ephemeral) → Rowid → NotExists → [new rowid, new row,
-//	           checks] → MakeRecord → NotExists → Delete → Insert → Next …
+//	           checks] → MakeRecord → NotExists → [IdxDelete] → Delete
+//	           → [IdxInsert] → Insert → Next …
+//
+// Only the indexes whose entries change are updated: those on a column that
+// is set, or all when the rowid is.
 func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(u)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
@@ -98,10 +104,6 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	switch {
 	case t.IsView:
 		c.refuseAfterErrors(errViewTriggers("UPDATE"))
-	case len(t.Indexes) > 0 && !(t.HasTriggers || t.HasCheck || t.Strict || t.Conflict):
-		c.refuseAfterErrors(fmt.Errorf("unsupported: UPDATE of a table with indexes"))
-	case len(t.Indexes) > 0:
-		return nil, fmt.Errorf("unsupported: UPDATE of a table with indexes")
 	case t.HasTriggers:
 		return nil, fmt.Errorf("unsupported: UPDATE of a table with triggers")
 	case t.HasCheck:
@@ -110,14 +112,29 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		return nil, fmt.Errorf("unsupported: UPDATE of a STRICT table")
 	case t.Conflict:
 		return nil, fmt.Errorf("unsupported: UPDATE of a table with ON CONFLICT clauses")
+	default:
+		if err := c.writeIndexes(t, where, "UPDATE of"); err != nil {
+			c.refuseAfterErrors(err)
+			noIndexes := *t
+			noIndexes.Indexes = nil
+			t = &noIndexes
+		}
 	}
 
-	// Registers: the record (also the RowSet), the old rowid, the new one
+	// Registers: the entries of the indexes that change (aRegIdx, 0 for one
+	// that does not), the record (also the RowSet), the old rowid, the new one
 	// when the rowid changes, then the new row.
-	const cur, iEph = 0, 1
-	// The table, then the rowset (allocated even for a one-pass loop);
-	// the cursors of IN lists follow.
+	const cur = 0
+	iEph := 1 + len(t.Indexes)
+	// The table and its indexes, then the rowset (allocated even for a
+	// one-pass loop); the cursors of IN lists follow.
 	c.nTab = iEph + 1
+	regIdx := make([]int, len(t.Indexes))
+	for i, ix := range t.Indexes {
+		if chngRowid || slices.ContainsFunc(ix.Cols, func(col int) bool { return xref[col] >= 0 }) {
+			regIdx[i] = c.allocIndexRegs(ix)
+		}
+	}
 	regRowSet := c.newReg()
 	regOldRowid := c.newReg()
 	regNewRowid := regOldRowid
@@ -174,10 +191,14 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if l.onePass != onePassOff {
 		if l.onePass == onePassMulti {
 			labelContinue = c.newLabel()
+			c.openIndexesOnce(t, cur, regIdx)
+		} else {
+			c.openIndexes(t, cur, regIdx)
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regOldRowid, P2: labelBreak})
 	} else {
 		c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: nCol, Comment: t.Name})
+		c.openIndexes(t, cur, regIdx)
 		c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: iEph, P2: labelBreak})
 		labelContinue = c.newLabel()
 		addrTop = c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: iEph, P2: regOldRowid})
@@ -203,7 +224,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	}
 
 	// sqlite3GenerateConstraintChecks: NOT NULL on the columns that change,
-	// then the new rowid, then the record.
+	// then the new rowid, the indexes and the record.
 	for i, col := range t.Columns {
 		if !col.NotNull || i == t.RowidAlias || xref[i] < 0 {
 			continue
@@ -223,14 +244,20 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		c.emit(vdbe.Op{Opcode: vdbe.OpHalt, P1: code, P2: 2, P4: msg, P5: vdbe.ConstraintUnique})
 		c.resolveLabel(ok)
 	}
-	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regNew, P2: nCol, P3: regRec, P4: tableAffinity(t)})
+	aff := c.prepareIndexes(t, cur, regIdx, regNewRowid, regNew, regOldRowid)
+	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regNew, P2: nCol, P3: regRec, P4: aff})
 
-	// The check moved the cursor: seek the old row again and delete it.
+	// The check moved the cursor: seek the old row again and delete it,
+	// after its index entries.
 	if chngRowid {
 		c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: cur, P2: labelContinue, P3: regOldRowid})
+	}
+	c.deleteIndexes(t, cur, regIdx)
+	if chngRowid {
 		c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: cur})
 	}
 	// sqlite3CompleteInsertion.
+	c.insertIndexes(t, cur, regIdx, 0)
 	p5 := uint16(vdbe.FlagNChange | vdbe.FlagIsUpdate)
 	if l.onePass == onePassMulti {
 		p5 |= vdbe.FlagSavePosition

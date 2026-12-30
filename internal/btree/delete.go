@@ -6,12 +6,13 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
 )
 
-// Delete removes the row the cursor is on (sqlite3BtreeDelete on a table,
-// 82600). With savePosition (BTREE_SAVEPOSITION) the next Next moves to
-// the row after the deleted one; otherwise the cursor is left nowhere.
+// Delete removes the row or index entry the cursor is on
+// (sqlite3BtreeDelete, 82600). With savePosition (BTREE_SAVEPOSITION, for
+// a table) the next Next moves to the row after the deleted one; otherwise
+// the cursor is left nowhere.
 //
-// Table rows live only on leaves, so the branch that deletes from an
-// interior page (index B-trees) is not ported.
+// An entry of an interior page of an index is replaced by the one before
+// it, which is always the last of a leaf below.
 func (c *Cursor) Delete(savePosition bool) error {
 	if c.requireSeek {
 		// btreeRestoreCursorPosition; a row that is gone is not deleted.
@@ -23,12 +24,12 @@ func (c *Cursor) Delete(savePosition bool) error {
 		return errors.New("btree: cursor is not on a row")
 	}
 	leaf := &c.stack[len(c.stack)-1]
-	if !leaf.leaf {
-		return errors.New("btree: deleting from an interior page")
-	}
-	rowid, err := leaf.key(leaf.idx)
-	if err != nil {
-		return err
+	var rowid int64
+	if !c.index {
+		var err error
+		if rowid, err = leaf.key(leaf.idx); err != nil {
+			return err
+		}
 	}
 	b := newBtFor(c)
 	// The cursor's path, which it holds while the cell goes and through
@@ -37,7 +38,8 @@ func (c *Cursor) Delete(savePosition bool) error {
 	if err != nil {
 		return err
 	}
-	pg := pages[len(pages)-1]
+	iCellDepth := len(pages) - 1
+	pg := pages[iCellDepth]
 	iCellIdx := leaf.idx
 	if pg.nCell <= iCellIdx {
 		return corruptf("page %d", pg.pgno)
@@ -63,6 +65,27 @@ func (c *Cursor) Delete(savePosition bool) error {
 		}
 	}
 
+	if !pg.leaf {
+		// sqlite3BtreePrevious: down to the last cell of the leaf.
+		if err := c.child(iCellIdx); err != nil {
+			return err
+		}
+		for {
+			f := &c.stack[len(c.stack)-1]
+			if f.leaf {
+				f.idx = f.nCells - 1
+				break
+			}
+			f.idx = f.nCells
+			if err := c.child(f.nCells); err != nil {
+				return err
+			}
+		}
+		if pages, idxs, err = b.path(c); err != nil {
+			return err
+		}
+	}
+
 	// saveAllCursors(pBt, pCur->pgnoRoot, pCur) (sqlite3BtreeDelete).
 	if err := SaveAll(c.peers, c.root, c); err != nil {
 		return err
@@ -77,12 +100,55 @@ func (c *Cursor) Delete(savePosition bool) error {
 	if err := pg.dropCell(iCellIdx, info.nSize); err != nil {
 		return err
 	}
-	if pg.nFree*3 > b.usable*2 {
-		held, err := b.balance(pages, idxs)
-		c.adopt(held)
-		if err != nil {
+	pLeaf := pages[len(pages)-1]
+	if !pg.leaf {
+		// The last cell of the leaf takes the place of the deleted one.
+		if pLeaf.nFree < 0 {
+			if err := pLeaf.computeFreeSpace(); err != nil {
+				return err
+			}
+		}
+		at := pLeaf.findCell(pLeaf.nCell - 1)
+		if at < 4 {
+			return corruptf("page %d", pLeaf.pgno)
+		}
+		nCell := pLeaf.cellSize(pLeaf.data[at:])
+		if err := pLeaf.write(); err != nil {
 			return err
 		}
+		sz := nCell
+		if pLeaf.data[at] == 2 {
+			sz-- // padded to 4 bytes on the leaf only
+		}
+		if at+sz > len(pLeaf.data) {
+			return corruptf("page %d", pLeaf.pgno)
+		}
+		if err := pg.insertCell(iCellIdx, pLeaf.data[at-4:at+sz], pages[iCellDepth+1].pgno); err != nil {
+			return err
+		}
+		if err := pLeaf.dropCell(pLeaf.nCell-1, nCell); err != nil {
+			return err
+		}
+	}
+	// The leaf first, which may balance the pages above it too; then the
+	// page the entry was deleted from, unless that was reached.
+	held := pages
+	stay := pg.leaf && pLeaf.nFree*3 <= b.usable*2 // the path does not change
+	if pLeaf.nFree*3 > b.usable*2 {
+		held, err = b.balance(pages, idxs)
+	}
+	if err == nil && len(held)-1 > iCellDepth {
+		for len(held)-1 > iCellDepth {
+			b.release(held[len(held)-1].pgno)
+			held = held[:len(held)-1]
+		}
+		held, err = b.balance(held, idxs)
+	}
+	if !stay {
+		c.adopt(held)
+	}
+	if err != nil {
+		return err
 	}
 
 	if bPreserve == 2 {
@@ -113,7 +179,7 @@ func (c *Cursor) Delete(savePosition bool) error {
 	return nil
 }
 
-// clearCell is BTREE_CLEAR_CELL (79812): it parses the leaf cell at
+// clearCell is BTREE_CLEAR_CELL (79812): it parses the cell at
 // offset pCell and frees its overflow pages (clearCellOverflow, 79738).
 // Each overflow page but the last is fetched to read the next page number
 // (getOverflowPage); the last is only looked up in the page cache. No
@@ -163,7 +229,7 @@ func (b *bt) clearCell(pg *memPage, pCell int) (cellInfo, error) {
 	return info, nil
 }
 
-// ClearTable deletes every row of the table B-tree rooted at root, leaving
+// ClearTable deletes every row of the table or index rooted at root, leaving
 // the root an empty leaf (sqlite3BtreeClearTable, 83051).
 func ClearTable(p *pager.Pager, root uint32, peers Peers) error {
 	// saveAllCursors(pBt, iTable, 0) (sqlite3BtreeClearTable).
@@ -186,7 +252,7 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 	if freePageFlag>>1 > maxDepth {
 		return corruptf("B-tree at page %d is deeper than %d levels", pgno, maxDepth)
 	}
-	pg, err := b.getTablePage(pgno)
+	pg, err := b.getAndInitPage(pgno)
 	if err != nil {
 		return err
 	}
@@ -201,7 +267,9 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 			if err := b.clearDatabasePage(get4(pg.data[pCell:]), (freePageFlag+2)|1); err != nil {
 				return err
 			}
-			continue // an interior table cell has no payload
+			if pg.intKey {
+				continue // an interior table cell has no payload
+			}
 		}
 		if _, err := b.clearCell(pg, pCell); err != nil {
 			return err

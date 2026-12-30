@@ -21,6 +21,7 @@ const (
 	ErrConstraint        = 19
 	ErrConstraintNotNull = 1299
 	ErrConstraintPK      = 1555
+	ErrConstraintUnique  = 2067
 )
 
 // Flags of OpenRead / OpenWrite P5.
@@ -81,7 +82,11 @@ func (vm *VM) openCursor(op *Op) error {
 		root = int(vm.regs[op.P2].Int)
 	}
 	vm.setCursor(op.P1, nil)
-	vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.db.Peers)}
+	if ki, ok := op.P4.(*KeyInfo); ok {
+		vm.cursors[op.P1] = &cursor{bt: btree.OpenIndex(vm.pager, uint32(root), vm.db.Peers), ki: ki}
+	} else {
+		vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.db.Peers)}
+	}
 	if op.Opcode == OpOpenWrite {
 		// minWriteFileFormat: the schema format as the cursor opens.
 		f, err := vm.meta(2)

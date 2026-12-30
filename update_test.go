@@ -143,7 +143,7 @@ func TestUpdateRefused(t *testing.T) {
 		{"UPDATE t SET (b, z) = (1, 2)", "row values"},
 		{"UPDATE t SET b = 1 FROM ix", "FROM"},
 		{"WITH c AS (SELECT 1) UPDATE t SET b = 1", ""},
-		{"UPDATE ix SET b = 1", "indexes"},
+		{"UPDATE ix SET b = 1 WHERE a = 1", "indexes"},
 		{"UPDATE tr SET a = 1", "triggers"},
 		{"UPDATE ck SET a = 1", "CHECK"},
 		{"UPDATE st SET a = 1", "STRICT"},

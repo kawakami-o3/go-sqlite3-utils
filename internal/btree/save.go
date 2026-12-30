@@ -35,6 +35,13 @@ func (c *Cursor) save() error {
 		c.positioned = false
 		return nil
 	}
+	if c.index {
+		// An index cursor is used only to write, which seeks each time: it
+		// gives up its place, and its pages.
+		c.releaseAll()
+		c.eof, c.positioned = true, false
+		return nil
+	}
 	leaf := &c.stack[len(c.stack)-1]
 	idx, skip := leaf.idx, c.skipNext
 	if skip > 0 && idx >= leaf.nCells {

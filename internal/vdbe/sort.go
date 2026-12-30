@@ -13,10 +13,11 @@ const (
 	OrderBigNull = 0x02
 )
 
-// KeyInfo is the P4 of OP_SorterOpen and of an OP_OpenEphemeral that opens
-// an index: how the first NKey fields of a record compare. Colls and Flags
-// have an entry for each of them (a nil Collation compares as BINARY);
-// later fields compare as BINARY, ascending.
+// KeyInfo is the P4 of OP_SorterOpen, of an OP_OpenWrite on an index of the
+// file and of an OP_OpenEphemeral that opens an index: how the first NKey
+// fields of a record compare. Colls and Flags have an entry for each of them
+// (a nil Collation compares as BINARY), and for an index of the file one more
+// for the rowid; later fields compare as BINARY, ascending.
 type KeyInfo struct {
 	NKey  int
 	Colls []Collation
@@ -288,6 +289,9 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 	case OpOpenPseudo:
 		vm.setCursor(op.P1, &cursor{pseudo: op.P2})
 	case OpIdxInsert:
+		if vm.cursors[op.P1].bt != nil {
+			return true, vm.idxInsert(op)
+		}
 		e, err := newEntry(vm.regs[op.P2])
 		if err != nil {
 			return true, err

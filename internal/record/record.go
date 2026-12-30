@@ -123,6 +123,10 @@ func decodeValue(t uint64, b []byte) Value {
 	return Value{Type: Text, Bytes: b}
 }
 
+// Field decodes one field of a record: the body bytes b of serial type t,
+// SerialSize(t) of them.
+func Field(t uint64, b []byte) Value { return decodeValue(t, b) }
+
 // Decode decodes a whole record. The returned Text and Blob values share
 // memory with payload.
 func Decode(payload []byte) ([]Value, error) {

@@ -19,7 +19,7 @@ var unionAllRefusal = fmt.Errorf("unsupported: multi-row VALUES coded as a UNION
 
 // Insert compiles an INSERT, following sqlite3Insert,
 // sqlite3GenerateConstraintChecks and sqlite3CompleteInsertion for a table
-// with no indexes, triggers, CHECK constraints or AUTOINCREMENT.
+// with no triggers, CHECK constraints or AUTOINCREMENT.
 func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(ins)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
@@ -256,19 +256,24 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	if t.IsView {
 		c.refuseAfterErrors(errViewTriggers("INSERT into"))
 	} else if err := insertUnsupported(t, ins, colMap, nColumn); err != nil {
-		// The indexes alone: coding goes on, for the errors sqlite3
+		return nil, err
+	} else if err := c.writeIndexes(t, nil, "INSERT into"); err != nil {
+		// Coding goes on, without the indexes, for the errors sqlite3
 		// reports (settle).
+		c.refuseAfterErrors(err)
 		noIndexes := *t
 		noIndexes.Indexes = nil
-		if len(t.Indexes) == 0 || insertUnsupported(&noIndexes, ins, colMap, nColumn) != nil {
-			return nil, err
-		}
-		c.refuseAfterErrors(err)
+		t = &noIndexes
 	}
 
 	// sqlite3OpenTableAndIndices.
 	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: nCol, Comment: t.Name})
-	c.nTab = cur + 1 // the values of one row are coded after the open
+	c.openIndexes(t, cur, nil)
+	c.nTab = cur + 1 + len(t.Indexes) // the values of one row are coded after the open
+	regIdx := make([]int, len(t.Indexes))
+	for i, ix := range t.Indexes {
+		regIdx[i] = c.allocIndexRegs(ix)
+	}
 	regRec := c.newReg()
 
 	addrCont := 0
@@ -328,7 +333,8 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		appendFlag = true
 	}
 
-	// sqlite3GenerateConstraintChecks: NOT NULL, then the rowid.
+	// sqlite3GenerateConstraintChecks: NOT NULL, the rowid, then the
+	// indexes.
 	for i, col := range t.Columns {
 		if !col.NotNull || i == t.RowidAlias {
 			continue
@@ -347,8 +353,10 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		c.jumpHere(ok)
 	}
 
+	aff := c.prepareIndexes(t, cur, regIdx, regRowid, regData, 0)
+	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regData, P2: nCol, P3: regRec, P4: aff})
 	// sqlite3CompleteInsertion.
-	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regData, P2: nCol, P3: regRec, P4: tableAffinity(t)})
+	c.insertIndexes(t, cur, regIdx, vdbe.FlagUseSeek)
 	// OPFLAG_USESEEKRESULT: there is no REPLACE.
 	p5 := uint16(vdbe.FlagNChange | vdbe.FlagLastRowid | vdbe.FlagUseSeek)
 	if appendFlag {
@@ -397,8 +405,6 @@ func (c *compiler) codeDefault(col *schema.Column, reg int) {
 // insertUnsupported refuses the INSERTs this package cannot do yet.
 func insertUnsupported(t *schema.Table, ins *parse.Insert, colMap []int, nColumn int) error {
 	switch {
-	case len(t.Indexes) > 0:
-		return fmt.Errorf("unsupported: INSERT into a table with indexes")
 	case t.HasTriggers:
 		return fmt.Errorf("unsupported: INSERT into a table with triggers")
 	case t.HasCheck:

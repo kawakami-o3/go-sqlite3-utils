@@ -8,13 +8,14 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
-// Delete compiles a DELETE on a rowid table without indexes or triggers,
+// Delete compiles a DELETE on a rowid table without triggers,
 // following sqlite3DeleteFrom (133514) and sqlite3GenerateRowDelete
 // (133971):
 //
-//	Init → Clear (no WHERE)
+//	Init → Clear, one for each index (no WHERE)
 //	Init → Null → [WHERE loop opened with OpenWrite, one-pass]
-//	→ Rowid → Delete → [Next] → Halt → Transaction → [constants] → Goto 1
+//	→ Rowid → [Once → OpenWrite of the indexes] → [key, IdxDelete]
+//	→ Delete → [Next] → Halt → Transaction → [constants] → Goto 1
 func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(d)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
@@ -33,7 +34,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		return nil, t.Unsupported
 	}
 	c.tab, c.tabName = t, t.Name
-	c.nTab = 1 // sqlite3SrcListAssignCursors: the table is cursor 0
+	c.nTab = 1 + len(t.Indexes) // the table is cursor 0
 	if d.Table.Alias != "" {
 		c.tabName = d.Table.Alias
 	}
@@ -58,17 +59,23 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 	switch {
 	case t.IsView:
 		c.refuseAfterErrors(errViewTriggers("DELETE from"))
-	case len(t.Indexes) > 0 && !t.HasTriggers:
-		c.refuseAfterErrors(fmt.Errorf("unsupported: DELETE from a table with indexes"))
-	case len(t.Indexes) > 0:
-		return nil, fmt.Errorf("unsupported: DELETE from a table with indexes")
 	case t.HasTriggers:
 		return nil, fmt.Errorf("unsupported: DELETE from a table with triggers")
+	case where != nil:
+		if err := c.writeIndexes(t, where, "DELETE from"); err != nil {
+			c.refuseAfterErrors(err)
+			noIndexes := *t
+			noIndexes.Indexes = nil
+			t = &noIndexes
+		}
 	}
 
 	if where == nil {
 		// The truncate optimization.
 		c.emit(vdbe.Op{Opcode: vdbe.OpClear, P1: int(t.Root), P3: -1, P4: t.Name})
+		for _, ix := range t.Indexes {
+			c.emit(vdbe.Op{Opcode: vdbe.OpClear, P1: int(ix.Root), P3: -1})
+		}
 	} else {
 		iRowSet := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: iRowSet})
@@ -92,6 +99,12 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		}
 		iKey := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: l.cur, P2: iKey})
+		if l.onePass == onePassMulti {
+			c.openIndexesOnce(t, l.cur, nil)
+		} else {
+			c.openIndexes(t, l.cur, nil)
+		}
+		c.deleteIndexes(t, l.cur, nil)
 		var p5 uint16
 		if l.onePass == onePassMulti {
 			p5 = vdbe.FlagSavePosition

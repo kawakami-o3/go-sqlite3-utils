@@ -104,8 +104,9 @@ type Table struct {
 	// stored as NULL in the record and reads as the rowid; -1 if none.
 	RowidAlias int
 	// Indexes are the table's indexes, including those sqlite3 creates for
-	// UNIQUE and PRIMARY KEY constraints.
-	Indexes []Index
+	// UNIQUE and PRIMARY KEY constraints, in the order of sqlite3's list
+	// (Table.pIndex), in which it opens and updates them.
+	Indexes []*Index
 	// Unsupported, if set, is why this table cannot be read yet.
 	Unsupported error
 
@@ -127,14 +128,36 @@ type Table struct {
 	// when not known; pkIndex is the number of that of the PRIMARY KEY of
 	// a WITHOUT ROWID table, or 0.
 	autoIndexes, pkIndex int
+	autoDefs             []*Index // in the order of their numbers
 	withoutRowid         bool
 }
 
-// Index is an index on a table, described as far as needed to tell which
-// queries could use it.
+// Index is an index on a table.
 type Index struct {
 	Columns []string // indexed columns, in order
-	Opaque  bool     // on expressions, or partial
+	// Opaque is set for one on expressions, partial, or whose definition
+	// was not read. The fields below do not describe it.
+	Opaque bool
+	Root   uint32
+	// Cols are the numbers of the indexed columns, Colls their collations
+	// and Desc whether each is in descending order. The rowid follows them
+	// in an entry.
+	Cols   []int
+	Colls  []string
+	Desc   []bool
+	Unique bool
+	// PrimaryKey is set for the index of the PRIMARY KEY, replace for one
+	// with ON CONFLICT REPLACE.
+	PrimaryKey, replace bool
+	// UniqNotNull is set when Cols alone identify an entry: the index is
+	// unique and no column can be NULL.
+	UniqNotNull bool
+}
+
+// addIndex puts x at the head of the list of the table's indexes.
+func (t *Table) addIndex(x *Index) {
+	t.Indexes = slices.Insert(t.Indexes, 0, x)
+	parse.ReplaceLast(t.Indexes, func(x *Index) bool { return x.replace })
 }
 
 // Schema holds the tables of a database.
@@ -215,6 +238,8 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 	var bad error
 	mxPage := p.PageCount()
 	ix := indexSet{byName: map[string]*indexRow{}, ofTable: map[string][]*indexRow{}}
+	// sqlite3CreateIndex ignores DESC below schema format 4.
+	format4 := binary.BigEndian.Uint32(h[44:]) >= 4
 	// The triggers made so far, by folded name.
 	triggerNames := map[string]bool{}
 	for err = c.First(); err == nil && !c.Eof(); err = c.Next() {
@@ -256,6 +281,9 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 			}
 			root, ok := getUInt32(*argv[3])
 			x.root = root
+			if x.def != nil {
+				x.def.Root = root
+			}
 			if !ok || root < 2 || root > mxPage || ix.dupRoot(x) {
 				fail("invalid rootpage")
 			}
@@ -318,7 +346,7 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 					continue
 				}
 				if !exists {
-					t = tableFromRow(*argv[1], root, ct, err)
+					t = tableFromRow(*argv[1], root, ct, err, format4)
 					t.isVirtual = head.Virtual
 					ix.addAutomatic(t)
 				}
@@ -383,7 +411,7 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 				fail("invalid rootpage")
 				continue
 			}
-			on.Indexes = append(on.Indexes, Index{Columns: ci.Columns, Opaque: ci.Opaque})
+			on.addIndex(newIndex(on, ci, root, head.Unique, format4))
 		case "trigger":
 			ct, err := parse.ParseCreateTrigger(*sql)
 			if err != nil {
@@ -451,6 +479,7 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 type indexRow struct {
 	table string // folded
 	root  uint32
+	def   *Index // of an automatic index, or nil
 }
 
 // indexSet holds the indexes made so far (sqlite3FindIndex), by folded name
@@ -482,7 +511,7 @@ func (s *indexSet) addAutomatic(t *Table) {
 		if k == t.pkIndex {
 			root = t.Root
 		}
-		s.add(prefix+strconv.Itoa(k), parse.FoldName(t.Name), root)
+		s.add(prefix+strconv.Itoa(k), parse.FoldName(t.Name), root).def = t.autoDefs[k-1]
 	}
 }
 
@@ -586,9 +615,33 @@ func lower(b byte) byte {
 	return b
 }
 
+// newIndex is the index on t of a CREATE INDEX (sqlite3CreateIndex).
+func newIndex(t *Table, ci *parse.CreateIndex, root uint32, unique, format4 bool) *Index {
+	x := &Index{Columns: ci.Columns, Opaque: ci.Opaque, Root: root, Unique: unique, UniqNotNull: unique}
+	if x.Opaque || t.Columns == nil {
+		x.Opaque = true
+		return x
+	}
+	for i, name := range ci.Columns {
+		c := slices.IndexFunc(t.Columns, func(c Column) bool { return parse.EqualName(c.Name, name) })
+		coll, desc := ci.Term(i)
+		if coll == "" {
+			coll = t.Columns[c].Collate
+		}
+		if coll == "" {
+			coll = "BINARY"
+		}
+		x.Cols, x.Colls, x.Desc = append(x.Cols, c), append(x.Colls, coll), append(x.Desc, desc && format4)
+		if c != t.RowidAlias && !t.Columns[c].NotNull {
+			x.UniqNotNull = false
+		}
+	}
+	return x
+}
+
 // tableFromRow is the table called name of the parsed SQL ct, or, with
 // err, one whose SQL this package cannot read.
-func tableFromRow(name string, root uint32, ct *parse.CreateTable, err error) *Table {
+func tableFromRow(name string, root uint32, ct *parse.CreateTable, err error, format4 bool) *Table {
 	t := &Table{Name: name, Root: root, RowidAlias: -1, autoIndexes: -1}
 	if err != nil {
 		t.Unsupported = fmt.Errorf("table %s: %w", t.Name, err)
@@ -623,17 +676,23 @@ func tableFromRow(name string, root uint32, ct *parse.CreateTable, err error) *T
 		}
 	}
 	// The automatic indexes of UNIQUE and of a PRIMARY KEY that is not the
-	// rowid. Duplicates do no harm here.
-	for i, cd := range ct.Columns {
-		if cd.Unique || cd.PrimaryKey && i != t.RowidAlias {
-			t.Indexes = append(t.Indexes, Index{Columns: []string{cd.Name}})
+	// rowid.
+	for i, ax := range ct.Indexes {
+		x := &Index{Cols: ax.Cols, Colls: ax.Colls, Desc: ax.Desc, Unique: true, PrimaryKey: i+1 == ct.PKIndex,
+			replace: ax.OnError == "REPLACE", UniqNotNull: ax.UniqNotNull}
+		if !format4 {
+			x.Desc = make([]bool, len(ax.Desc))
 		}
+		for _, c := range ax.Cols {
+			x.Columns = append(x.Columns, t.Columns[c].Name)
+		}
+		t.autoDefs = append(t.autoDefs, x)
 	}
-	if len(ct.PrimaryKey) > 0 && !(len(ct.PrimaryKey) == 1 && t.RowidAlias >= 0) {
-		t.Indexes = append(t.Indexes, Index{Columns: ct.PrimaryKey})
+	for _, i := range ct.IndexOrder {
+		t.Indexes = append(t.Indexes, t.autoDefs[i])
 	}
-	for _, u := range ct.Unique {
-		t.Indexes = append(t.Indexes, Index{Columns: u})
+	if ct.AutoIndexes < 0 {
+		t.Indexes = append(t.Indexes, &Index{Opaque: true})
 	}
 	t.autoIndexes = ct.AutoIndexes
 	t.withoutRowid = ct.WithoutRowid

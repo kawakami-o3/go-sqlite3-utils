@@ -619,7 +619,7 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpSorterSort, vdbe.OpSorterNext, vdbe.OpSort, vdbe.OpLast, vdbe.OpPrev,
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
 		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound, vdbe.OpGosub,
-		vdbe.OpRowSetTest, vdbe.OpJump:
+		vdbe.OpRowSetTest, vdbe.OpJump, vdbe.OpNoConflict:
 		return true
 	}
 	return false
