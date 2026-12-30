@@ -1,18 +1,11 @@
 package btree
 
 import (
-	"errors"
-
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 )
 
 // nb is NB, the number of siblings balance_nonroot works on.
 const nb = 3
-
-// errIndexBalance marks the branches of balance_nonroot only an index
-// leaf reaches (leafCorrection with !leafData). Index B-trees are not
-// written yet, so this is an internal error.
-var errIndexBalance = errors.New("btree: balancing index leaves is not implemented")
 
 // cellRef is a pointer to a cell, as sqlite3's u8*: the buffer the cell
 // is in and its offset there. A cell on a page points into the page's
@@ -445,7 +438,7 @@ func memmove(d []byte, dst, src, n int) {
 	copy(d[dst:], d[src:end])
 }
 
-// balanceNonroot is balance_nonroot (81004) for table B-trees: the page at
+// balanceNonroot is balance_nonroot (81004): the page at
 // iParentIdx of pParent and up to two siblings are redistributed over as
 // many pages as they need (at most NB+2), with new dividers in the parent.
 func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error {
@@ -495,7 +488,7 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 	}
 	pgno := get4(pParent.data[pRight:])
 	for {
-		pg, err := b.getTablePage(pgno)
+		pg, err := b.getAndInitPage(pgno)
 		if err != nil {
 			return err
 		}
@@ -513,7 +506,7 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			// Index B-trees only: the parent still holds an overflow cell
 			// when sqlite3BtreeDelete has replaced an interior cell (btree.c
 			// 8319). A table deletes from its leaves only, and balance fixes
-			// one level before it moves up. Add a test with indexes.
+			// one level before it moves up.
 			apDiv[i] = cellRef{pParent.apOvfl[0], 0}
 			pgno = get4(apDiv[i].bytes())
 			szNew[i] = pParent.cellSize(apDiv[i].bytes())
@@ -539,9 +532,6 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 	notLeafData := 1
 	if leafData {
 		notLeafData = 0
-	}
-	if leafCorrection != 0 && !leafData {
-		return errIndexBalance
 	}
 	for i := 0; i < nOld; i++ {
 		pOld := apOld[i]
@@ -584,7 +574,12 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			if !pOld.leaf {
 				copy(pTemp[0:4], pOld.data[8:12])
 			} else {
-				return errIndexBalance
+				// A cell of the leaf below is at least 4 bytes.
+				for arr.szCell[arr.nCell-1] < 4 {
+					pTemp = append(pTemp, 0)
+					arr.apCell[arr.nCell-1].buf = pTemp
+					arr.szCell[arr.nCell-1]++
+				}
 			}
 		}
 	}
@@ -770,7 +765,17 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 			pCell = cellRef{cell, 0}
 			sz = len(cell)
 		} else {
-			return errIndexBalance
+			// An index leaf: the cell gets a child pointer. One of 4 bytes
+			// may be padded, which it is not on an interior page.
+			// insertCell sets the pointer; sqlite3 keeps 4 spare bytes
+			// before a cell that is not on a page.
+			if pCell.off < 4 {
+				pCell = cellRef{append(make([]byte, 4), pCell.bytes()...), 4}
+			}
+			pCell.off -= 4
+			if arr.szCell[j] == 4 {
+				sz = pParent.cellSize(pCell.bytes())
+			}
 		}
 		if pCell.off+sz > len(pCell.buf) {
 			return corruptf("balance: divider out of page")

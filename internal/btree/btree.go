@@ -1,7 +1,7 @@
 // Package btree reads and writes the B-trees stored in a database file.
 //
-// It reads table B-trees and inserts rows into them; index B-trees are
-// not supported yet.
+// It reads and writes table B-trees, and writes index B-trees; scans of an
+// index are not supported yet.
 //
 // See https://www.sqlite.org/fileformat2.html#b_tree_pages.
 package btree
@@ -96,10 +96,13 @@ func (f *frame) key(i int) (int64, error) {
 	return int64(k), nil
 }
 
-// Cursor iterates over the rows of a table B-tree in rowid order.
+// Cursor iterates over the rows of a table B-tree in rowid order. A cursor
+// on an index (OpenIndex) moves only by IndexMoveto, and is then on a leaf
+// or on an interior page, whose cells are entries too.
 type Cursor struct {
 	p     *pager.Pager
 	root  uint32
+	index bool
 	peers Peers
 	bt    *bt // for reading (btree)
 	stack []frame
@@ -161,8 +164,8 @@ func (c *Cursor) load(pgno uint32, root bool) (frame, error) {
 	if err != nil {
 		return frame{}, err
 	}
-	if !pg.intKey {
-		err = corruptf("page %d is an index page, not a table", pgno)
+	if pg.intKey == c.index {
+		err = corruptf("page %d is not of the kind of B-tree %d", pgno, c.root)
 	} else if root {
 		err = pg.rootCells()
 	} else if pg.nCell == 0 {
@@ -640,7 +643,7 @@ func (c *Cursor) tableMoveto(key int64) (bool, error) {
 // Eof reports whether the cursor is past the last row.
 func (c *Cursor) Eof() bool { return c.eof }
 
-// cell parses the current leaf cell.
+// cell parses the current cell. An index cell has no rowid.
 func (c *Cursor) cell() (rowid int64, size uint64, rest []byte, err error) {
 	if c.eof {
 		return 0, 0, nil, errors.New("btree: cursor is not on a row")
@@ -652,11 +655,18 @@ func (c *Cursor) cell() (rowid int64, size uint64, rest []byte, err error) {
 		return 0, 0, nil, err
 	}
 	b := leaf.page[off:]
+	if !leaf.leaf {
+		// Of an index: the child pointer comes first.
+		b = b[min(4, len(b)):]
+	}
 	size, n := record.Varint(b)
 	if n == 0 {
 		return 0, 0, nil, corruptf("page %d: bad cell", leaf.pgno)
 	}
 	b = b[n:]
+	if c.index {
+		return 0, size, b, nil
+	}
 	r, n := record.Varint(b)
 	if n == 0 {
 		return 0, 0, nil, corruptf("page %d: bad cell", leaf.pgno)
@@ -670,10 +680,14 @@ func (c *Cursor) Rowid() (int64, error) {
 	return r, err
 }
 
-// localSize returns how many bytes of a table leaf payload of size p are
-// stored in the cell itself, by the formula in fileformat2.html.
-func localSize(u int, p uint64) int {
+// localSize returns how many bytes of a payload of size p are stored in the
+// cell itself, by the formula in fileformat2.html.
+func (c *Cursor) localSize(p uint64) int {
+	u := c.p.UsableSize()
 	x := u - 35
+	if c.index {
+		x = (u-12)*64/255 - 23
+	}
 	if p <= uint64(x) {
 		return int(p)
 	}
@@ -693,7 +707,7 @@ func (c *Cursor) Record() (*record.Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	local := localSize(c.p.UsableSize(), size)
+	local := c.localSize(size)
 	first := byte(0)
 	if len(b) > 0 {
 		first = b[0]
@@ -728,7 +742,7 @@ func (c *Cursor) ReadPayload(offset, amt uint64) ([]byte, error) {
 		return nil, err
 	}
 	u := c.p.UsableSize()
-	nLocal := uint64(localSize(u, size))
+	nLocal := uint64(c.localSize(size))
 	payloadAt := len(leaf.page) - len(b)
 	if uint64(payloadAt) > uint64(u)-nLocal {
 		return nil, corruptf("page %d: payload out of page", leaf.pgno)
@@ -744,6 +758,9 @@ func (c *Cursor) ReadPayload(offset, amt uint64) ([]byte, error) {
 	}
 	if amt == 0 {
 		return out, nil
+	}
+	if uint64(len(b)) < nLocal+4 {
+		return nil, corruptf("page %d: overflow page number out of page", leaf.pgno)
 	}
 	ovflSize := uint64(u - 4)
 	next := binary.BigEndian.Uint32(b[nLocal:])

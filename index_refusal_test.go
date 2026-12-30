@@ -13,8 +13,8 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
 )
 
-// indexedSetup is a table with indexes, which every statement on it is
-// refused for, unless sqlite3 reports an error first.
+// indexedSetup is tables with indexes, for statements that are refused when
+// sqlite3 could use an index, unless it reports an error first.
 const indexedSetup = `CREATE TABLE ix(a, b, c);
 	CREATE INDEX ix_b ON ix(b);
 	CREATE INDEX ix_ca ON ix(c, a);
@@ -23,8 +23,9 @@ const indexedSetup = `CREATE TABLE ix(a, b, c);
 	INSERT INTO ux VALUES (1, 'a');`
 
 // indexRefusalCase runs sql on a copy of the database data, on sqlite3
-// and on this package, and returns their errors ("" for none). The copy
-// must be unchanged after this package's statement.
+// and on this package, and returns their errors ("" for none). After a
+// statement that this package ran, its copy must be the same as sqlite3's,
+// and otherwise unchanged.
 func indexRefusalCase(t *testing.T, data []byte, sql string) (want, got string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -40,8 +41,11 @@ func indexRefusalCase(t *testing.T, data []byte, sql string) (want, got string) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got == "" {
+		data = readFile(t, b)
+	}
 	if !bytes.Equal(after, data) {
-		t.Errorf("%s: the file changed", sql)
+		t.Errorf("%s: the file is not as expected", sql)
 	}
 	return want, got
 }
@@ -93,9 +97,8 @@ func TestIndexRefusalAfterErrors(t *testing.T) {
 	// Refused, sqlite3 reporting an error or not.
 	for i, c := range []struct{ sql, why string }{
 		{"SELECT * FROM ix WHERE b = 1", "no error"},
-		{"DELETE FROM ix WHERE a = 1", "no error"},
-		{"UPDATE ix SET a = 1", "no error"},
-		{"INSERT INTO ix VALUES (1, 2, 3 COLLATE x1)", "no error: nothing compares with x1"},
+		{"DELETE FROM ix WHERE b = 1", "no error"},
+		{"UPDATE ix SET a = 1 WHERE c = 1", "no error"},
 		{"SELECT * FROM ix WHERE a COLLATE x3 >= 2 COLLATE x4 AND b COLLATE x2 >= 1", "three unknown collations: sqlite3 names x2"},
 		{"SELECT b FROM ix WHERE b COLLATE x1 = 'a' COLLATE X1", "two spellings"},
 		{"INSERT INTO ix SELECT a, b, c FROM ix WHERE rowid COLLATE x1 < 'a' ORDER BY b",

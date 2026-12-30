@@ -126,6 +126,10 @@ const (
 	OpJump
 	OpAutoCommit
 	OpSavepoint
+	OpNoConflict
+	OpIdxRowid
+	OpIdxDelete
+	OpIntCopy
 )
 
 var opNames = [...]string{
@@ -238,6 +242,10 @@ var opNames = [...]string{
 	OpJump:          "Jump",
 	OpAutoCommit:    "AutoCommit",
 	OpSavepoint:     "Savepoint",
+	OpNoConflict:    "NoConflict",
+	OpIdxRowid:      "IdxRowid",
+	OpIdxDelete:     "IdxDelete",
+	OpIntCopy:       "IntCopy",
 }
 
 func (o Opcode) String() string {
@@ -307,6 +315,7 @@ func MayAbort(ops []Op) bool {
 // cursor is an open B-tree cursor with the decoded record of its row cached.
 type cursor struct {
 	bt     *btree.Cursor
+	ki     *KeyInfo   // set with bt for an index
 	eph    *ephemeral // set for OP_OpenEphemeral of a rowid table, in place of bt
 	index  *index     // set for OP_OpenEphemeral of an index
 	sorter *sorter    // set for OP_SorterOpen
@@ -323,8 +332,8 @@ type cursor struct {
 	// (handleMovedCursor): its columns and rowid are NULL until it moves.
 	nullRow bool
 	// seekResult is VdbeCursor.seekResult: nonzero after OP_NotExists or
-	// OP_SeekRowid did not find the row, for OP_Insert with
-	// OPFLAG_USESEEKRESULT.
+	// OP_SeekRowid did not find the row, or OP_NoConflict the entry, for
+	// OP_Insert and OP_IdxInsert with OPFLAG_USESEEKRESULT.
 	seekResult int
 }
 
@@ -870,7 +879,11 @@ func (vm *VM) step() (bool, error) {
 		case OpAffinity:
 			aff := op.P4.(string)
 			for i := 0; i < op.P2; i++ {
-				vm.regs[op.P1+i] = ApplyAffinity(vm.regs[op.P1+i], Affinity(aff[i]))
+				v := ApplyAffinity(vm.regs[op.P1+i], Affinity(aff[i]))
+				if Affinity(aff[i]) == AffReal && v.Type == record.Integer {
+					v = realVal(float64(v.Int))
+				}
+				vm.regs[op.P1+i] = v
 			}
 		case OpResultRow:
 			vm.result = vm.regs[op.P1 : op.P1+op.P2]
@@ -889,6 +902,12 @@ func (vm *VM) step() (bool, error) {
 				break
 			}
 			if ok, err := vm.stepWrite(op); ok {
+				if err != nil {
+					return false, err
+				}
+				break
+			}
+			if ok, err := vm.stepIndex(op); ok {
 				if err != nil {
 					return false, err
 				}

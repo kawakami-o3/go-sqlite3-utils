@@ -72,6 +72,7 @@ type ObjectHead struct {
 	Qualified   bool
 	IfNotExists bool
 	Virtual     bool // CREATE VIRTUAL TABLE
+	Unique      bool // CREATE UNIQUE INDEX
 }
 
 // ParseObjectHead reads a CREATE statement up to the name, and for a table
@@ -116,7 +117,7 @@ func (p *parser) objectHead() (*ObjectHead, error) {
 		if err := p.expectKeyword("INDEX"); err != nil {
 			return nil, err
 		}
-		h.Kind = "index"
+		h.Kind, h.Unique = "index", true
 	case t.Keyword("VIRTUAL") && !temp:
 		p.pos++
 		if err := p.expectKeyword("TABLE"); err != nil {
@@ -234,6 +235,14 @@ func (ci *CreateIndex) Check(table string, hasColumn func(string) bool, rowid bo
 		}
 	}
 	return nil
+}
+
+// Term returns the COLLATE of term i, or "", and whether it is DESC.
+func (ci *CreateIndex) Term(i int) (coll string, desc bool) {
+	if x := ci.terms.exprs[i]; x != nil && x.Op == OpCollate {
+		coll = x.Text
+	}
+	return coll, ci.terms.desc[i]
 }
 
 // CreateTrigger is a CREATE TRIGGER statement of sqlite_schema.
@@ -396,11 +405,24 @@ func (p *parser) createView() (names []string, sel *Select, err error) {
 	return names, s.(*Select), p.storedEnd()
 }
 
-// autoIndex is an index made for a PRIMARY KEY or UNIQUE constraint.
-type autoIndex struct {
-	cols    []int
-	colls   []string
-	onError string // the ON CONFLICT, or ""
+// AutoIndex is an index made for a PRIMARY KEY or UNIQUE constraint.
+type AutoIndex struct {
+	Cols    []int    // the key columns
+	Colls   []string // their collations
+	Desc    []bool   // whether each is DESC
+	OnError string   // the ON CONFLICT, or ""
+	// UniqNotNull is Index.uniqNotNull: no key column can be NULL, as far
+	// as was known when the index was made.
+	UniqNotNull bool
+}
+
+// ReplaceLast reorders a table's list of indexes after one was added, as
+// the end of sqlite3CreateIndex: those with ON CONFLICT REPLACE come last.
+func ReplaceLast[T any](list []T, replace func(T) bool) {
+	i := slices.IndexFunc(list, replace)
+	for ; i >= 0 && i+1 < len(list) && !replace(list[i+1]); i++ {
+		list[i], list[i+1] = list[i+1], list[i]
+	}
 }
 
 var (
@@ -454,28 +476,30 @@ func (p *parser) addStoredKey(st *ctState, key *sortCols, onError string, autoin
 		err = errors.New("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
 	case err == nil:
 		// sqlite3CreateIndex does nothing after an error.
-		err = p.addAutoIndex(st, key, onError, true)
+		err = p.addAutoIndex(st, key, onError, true, desc)
 	}
 	return err
 }
 
 // addAutoIndex is sqlite3CreateIndex for a constraint: it makes an index
 // unless there is one of the same columns and collations. key is nil for a
-// constraint of the last column.
-func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk bool) error {
-	var ix autoIndex
-	ix.onError = onError
-	add := func(c int, coll string) {
+// constraint of the last column, which desc is for.
+func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk, desc bool) error {
+	ix := AutoIndex{OnError: onError, UniqNotNull: true}
+	add := func(c int, coll string, desc bool) {
 		if coll == "" {
 			coll = st.ct.Columns[c].Collate
 		}
 		if coll == "" {
 			coll = "BINARY"
 		}
-		ix.cols, ix.colls = append(ix.cols, c), append(ix.colls, coll)
+		ix.Cols, ix.Colls, ix.Desc = append(ix.Cols, c), append(ix.Colls, coll), append(ix.Desc, desc)
+		if c != st.iPKey && !st.ct.Columns[c].NotNull {
+			ix.UniqNotNull = false
+		}
 	}
 	if key == nil {
-		add(len(st.ct.Columns)-1, "")
+		add(len(st.ct.Columns)-1, "", desc)
 	} else {
 		if err := key.checkNulls(); err != nil {
 			return err
@@ -501,20 +525,23 @@ func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk boo
 			if x.Op == OpCollate {
 				coll = x.Text
 			}
-			add(c, coll)
+			add(c, coll, key.desc[i])
 		}
 	}
+	defer func() {
+		ReplaceLast(st.indexOrder, func(i int) bool { return st.indexes[i].OnError == "REPLACE" })
+	}()
 	for i := range st.indexes {
 		o := &st.indexes[i]
-		if !slices.Equal(o.cols, ix.cols) || !slices.EqualFunc(o.colls, ix.colls, EqualName) {
+		if !slices.Equal(o.Cols, ix.Cols) || !slices.EqualFunc(o.Colls, ix.Colls, EqualName) {
 			continue
 		}
-		if o.onError != ix.onError {
-			if o.onError != "" && ix.onError != "" {
+		if o.OnError != ix.OnError {
+			if o.OnError != "" && ix.OnError != "" {
 				return errors.New("conflicting ON CONFLICT clauses specified")
 			}
-			if o.onError == "" {
-				o.onError = ix.onError
+			if o.OnError == "" {
+				o.OnError = ix.OnError
 			}
 		}
 		if pk {
@@ -523,6 +550,7 @@ func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk boo
 		return nil
 	}
 	st.indexes = append(st.indexes, ix)
+	st.indexOrder = slices.Insert(st.indexOrder, 0, len(st.indexes)-1)
 	if pk {
 		st.ct.PKIndex = len(st.indexes)
 	}
@@ -543,6 +571,11 @@ func (p *parser) endStoredTable(st *ctState) error {
 				return fmt.Errorf("unknown datatype for %s.%s: \"%s\"", ct.Name, c.Name, c.Type)
 			}
 		}
+		for i := range ct.Columns {
+			if st.pkCol[i] && i != st.iPKey {
+				ct.Columns[i].NotNull = true
+			}
+		}
 	}
 	r := &selfResolver{table: ct.Name, hasColumn: st.hasColumn, rowid: !ct.WithoutRowid, in: inCheck}
 	if ct.WithoutRowid {
@@ -555,8 +588,8 @@ func (p *parser) endStoredTable(st *ctState) error {
 		if st.iPKey >= 0 {
 			// convertToWithoutRowidTable makes the index of the key now.
 			c := ct.Columns[st.iPKey].Name
-			key := &sortCols{names: []string{c}, exprs: []*Expr{{Op: OpID, Column: c}}}
-			r.err = p.addAutoIndex(st, key, st.keyConf, true)
+			key := &sortCols{names: []string{c}, exprs: []*Expr{{Op: OpID, Column: c}}, desc: []bool{false}}
+			r.err = p.addAutoIndex(st, key, st.keyConf, true, false)
 		}
 	}
 	for _, x := range st.checks {
@@ -580,7 +613,7 @@ func (p *parser) endStoredTable(st *ctState) error {
 	if len(st.gen) == len(ct.Columns) {
 		return errors.New("must have at least one non-generated column")
 	}
-	ct.AutoIndexes = len(st.indexes)
+	ct.AutoIndexes, ct.Indexes, ct.IndexOrder = len(st.indexes), st.indexes, st.indexOrder
 	if st.indexUnknown {
 		ct.AutoIndexes = -1
 	}

@@ -21,9 +21,13 @@ type CreateTable struct {
 	// was not read; PKIndex is the number of that of the PRIMARY KEY, or 0.
 	// They are set when reading the schema.
 	AutoIndexes, PKIndex int
-	WithoutRowid         bool
-	Strict               bool
-	HasCheck             bool // has a CHECK constraint
+	// Indexes are those indexes, in the order they were made, and IndexOrder
+	// their order in sqlite3's list (Table.pIndex).
+	Indexes      []AutoIndex
+	IndexOrder   []int
+	WithoutRowid bool
+	Strict       bool
+	HasCheck     bool // has a CHECK constraint
 	// Conflict is set when a constraint has an ON CONFLICT clause other
 	// than ABORT, the default, which changes how writes resolve it.
 	Conflict      bool
@@ -107,7 +111,8 @@ type ctState struct {
 	// expressions; gen has the expression of each generated column.
 	iPKey        int
 	keyConf      string
-	indexes      []autoIndex
+	indexes      []AutoIndex
+	indexOrder   []int
 	indexUnknown bool
 	checks       []*Expr
 	gen          map[int]*Expr
@@ -479,6 +484,12 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 				return false, err
 			}
 			col.NotNull = true
+			// sqlite3AddNotNull corrects the indexes already made.
+			for i := range st.indexes {
+				if ix := &st.indexes[i]; ix.Cols[0] == len(ct.Columns)-1 {
+					ix.UniqNotNull = true
+				}
+			}
 			return false, nil
 		}
 		if p.peek().Keyword("DEFERRABLE") {
@@ -514,7 +525,7 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 		}
 		col.Unique = true
 		if st.live && p.loading {
-			return false, p.fail(p.addAutoIndex(st, nil, conflict, false))
+			return false, p.fail(p.addAutoIndex(st, nil, conflict, false, false))
 		}
 		if st.live {
 			return false, unsupportedf("UNIQUE constraints")
@@ -554,8 +565,8 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 		col.Collate = n.Text
 		// sqlite3AddCollateType corrects the indexes already made.
 		for _, ix := range st.indexes {
-			if ix.cols[0] == len(ct.Columns)-1 {
-				ix.colls[0] = n.Text
+			if ix.Cols[0] == len(ct.Columns)-1 {
+				ix.Colls[0] = n.Text
 			}
 		}
 	case t.Keyword("GENERATED") || t.Keyword("AS"):
@@ -933,7 +944,7 @@ func (p *parser) tcons(st *ctState) error {
 		}
 		ct.Unique = append(ct.Unique, cols.names)
 		if st.live && p.loading {
-			return p.fail(p.addAutoIndex(st, &cols, conflict, false))
+			return p.fail(p.addAutoIndex(st, &cols, conflict, false, false))
 		}
 		if st.live {
 			return unsupportedf("UNIQUE constraints")
@@ -1004,6 +1015,7 @@ func (p *parser) tcons(st *ctState) error {
 type sortCols struct {
 	names   []string // the column names ("" for an expression)
 	exprs   []*Expr  // the terms (nil for one that was not read)
+	desc    []bool   // whether each is DESC
 	nulls   string   // the first NULLS written, "FIRST" or "LAST", or ""
 	autoinc bool
 }
@@ -1050,9 +1062,7 @@ func (p *parser) sortlist(pk bool) (sortCols, error) {
 			}
 		}
 		sc.names = append(sc.names, name)
-		if !p.acceptKeyword("ASC") {
-			p.acceptKeyword("DESC")
-		}
+		sc.desc = append(sc.desc, !p.acceptKeyword("ASC") && p.acceptKeyword("DESC"))
 		if p.acceptKeyword("NULLS") {
 			t := p.peek()
 			if !p.acceptKeyword("FIRST") && !p.acceptKeyword("LAST") {

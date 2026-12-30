@@ -119,7 +119,7 @@ func TestDeleteRefused(t *testing.T) {
 		{"DELETE FROM t INDEXED BY x", "INDEXED BY"},
 		{"DELETE FROM t NOT INDEXED", "INDEXED BY"},
 		{"WITH c AS (SELECT 1) DELETE FROM t", ""},
-		{"DELETE FROM ix", "indexes"},
+		{"DELETE FROM ix WHERE a = 1", "indexes"},
 		{"DELETE FROM tr WHERE a = 1", "triggers"},
 	} {
 		expectRefused(t, db, c.sql, c.want)

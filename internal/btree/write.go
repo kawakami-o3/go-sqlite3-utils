@@ -3,7 +3,6 @@ package btree
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
@@ -25,10 +24,6 @@ const (
 	ptfLeaf     = 0x08
 )
 
-// errIndexWrite refuses changes to index B-trees, which are not written
-// yet (inserting into a table with an index is refused before this).
-var errIndexWrite = errors.New("unsupported: writing to an index B-tree")
-
 func get2(b []byte) int    { return int(binary.BigEndian.Uint16(b)) }
 func put2(b []byte, v int) { binary.BigEndian.PutUint16(b, uint16(v)) }
 func get2NotZero(b []byte) int {
@@ -46,6 +41,8 @@ type bt struct {
 	p                *pager.Pager
 	pageSize, usable int
 	maxLeaf, minLeaf int
+	// maxLocal and minLocal are those of index pages.
+	maxLocal, minLocal int
 	// The cursor that writes, the table it writes and the other cursors.
 	writer *Cursor
 	root   uint32
@@ -60,6 +57,8 @@ func newBt(p *pager.Pager) *bt {
 		usable:   u,
 		maxLeaf:  u - 35,
 		minLeaf:  (u-12)*32/255 - 23,
+		maxLocal: (u-12)*64/255 - 23,
+		minLocal: (u-12)*32/255 - 23,
 	}
 }
 
@@ -167,16 +166,6 @@ func (b *bt) getAndInitPage(pgno uint32) (*memPage, error) {
 	return pg, nil
 }
 
-// getTablePage is getAndInitPage for a write, which refuses index pages.
-func (b *bt) getTablePage(pgno uint32) (*memPage, error) {
-	pg, err := b.getAndInitPage(pgno)
-	if err == nil && !pg.intKey {
-		b.release(pgno)
-		return nil, errIndexWrite
-	}
-	return pg, err
-}
-
 // pathPage is the memPage of a page on the writing cursor's path, which
 // the cursor already holds (pCur->apPage).
 func (b *bt) pathPage(pgno uint32) (*memPage, error) {
@@ -216,8 +205,7 @@ func (pg *memPage) write() error {
 	return nil
 }
 
-// decodeFlags is decodeFlags. The cell sizes are only those of tables: the
-// cells of index pages are not read.
+// decodeFlags is decodeFlags.
 func (pg *memPage) decodeFlags(flagByte byte) error {
 	b := pg.bt
 	switch flagByte {
@@ -232,9 +220,11 @@ func (pg *memPage) decodeFlags(flagByte byte) error {
 	case ptfZeroData | ptfLeaf:
 		pg.leaf, pg.childPtrSize = true, 0
 		pg.intKeyLeaf, pg.intKey = false, false
+		pg.maxLocal, pg.minLocal = b.maxLocal, b.minLocal
 	case ptfZeroData:
 		pg.leaf, pg.childPtrSize = false, 4
 		pg.intKeyLeaf, pg.intKey = false, false
+		pg.maxLocal, pg.minLocal = b.maxLocal, b.minLocal
 	default:
 		return corruptf("page %d has type %#x", pg.pgno, flagByte)
 	}
@@ -292,10 +282,11 @@ func at(c []byte, i int) byte {
 	return 0
 }
 
-// cellSize is xCellSize: cellSizePtrTableLeaf on a leaf (74267),
-// cellSizePtrNoPayload on an interior page (74246).
+// cellSize is xCellSize: cellSizePtrTableLeaf on a table leaf (74267),
+// cellSizePtrNoPayload on an interior table page (74246), and
+// cellSizePtrIdxLeaf and cellSizePtr on the pages of an index.
 func (pg *memPage) cellSize(c []byte) int {
-	if !pg.intKeyLeaf {
+	if pg.intKey && !pg.leaf {
 		i := 4
 		for {
 			v := at(c, i)
@@ -306,30 +297,32 @@ func (pg *memPage) cellSize(c []byte) int {
 		}
 		return i
 	}
-	i := 0
-	nSize := uint32(at(c, 0))
+	i := pg.childPtrSize
+	nSize := uint32(at(c, i))
 	if nSize >= 0x80 {
 		nSize &= 0x7f
-		for {
+		for end := i + 8; ; {
 			i++
 			nSize = nSize<<7 | uint32(at(c, i)&0x7f)
-			if !(at(c, i) >= 0x80 && i < 8) {
+			if !(at(c, i) >= 0x80 && i < end) {
 				break
 			}
 		}
 	}
 	i++
-	// The rowid: up to 8 bytes with the high bit set, then one more.
-	k := 0
-	for ; k < 8; k++ {
-		v := at(c, i)
-		i++
-		if v&0x80 == 0 {
-			break
+	if pg.intKey {
+		// The rowid: up to 8 bytes with the high bit set, then one more.
+		k := 0
+		for ; k < 8; k++ {
+			v := at(c, i)
+			i++
+			if v&0x80 == 0 {
+				break
+			}
 		}
-	}
-	if k == 8 {
-		i++
+		if k == 8 {
+			i++
+		}
 	}
 	if nSize <= uint32(pg.maxLocal) {
 		nSize += uint32(i)
@@ -347,7 +340,8 @@ func (pg *memPage) cellSize(c []byte) int {
 	return int(uint16(nSize))
 }
 
-// cellInfo is the part of CellInfo the insert uses.
+// cellInfo is CellInfo. nKey is the rowid, or 0 for an index cell, whose
+// key is its payload.
 type cellInfo struct {
 	nKey     int64
 	nPayload uint32
@@ -356,29 +350,35 @@ type cellInfo struct {
 	payload  int // offset of the payload in the cell (pPayload)
 }
 
-// parseCell is btreeParseCellPtr, for a table leaf cell.
+// parseCell is btreeParseCellPtr for a table leaf cell, and
+// btreeParseCellPtrIndex for an index cell. The cells of interior table
+// pages have no payload and are not parsed.
 func (pg *memPage) parseCell(c []byte) cellInfo {
-	i := 0
-	nPayload := uint64(at(c, 0))
+	i := pg.childPtrSize
+	nPayload := uint64(at(c, i))
 	if nPayload >= 0x80 {
 		nPayload &= 0x7f
-		for {
+		for end := i + 8; ; {
 			i++
 			nPayload = nPayload<<7 | uint64(at(c, i)&0x7f)
-			if !(at(c, i) >= 0x80 && i < 8) {
+			if !(at(c, i) >= 0x80 && i < end) {
 				break
 			}
 		}
 		nPayload &= 0xffffffff
 	}
 	i++
-	var key [9]byte
-	for k := range key {
-		key[k] = at(c, i+k)
+	info := cellInfo{nPayload: uint32(nPayload)}
+	if pg.intKey {
+		var key [9]byte
+		for k := range key {
+			key[k] = at(c, i+k)
+		}
+		nKey, n := record.Varint(key[:])
+		i += n
+		info.nKey = int64(nKey)
 	}
-	nKey, n := record.Varint(key[:])
-	i += n
-	info := cellInfo{nKey: int64(nKey), nPayload: uint32(nPayload), payload: i}
+	info.payload = i
 	if nPayload <= uint64(pg.maxLocal) {
 		info.nLocal = int(nPayload)
 		info.nSize = int(nPayload) + i
@@ -923,13 +923,16 @@ func (b *bt) freePage(pg *memPage, iPage uint32) error {
 	return nil
 }
 
-// fillInCell is fillInCell (79833) for a table leaf: it builds the cell
-// for (rowid, payload), writing what does not fit in the cell to overflow
-// pages.
+// fillInCell is fillInCell (79833): it builds the cell for (rowid,
+// payload), or for the index key payload, writing what does not fit in the
+// cell to overflow pages. The child pointer of a cell of an interior page
+// is left for the caller.
 func (b *bt) fillInCell(pg *memPage, rowid int64, payload []byte) ([]byte, error) {
 	nPayload := len(payload)
-	cell := record.AppendVarint(nil, uint64(nPayload))
-	cell = record.AppendVarint(cell, uint64(rowid))
+	cell := record.AppendVarint(make([]byte, pg.childPtrSize), uint64(nPayload))
+	if pg.intKey {
+		cell = record.AppendVarint(cell, uint64(rowid))
+	}
 	nHeader := len(cell)
 	if nPayload <= pg.maxLocal {
 		cell = append(cell, payload...)
@@ -1051,6 +1054,15 @@ func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 			loc = -1
 		}
 	}
+	return c.put(b, rowid, payload, loc, fl.SavePosition)
+}
+
+// put is the rest of sqlite3BtreeInsert, once the cursor is where the row
+// goes: it replaces the cell under the cursor when loc is 0, and otherwise
+// adds one. A table cursor is on the cell after the new one. An index
+// cursor is on the cell it was last compared with, which is before the new
+// one when loc is negative.
+func (c *Cursor) put(b *bt, rowid int64, payload []byte, loc int, savePosition bool) error {
 	// The cursor's path, which it holds while the row goes in and through
 	// balance.
 	pages, idxs, err := b.path(c)
@@ -1079,6 +1091,9 @@ func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 			return err
 		}
 		oldCell := pg.findCell(idx)
+		if !pg.leaf {
+			copy(cell[:4], pg.data[oldCell:])
+		}
 		info, err := b.clearCell(pg, oldCell)
 		if err != nil {
 			return err
@@ -1097,6 +1112,9 @@ func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 		}
 	} else {
 		c.validNKey, c.validOvfl = false, false
+		if c.index && loc < 0 && pg.nCell > 0 {
+			idx++
+		}
 	}
 	if err := pg.insertCell(idx, cell, 0); err != nil {
 		return err
@@ -1120,7 +1138,7 @@ func (c *Cursor) Insert(rowid int64, payload []byte, fl InsertFlags) error {
 	}
 	// CURSOR_INVALID; with BTREE_SAVEPOSITION, CURSOR_REQUIRESEEK.
 	c.eof = true
-	if fl.SavePosition {
+	if savePosition {
 		c.releaseAll()
 		c.requireSeek = true
 		c.savedKey = rowid
