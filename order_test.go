@@ -335,11 +335,8 @@ func TestOrderByErrors(t *testing.T) {
 		"SELECT id FROM v WHERE i IS NULL AND t = 'a' ORDER BY t, i, r",
 		"SELECT * FROM ix ORDER BY b",
 		"SELECT * FROM ix ORDER BY b DESC LIMIT 1",
-		"SELECT a FROM ix ORDER BY b COLLATE nocase",
 		"SELECT a FROM ix ORDER BY a",
 		"SELECT a FROM ix ORDER BY c, b",
-		"SELECT a FROM ix ORDER BY a + 1, b",
-		"SELECT b FROM ix WHERE a > 0 ORDER BY a",
 		"SELECT id FROM v WHERE (i = 3 OR i = 3) ORDER BY i, t",
 		"SELECT t FROM v ORDER BY abs(t)",
 		"SELECT t FROM v LIMIT abs(1)",
@@ -353,10 +350,12 @@ func TestOrderByErrors(t *testing.T) {
 			t.Errorf("%s: err = %v, want unsupported", q, err)
 		}
 	}
-	// A table whose indexes do not hold the ORDER BY column is read as
-	// sqlite3 reads it.
+	// Tables whose indexes sqlite3 does not use are read as it reads them.
 	diffQueries(t, db, []string{
 		"SELECT a, b FROM ix ORDER BY rowid DESC",
+		"SELECT b FROM ix WHERE a > 0 ORDER BY a",
+		"SELECT a FROM ix ORDER BY a + 1, b",
+		"SELECT a FROM ix ORDER BY b COLLATE nocase",
 		"SELECT a, b FROM ix WHERE rowid > 1 ORDER BY rowid DESC",
 	})
 }

@@ -26,8 +26,12 @@ type compiler struct {
 	// setStatement).
 	multiWrite bool
 	tab        *schema.Table // the FROM table, or nil
-	tabName    string        // the name that qualifies its columns (alias or name)
-	analyzed   bool          // the database has ANALYZE statistics
+	// colsRead are the columns of tab the names resolved so far read, the
+	// rowid aside (colUsed), and query the SELECT being coded, or nil.
+	colsRead map[int]bool
+	query    *query
+	tabName  string // the name that qualifies its columns (alias or name)
+	analyzed bool   // the database has ANALYZE statistics
 
 	ops           []vdbe.Op
 	nMem          int
@@ -127,6 +131,18 @@ type query struct {
 	isAgg bool
 }
 
+// eachExpr calls f for each expression of the query.
+func (q *query) eachExpr(f func(e *parse.Expr)) {
+	for _, rc := range q.cols {
+		f(rc.Expr)
+	}
+	f(q.where)
+	f(q.having)
+	for _, t := range slices.Concat(q.terms, q.group) {
+		f(t.e)
+	}
+}
+
 // resolveSelect is the name resolution of a SELECT (sqlite3SelectPrep
 // without the type information): the FROM table, the result columns with
 // * expanded, LIMIT, HAVING, WHERE, ORDER BY and GROUP BY. A FROM table
@@ -179,6 +195,8 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, e
 	if c.tab != nil {
 		c.nTab = 1 // sqlite3SrcListAssignCursors
 	}
+
+	c.colsRead = nil
 
 	// Name resolution (resolveSelectStep): LIMIT and OFFSET, the result
 	// columns, HAVING and WHERE, which may refer to their aliases, then
@@ -257,6 +275,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		names = append(names, c.columnName(rc))
 	}
 	nColUsed := colUsed(q)
+	c.query = q
 	if q.where != nil && q.where.Op == parse.OpAnd {
 		c.propagateConstants(q.where)
 	}
@@ -500,15 +519,22 @@ func colUsed(q *query) int {
 	return n
 }
 
-// checkIndexes refuses a query for which sqlite3 might use an index of the
-// table: one that holds every column the query reads (a covering index
-// scan, which also changes the row order), or one whose first column the
-// WHERE clause mentions, or after ANALYZE any of whose columns it mentions
-// (a skip-scan over the columns before it). Index plans come with the index feature; until
-// then, refusing whenever an index could be chosen keeps every accepted
-// query on the table-scan plan sqlite3 also uses.
+// checkIndexes refuses a query on a table with an index on expressions or a
+// partial one, and with statistics, whose costs plan does not know, one for
+// which sqlite3 might use an index: one that holds every column the query
+// reads (a covering index scan), one with a column the WHERE clause mentions
+// (maybe a skip-scan over the columns before it), or one with a column that
+// orders the rows.
 func (c *compiler) checkIndexes(q *query, distinct bool) error {
 	if c.tab == nil || len(c.tab.Indexes) == 0 {
+		return nil
+	}
+	for _, ix := range c.tab.Indexes {
+		if ix.Opaque {
+			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or a partial index", c.tab.Name)
+		}
+	}
+	if !c.analyzed {
 		return nil
 	}
 	used := map[string]bool{}
@@ -525,10 +551,9 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 				whereCols[n] = true
 			}
 		}
-		if e.Op == parse.OpColumn && e.ColIdx < 0 && inWhere && c.analyzed && c.tab.RowidAlias >= 0 {
+		if e.Op == parse.OpColumn && e.ColIdx < 0 && inWhere && c.tab.RowidAlias >= 0 {
 			// The rowid is the INTEGER PRIMARY KEY column, which an index
-			// may name. Without statistics sqlite3 prefers the rowid plan
-			// to such an index; with them it may not.
+			// may name.
 			whereCols[parse.FoldName(c.tab.Columns[c.tab.RowidAlias].Name)] = true
 		}
 		walk(e.Left, inWhere)
@@ -577,9 +602,6 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 		}
 	}
 	for _, ix := range c.tab.Indexes {
-		if ix.Opaque {
-			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or a partial index", c.tab.Name)
-		}
 		in := map[string]bool{}
 		for _, n := range ix.Columns {
 			in[parse.FoldName(n)] = true
@@ -590,12 +612,8 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 				covering = false
 			}
 		}
-		cols := ix.Columns
-		if len(cols) > 0 && !c.analyzed {
-			cols = cols[:1]
-		}
 		mentioned := false
-		for _, n := range cols {
+		for _, n := range ix.Columns {
 			mentioned = mentioned || whereCols[parse.FoldName(n)]
 		}
 		ordered := false

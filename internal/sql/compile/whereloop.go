@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"fmt"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
@@ -236,12 +235,6 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 	for k := range orWc.terms {
 		ot := &orWc.terms[k]
 		if !ot.leftCol && ot.andWc == nil {
-			continue
-		}
-		if ot.e == nil {
-			// A virtual term without an expression (x>NULL of x IS NOT
-			// NULL) never offers a rowid constraint.
-			c.setUnsupported(fmt.Errorf("unsupported: an OR branch without an expression"))
 			continue
 		}
 		e := ot.e.Copy()

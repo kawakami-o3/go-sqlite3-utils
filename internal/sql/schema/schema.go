@@ -95,6 +95,38 @@ type Column struct {
 	DefaultUnusable bool
 }
 
+// SizeEst is szEst: the estimated size of a value of the column, in units of
+// an integer's (sqlite3AffinityType).
+func (c Column) SizeEst() int {
+	if c.Affinity != Text && c.Affinity != Blob || c.Type == "" {
+		return 1
+	}
+	// The digits after the last CHAR, or after a BLOB( that decides the
+	// affinity.
+	typ, digits, sized := parse.UpperName(c.Type), "", false
+	for i := range typ {
+		switch rest := typ[i:]; {
+		case strings.HasPrefix(rest, "CHAR"):
+			digits, sized = rest[4:], true
+		case strings.HasPrefix(rest, "BLOB(") && c.Affinity == Blob:
+			digits, sized = rest[4:], true
+		}
+	}
+	if !sized {
+		return 16/4 + 1
+	}
+	v := 0
+	if i := strings.IndexAny(digits, "0123456789"); i >= 0 {
+		digits = digits[i:]
+		n := len(digits) - len(strings.TrimLeft(digits, "0123456789"))
+		// sqlite3GetInt32: 0 for a number out of range.
+		if x, err := strconv.ParseInt(digits[:n], 10, 32); err == nil {
+			v = int(x)
+		}
+	}
+	return min(v/4+1, 255)
+}
+
 // Table is a table definition.
 type Table struct {
 	Name    string
@@ -134,6 +166,7 @@ type Table struct {
 
 // Index is an index on a table.
 type Index struct {
+	Name    string
 	Columns []string // indexed columns, in order
 	// Opaque is set for one on expressions, partial, or whose definition
 	// was not read. The fields below do not describe it.
@@ -152,6 +185,9 @@ type Index struct {
 	// UniqNotNull is set when Cols alone identify an entry: the index is
 	// unique and no column can be NULL.
 	UniqNotNull bool
+	// Covering is isCovering: a CREATE INDEX on every column of the table,
+	// the rowid's aside.
+	Covering bool
 }
 
 // addIndex puts x at the head of the list of the table's indexes.
@@ -411,7 +447,7 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 				fail("invalid rootpage")
 				continue
 			}
-			on.addIndex(newIndex(on, ci, root, head.Unique, format4))
+			on.addIndex(newIndex(on, head.Name, ci, root, head.Unique, format4))
 		case "trigger":
 			ct, err := parse.ParseCreateTrigger(*sql)
 			if err != nil {
@@ -616,8 +652,8 @@ func lower(b byte) byte {
 }
 
 // newIndex is the index on t of a CREATE INDEX (sqlite3CreateIndex).
-func newIndex(t *Table, ci *parse.CreateIndex, root uint32, unique, format4 bool) *Index {
-	x := &Index{Columns: ci.Columns, Opaque: ci.Opaque, Root: root, Unique: unique, UniqNotNull: unique}
+func newIndex(t *Table, name string, ci *parse.CreateIndex, root uint32, unique, format4 bool) *Index {
+	x := &Index{Name: name, Columns: ci.Columns, Opaque: ci.Opaque, Root: root, Unique: unique, UniqNotNull: unique}
 	if x.Opaque || t.Columns == nil {
 		x.Opaque = true
 		return x
@@ -635,6 +671,10 @@ func newIndex(t *Table, ci *parse.CreateIndex, root uint32, unique, format4 bool
 		if c != t.RowidAlias && !t.Columns[c].NotNull {
 			x.UniqNotNull = false
 		}
+	}
+	x.Covering = true
+	for i := range t.Columns {
+		x.Covering = x.Covering && (i == t.RowidAlias || slices.Contains(x.Cols, i))
 	}
 	return x
 }
@@ -678,7 +718,7 @@ func tableFromRow(name string, root uint32, ct *parse.CreateTable, err error, fo
 	// The automatic indexes of UNIQUE and of a PRIMARY KEY that is not the
 	// rowid.
 	for i, ax := range ct.Indexes {
-		x := &Index{Cols: ax.Cols, Colls: ax.Colls, Desc: ax.Desc, Unique: true, PrimaryKey: i+1 == ct.PKIndex,
+		x := &Index{Name: "sqlite_autoindex_" + t.Name + "_" + strconv.Itoa(i+1), Cols: ax.Cols, Colls: ax.Colls, Desc: ax.Desc, Unique: true, PrimaryKey: i+1 == ct.PKIndex,
 			replace: ax.OnError == "REPLACE", UniqNotNull: ax.UniqNotNull}
 		if !format4 {
 			x.Desc = make([]bool, len(ax.Desc))

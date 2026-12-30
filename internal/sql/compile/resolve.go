@@ -98,6 +98,10 @@ func (c *compiler) bindColumn(e *parse.Expr, i int) {
 		e.Coll = ""
 		return
 	}
+	if c.colsRead == nil {
+		c.colsRead = map[int]bool{}
+	}
+	c.colsRead[i] = true
 	col := c.tab.Columns[i]
 	e.Aff = colAffinity(col.Affinity)
 	e.Coll = col.Collate

@@ -391,19 +391,22 @@ func TestAggregateErrors(t *testing.T) {
 		"SELECT json_group_array(k), count(*) FROM dd GROUP BY s",
 		"SELECT count(*), abs(k) FROM dd GROUP BY s HAVING 0",
 		"SELECT max(k, 1), count(*) FROM dd",
-		// Plans that may use an index.
+		// Plans that use an index.
 		"SELECT count(*) FROM ix",
 		"SELECT max(b) FROM ix",
-		"SELECT count(DISTINCT b), a FROM ix WHERE rowid > 0",
 		"SELECT a FROM ix GROUP BY b",
-		"SELECT a FROM ix GROUP BY a HAVING b > 1",
-		"SELECT a, max(c) FROM ix GROUP BY a ORDER BY sum(b)",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {
 			t.Errorf("%s: err = %v, want unsupported", q, err)
 		}
 	}
+	// sqlite3 scans the table for these.
+	diffQueries(t, db, []string{
+		"SELECT count(DISTINCT b), a FROM ix WHERE rowid > 0",
+		"SELECT a FROM ix GROUP BY a HAVING b > 1",
+		"SELECT a, max(c) FROM ix GROUP BY a ORDER BY sum(b)",
+	})
 }
 
 // TestInsertSelectAggregate writes rows from queries with aggregates and

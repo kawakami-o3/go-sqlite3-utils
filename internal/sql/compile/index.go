@@ -15,57 +15,38 @@ import (
 // plus 1 + i.
 
 // writeIndexes tells whether a statement (as "UPDATE of") can keep the
-// indexes of t in step: not those on expressions and partial ones, nor when
-// sqlite3 could use an index to find the rows of its WHERE. That takes a
-// constraint on the first column of the index, or with statistics on any
-// (a skip-scan): the write loops never scan a whole index
-// (WHERE_ONEPASS_DESIRED in whereLoopAddBtree).
-//
-// The rowid, when it is a column, is one an index may have too. sqlite3
-// prefers the table for a rowid, except for a range when the index holds
-// every column of the WHERE: it takes the index for a covering one, not
-// counting the columns the statement goes on to read or write.
+// indexes of t in step: not those on expressions and partial ones. With
+// statistics, whose costs plan does not know, it is refused too when sqlite3
+// could use an index to find the rows of its WHERE, one with a column that
+// the WHERE mentions (maybe a skip-scan).
 func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string) error {
-	mentioned, rowidRange := map[int]bool{}, false
-	var walk func(e *parse.Expr, equal bool)
-	walk = func(e *parse.Expr, equal bool) {
+	mentioned := map[int]bool{}
+	var walk func(e *parse.Expr)
+	walk = func(e *parse.Expr) {
 		if e == nil {
 			return
 		}
 		if e.Op == parse.OpColumn {
 			if e.ColIdx >= 0 {
 				mentioned[e.ColIdx] = true
-			} else if c.analyzed {
+			} else {
 				mentioned[t.RowidAlias] = true
-			} else if !equal {
-				rowidRange = true
 			}
 		}
-		equal = e.Op == parse.OpEq || e.Op == parse.OpIs || e.Op == parse.OpIn
-		walk(e.Left, equal)
-		walk(e.Right, equal)
+		walk(e.Left)
+		walk(e.Right)
 		for _, x := range e.List {
-			walk(x, equal)
+			walk(x)
 		}
 	}
-	walk(where, false)
+	if c.analyzed {
+		walk(where)
+	}
 	for _, ix := range t.Indexes {
 		if ix.Opaque {
 			return fmt.Errorf("unsupported: %s a table with an index on expressions or a partial index", verb)
 		}
-		cols := ix.Cols
-		if !c.analyzed {
-			cols = cols[:1]
-		}
-		use := slices.ContainsFunc(cols, func(i int) bool { return mentioned[i] })
-		if rowidRange && cols[0] == t.RowidAlias {
-			covering := true
-			for i := range mentioned {
-				covering = covering && slices.Contains(ix.Cols, i)
-			}
-			use = use || covering
-		}
-		if use {
+		if slices.ContainsFunc(ix.Cols, func(i int) bool { return mentioned[i] }) {
 			return fmt.Errorf("unsupported: %s table %s that could use one of its indexes", verb, t.Name)
 		}
 	}
