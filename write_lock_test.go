@@ -158,16 +158,12 @@ func TestWriteLockedStmt(t *testing.T) {
 	st.Reset()
 	s.must("BEGIN IMMEDIATE;")
 	st.Step()
-	// It counts as a write that runs.
-	if err := conn.Exec(lockWrite); !strings.HasPrefix(errString(err), "unsupported: writing while ") {
-		t.Errorf("another write: %v", err)
-	}
 	if err := st.Reset(); errString(err) != "database is locked" {
 		t.Errorf("Reset: %v", err)
 	}
 	s.must("COMMIT;")
 	if err := conn.Exec(lockWrite); err != nil {
-		t.Errorf("another write after Reset: %v", err)
+		t.Errorf("a write after Reset: %v", err)
 	}
 }
 

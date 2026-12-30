@@ -45,9 +45,12 @@ type Pager struct {
 	// The write transaction: whether one is open, and the page count to go
 	// back to on rollback.
 	writing bool
-	// savepoint is whether a statement's savepoint is open (nSavepoint>0).
-	savepoint bool
-	saved     uint32
+	saved   uint32
+	// The savepoints open, the oldest first, and what they need to go back
+	// (savepoint.go). noSpill is SPILLFLAG_ROLLBACK.
+	savepoints []*savepoint
+	sub        subJournal
+	noSpill    bool
 	// hasContent is the pages freed in the transaction
 	// (btreeSetHasContent).
 	hasContent map[uint32]bool

@@ -7,7 +7,6 @@ package vdbe
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
@@ -125,6 +124,8 @@ const (
 	OpCount
 	OpCompare
 	OpJump
+	OpAutoCommit
+	OpSavepoint
 )
 
 var opNames = [...]string{
@@ -235,6 +236,8 @@ var opNames = [...]string{
 	OpCount:         "Count",
 	OpCompare:       "Compare",
 	OpJump:          "Jump",
+	OpAutoCommit:    "AutoCommit",
+	OpSavepoint:     "Savepoint",
 }
 
 func (o Opcode) String() string {
@@ -361,21 +364,13 @@ type VM struct {
 	// whose schema format is below 4 (minWriteFileFormat).
 	format4 bool
 
-	// ParseSchema, if set, reloads the schema for OP_ParseSchema.
-	ParseSchema func() error
+	db *Conn
+	h  halting
+	// schemaGen is Conn.SchemaGen when the program was compiled.
+	schemaGen int
 	// Others, if set, returns the other statements running on the
 	// connection; otherwise there are none.
 	Others func() Running
-	// Peers, if set, are the cursors of every statement running on the
-	// connection (btree.Peers); otherwise the program's own.
-	Peers btree.Peers
-}
-
-// Running is what sqlite3 knows of the statements running on a connection
-// besides one: whether there is any (db->nVdbeActive), one that opened a
-// transaction (db->nVdbeRead), and one that may write (db->nVdbeWrite).
-type Running struct {
-	Any, Reader, Writer bool
 }
 
 func (vm *VM) others() Running {
@@ -385,29 +380,17 @@ func (vm *VM) others() Running {
 	return vm.Others()
 }
 
-// endsTransaction is whether the transaction ends as the program halts
-// (sqlite3VdbeHalt with db->autoCommit): not if another statement may
-// write, and a program that opened none leaves it alone.
-func (vm *VM) endsTransaction() bool {
-	return vm.prog.Reader && !vm.others().Writer
-}
-
-// peers is what the program's writes check and save: Peers, or the VM.
-func (vm *VM) peers() btree.Peers {
-	if vm.Peers != nil {
-		return vm.Peers
-	}
-	return vm
-}
-
-// New prepares prog to run against the database behind p.
-func New(prog *Program, p *pager.Pager) *VM {
+// New prepares prog, just compiled, to run on the connection db.
+func New(prog *Program, db *Conn) *VM {
 	return &VM{
-		prog:    prog,
-		pager:   p,
-		regs:    make([]record.Value, prog.NumRegs+1),
-		cursors: make([]*cursor, prog.NumCursors),
-		format4: true,
+		db:        db,
+		h:         halting{reader: prog.Reader, readOnly: prog.ReadOnly, stmtJournal: prog.UsesStmtJournal},
+		schemaGen: db.SchemaGen,
+		prog:      prog,
+		pager:     db.Pager,
+		regs:      make([]record.Value, prog.NumRegs+1),
+		cursors:   make([]*cursor, prog.NumCursors),
+		format4:   true,
 	}
 }
 
@@ -445,57 +428,37 @@ func (vm *VM) closeCursors() {
 func (vm *VM) Row() []record.Value { return vm.result }
 
 // Step runs until the next result row (true) or the end of the program
-// (false). An error ends the program and discards its changes, but for
-// ErrSchema while other statements are running: sqlite3 then leaves the
-// write transaction it began open, for the statement compiled again. If
-// that fails, the transaction ends when a statement next halts.
+// (false). An error ends the program, and undoes what sqlite3 undoes: the
+// statement's changes, or the whole transaction (Conn.halt).
 //
-// ErrBusy from the start of a transaction does not end the program: the
-// next Step tries again (Waiting).
+// ErrBusy from the start of a transaction, or from its commit by COMMIT, does
+// not end the program: the next Step tries again (Waiting).
 func (vm *VM) Step() (bool, error) {
 	vm.waiting = false
 	row, err := vm.step()
-	if vm.waiting {
-		return false, err
+	if err == nil || vm.waiting || vm.done {
+		return row, err
 	}
-	if err != nil {
-		vm.done = true
-		vm.closeCursors()
-		if !vm.endsTransaction() || errors.Is(err, ErrSchema) && vm.others().Any {
-			return row, err
-		}
-		// Where this package stops and sqlite3 goes on, the file is left
-		// as it was; sqlite3's own rollback may leave pages changed.
-		abandon := strings.HasPrefix(err.Error(), "unsupported:")
-		// sqlite3BtreeRollback with SQLITE_OK saves every cursor, which
-		// then seeks its row again in the content rolled back to.
-		if vm.pager.InWrite() {
-			if serr := btree.SaveAll(vm.peers(), 0, nil); serr != nil && !vm.pager.Failed() {
-				err = errors.Join(err, serr)
-			}
-		}
-		if abandon {
-			if uerr := vm.pager.Abandon(); uerr != nil {
-				err = errors.Join(err, uerr)
-			}
-		} else {
-			// If it fails, the statement's own error is the one to report,
-			// and the pager keeps the journal for the next transaction.
-			_ = vm.pager.Rollback()
-		}
-	}
-	return row, err
+	vm.closeCursors()
+	vm.done = true
+	vm.h.others = vm.others()
+	herr, _ := vm.db.halt(&vm.h, err)
+	vm.db.found(err)
+	return false, herr
 }
 
 // Close ends the program. sqlite3 commits when it halts a statement reset
 // partway; only a read can stop partway here, as no write returns rows, so
-// that commits at most a transaction another statement left open (Step).
+// that commits at most what another statement left open (Conn.halt).
 func (vm *VM) Close() {
 	vm.closeCursors()
-	if !vm.done && vm.pc > 0 && vm.endsTransaction() {
-		if vm.waiting || vm.pager.Commit() != nil {
-			_ = vm.pager.Rollback()
+	if !vm.done && vm.pc > 0 {
+		var err error
+		if vm.waiting {
+			err = pager.ErrBusy
 		}
+		vm.h.others = vm.others()
+		_, _ = vm.db.halt(&vm.h, err)
 	}
 	vm.waiting = false
 	vm.done = true
@@ -507,16 +470,9 @@ func (vm *VM) Close() {
 // as New made them.
 func (vm *VM) Reset() {
 	vm.Close()
-	*vm = VM{
-		prog:        vm.prog,
-		pager:       vm.pager,
-		regs:        make([]record.Value, vm.prog.NumRegs+1),
-		cursors:     make([]*cursor, vm.prog.NumCursors),
-		format4:     true,
-		ParseSchema: vm.ParseSchema,
-		Others:      vm.Others,
-		Peers:       vm.Peers,
-	}
+	others, gen := vm.Others, vm.schemaGen
+	*vm = *New(vm.prog, vm.db)
+	vm.Others, vm.schemaGen = others, gen
 }
 
 // Waiting reports whether the last Step found the file locked as it began
@@ -548,46 +504,53 @@ func (vm *VM) step() (bool, error) {
 			if op.P1 != 0 {
 				return false, haltError(op)
 			}
-			vm.done = true
-			vm.closeCursors()
-			if !vm.endsTransaction() {
-				return false, nil
+			err, _ := vm.haltInside()
+			return false, err
+		case OpAutoCommit:
+			return false, vm.autoCommit(op)
+		case OpSavepoint:
+			if err := vm.savepoint(op); err != nil || vm.done {
+				return false, err
 			}
-			return false, vm.pager.Commit()
 		case OpTransaction:
 			// sqlite3BtreeBeginTrans: lockBtree takes the shared lock and
-			// page 1.
+			// page 1. P1 1 is the temp database, which nothing uses yet.
+			if op.P1 == 1 {
+				break
+			}
+			if op.P2 != 0 && vm.db.corrupt {
+				return false, btree.ErrCorrupt
+			}
 			reading := vm.pager.InRead()
 			if err := vm.pager.BeginRead(); err != nil {
 				return false, vm.wait(err)
 			}
 			if op.P2 != 0 {
-				others := vm.others()
-				if others.Writer {
-					// Only an EXPLAIN of a write, or a write waiting for a
-					// lock: a write returns no rows, so it never stops
-					// partway. sqlite3 would leave this one uncommitted
-					// until the other ends, and undo it if that fails.
-					return false, errors.New("unsupported: writing while an EXPLAIN of a write, or a write that found the file locked, is running on the connection")
-				}
-				if err := vm.pager.BeginWrite(); err != nil {
-					if !reading && errors.Is(err, pager.ErrBusy) {
+				if err := vm.pager.BeginWrite(op.P2 > 1); err != nil {
+					if !reading {
 						vm.pager.EndRead() // unlockBtreeIfUnused
 					}
 					return false, vm.wait(err)
 				}
-				if vm.prog.UsesStmtJournal && others.Reader {
-					vm.pager.OpenSavepoint()
+				vm.h.wrote = true
+				vm.pager.OpenSavepoint(vm.db.nSavepoint())
+				if vm.prog.UsesStmtJournal && (vm.db.inTx || vm.others().Reader) {
+					if vm.h.iStatement == 0 {
+						vm.db.nStatement++
+						vm.h.iStatement = vm.db.nSavepoint() + vm.db.nStatement
+					}
+					vm.pager.OpenSavepoint(vm.h.iStatement)
 				}
 			}
-			// P5: check the schema cookie against P3, the one the
-			// program was compiled with (SQLITE_SCHEMA).
+			// P5: check the schema cookie against P3, and the schema's
+			// generation, against those the program was compiled with
+			// (SQLITE_SCHEMA).
 			if op.P5 != 0 {
 				cookie, err := vm.pager.SchemaCookie()
 				if err != nil {
 					return false, err
 				}
-				if int(cookie) != op.P3 {
+				if int(cookie) != op.P3 || vm.db.SchemaGen != vm.schemaGen {
 					return false, ErrSchema
 				}
 			}

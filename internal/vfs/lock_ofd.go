@@ -12,6 +12,21 @@ import (
 // NoFollow is the flag of Open for a file that must not be a symbolic link.
 const NoFollow = syscall.O_NOFOLLOW
 
+// tempDir is unixTempFileDir: the first directory there is that can be
+// written.
+func tempDir() (string, error) {
+	for _, dir := range []string{os.Getenv("SQLITE_TMPDIR"), os.Getenv("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", "."} {
+		if dir == "" {
+			continue
+		}
+		const writeAndSearch = 3
+		if st, err := os.Stat(dir); err == nil && st.IsDir() && syscall.Access(dir, writeAndSearch) == nil {
+			return dir, nil
+		}
+	}
+	return "", ErrNoTempDir
+}
+
 func (f osFile) Lock(typ LockType, start, n int64) error {
 	t := [...]int16{syscall.F_UNLCK, syscall.F_RDLCK, syscall.F_WRLCK}[typ]
 	return f.fcntl(ofdSetLock, &syscall.Flock_t{Type: t, Whence: io.SeekStart, Start: start, Len: n})

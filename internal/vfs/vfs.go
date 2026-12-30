@@ -5,7 +5,9 @@ package vfs
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -18,6 +20,9 @@ type VFS interface {
 	// CreateJournal opens the journal of the database db for reading and
 	// writing, creating it with the permissions of db.
 	CreateJournal(name, db string) (File, error)
+	// CreateTemp opens a new file that goes away when it is closed or the
+	// program ends.
+	CreateTemp() (File, error)
 	Remove(name string) error
 	// Exists is unixAccess with SQLITE_ACCESS_EXISTS: an empty file does
 	// not count.
@@ -60,6 +65,10 @@ type File interface {
 // ErrNoLocks is returned by Lock where the system lacks open file
 // description locks.
 var ErrNoLocks = errors.New("no open file description locks")
+
+// ErrNoTempDir is returned by CreateTemp when no directory for temporary
+// files can be written.
+var ErrNoTempDir = errors.New("no directory for temporary files")
 
 // OS is the operating system's files.
 var OS VFS = osVFS{}
@@ -106,6 +115,22 @@ func (osVFS) CreateJournal(name, db string) (File, error) {
 // errCannotOpen is the error of CreateJournal for a file that is there but
 // cannot be opened.
 var errCannotOpen = errors.New("cannot open")
+
+// CreateTemp is unixOpen without a name (unixGetTempname): the file is
+// deleted as soon as it is open.
+func (osVFS) CreateTemp() (File, error) {
+	dir, err := tempDir()
+	if err != nil {
+		return nil, err
+	}
+	name := filepath.Join(dir, fmt.Sprintf("etilqs_%x", rand.Uint64()))
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL|NoFollow, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Remove(name)
+	return osFile{f}, nil
+}
 
 func (osVFS) Remove(name string) error { return os.Remove(name) }
 

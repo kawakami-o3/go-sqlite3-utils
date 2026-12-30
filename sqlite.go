@@ -35,9 +35,9 @@ type Conn struct {
 	// schema is nil until it can be read: the file was locked when the
 	// connection was opened, or a statement that changed it failed.
 	schema *schema.Schema
-	// schemaRead is whether the statement running read the schema it made
-	// (OP_ParseSchema).
-	schemaRead bool
+	// db is what the statements share: whether a transaction is open, and
+	// how it ends.
+	db *vdbe.Conn
 	// running is the statements running: added when a statement starts
 	// (sqlite3Step, READY to RUN) and removed when it halts
 	// (sqlite3VdbeHalt: it finished, failed, or was reset or closed while
@@ -64,29 +64,21 @@ func open(p *pager.Pager) (*Conn, error) {
 		p.Close()
 		return nil, err
 	}
-	return &Conn{pager: p, schema: s}, nil
+	c := &Conn{pager: p, schema: s}
+	c.db = &vdbe.Conn{Pager: p, Peers: c, ParseSchema: c.reloadSchema, ResetSchema: func() { c.schema = nil }}
+	return c, nil
 }
 
-// Close closes the database.
+// Close closes the database. A transaction still open is rolled back.
 func (c *Conn) Close() error { return c.pager.Close() }
 
-// halted removes s from the statements running. When it was the last that
-// reads, the read transaction ends (btreeEndTransaction with db->nVdbeRead
-// == 1): page 1 and the lock are given back. An EXPLAIN has no program to
-// end a transaction left open (vdbe.VM.Close), so it ends here.
+// halted removes s from the statements running. An EXPLAIN has no program
+// that halts, so what its end commits is committed here.
 func (c *Conn) halted(s *Stmt) {
-	if s.explain && s.reader && c.running[s] && !s.others().Writer {
-		if c.pager.Commit() != nil {
-			_ = c.pager.Rollback()
-		}
+	if s.explain && c.running[s] {
+		c.db.HaltExplain(s.prog, s.others())
 	}
 	delete(c.running, s)
-	for o := range c.running {
-		if o.reader {
-			return
-		}
-	}
-	c.pager.EndRead()
 }
 
 // Prepare compiles the first SQL statement in sql.
@@ -105,6 +97,14 @@ func (c *Conn) Prepare(sql string) (*Stmt, error) {
 // after it. The statement is nil when sql holds no statement before the
 // tail (only spaces, comments or a ";").
 func (c *Conn) PrepareTail(sql string) (*Stmt, string, error) {
+	if parse.IsTransaction(sql) {
+		st, tail, err := parse.ParseNext(sql, &schema.Schema{})
+		if err != nil {
+			return nil, tail, err
+		}
+		s := &Stmt{conn: c, sql: sql[:len(sql)-len(tail)]}
+		return s, tail, s.compile(st)
+	}
 	// As sqlite3 checks the schema cookie when it prepares: a schema
 	// another connection changed is read again first.
 	if err := c.checkSchema(); err != nil {
@@ -166,6 +166,8 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		prog, err = compile.Insert(x, c.schema)
 	case *parse.Delete:
 		prog, err = compile.Delete(x, c.schema)
+	case *parse.Transaction:
+		prog = compile.Transaction(x, c.pager.ReadOnly())
 	case *parse.Update:
 		prog, err = compile.Update(x, c.schema)
 	default:
@@ -180,17 +182,13 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return err
 	}
 	if explain {
+		s.prog = prog
 		s.explain, s.reader, s.writer = true, prog.Reader, !prog.ReadOnly
 		s.columns, s.list, s.pos, s.vm = vdbe.ExplainColumns, vdbe.Explain(prog), 0, nil
 		return nil
 	}
-	vm := vdbe.New(prog, c.pager)
-	vm.ParseSchema = func() error {
-		c.schemaRead = true
-		return c.reloadSchema()
-	}
+	vm := vdbe.New(prog, c.db)
 	vm.Others = s.others
-	vm.Peers = c
 	s.reader, s.writer = prog.Reader, !prog.ReadOnly
 	s.columns, s.vm = prog.Columns, vm
 	return nil
@@ -200,7 +198,12 @@ func (s *Stmt) compile(st parse.Stmt) error {
 // compiled again against the schema as it now is.
 func (s *Stmt) reprepare() error {
 	s.vm.Close()
-	if err := s.conn.reloadSchema(); err != nil {
+	c := s.conn
+	cookie, err := c.pager.SchemaCookie()
+	if err == nil && (c.schema == nil || cookie != c.schema.Cookie) {
+		err = c.reloadSchema()
+	}
+	if err != nil {
 		return err
 	}
 	st, _, err := parse.ParseNext(s.sql, s.conn.schema)
@@ -217,6 +220,7 @@ func (c *Conn) reloadSchema() error {
 		return err
 	}
 	c.schema = s
+	c.db.SchemaGen++
 	return nil
 }
 
@@ -269,6 +273,7 @@ type Stmt struct {
 	sql     string // the text of the statement, to compile it again
 	columns []string
 	vm      *vdbe.VM
+	prog    *vdbe.Program // of an EXPLAIN
 	// For EXPLAIN: the rows to return, and the next one.
 	list [][]Value
 	pos  int
@@ -286,7 +291,8 @@ type Stmt struct {
 //
 // A statement that finds the file locked as it begins fails with "database
 // is locked" but has not ended: it counts as running until it is stepped
-// again, which tries again, or reset or closed.
+// again, which tries again, or reset or closed. So does a COMMIT that finds
+// another connection reading the file: the transaction stays open.
 func (s *Stmt) Step() (bool, error) {
 	if s.conn == nil {
 		return false, nil // an empty statement
@@ -383,12 +389,6 @@ func (s *Stmt) step() (bool, error) {
 		}
 		ok, err = s.vm.Step()
 	}
-	if s.conn.schemaRead && err != nil {
-		// sqlite3ResetAllSchemasOfConnection: what was read is undone, and
-		// another program can give its own change the same cookie.
-		s.conn.schema = nil
-	}
-	s.conn.schemaRead = false
 	if ok {
 		s.cur = s.vm.Row()
 	} else {

@@ -14,3 +14,5 @@ func (osFile) TestLock(int64, int64) (bool, error) { return false, ErrNoLocks }
 func syncFile(f *os.File) error { return f.Sync() }
 
 func chownLike(*os.File, os.FileInfo) {}
+
+func tempDir() (string, error) { return os.TempDir(), nil }

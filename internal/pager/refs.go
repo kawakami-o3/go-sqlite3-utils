@@ -71,6 +71,9 @@ func (p *Pager) get(pgno uint32, noContent bool) ([]byte, error) {
 			p.inJournal[pgno] = true
 			p.noRecord[pgno] = true
 		}
+		if noContent && p.writing {
+			p.inSavepoints(pgno)
+		}
 		if isNew {
 			n := p.pageSize
 			if n == 0 {
@@ -169,6 +172,9 @@ func (p *Pager) CacheStats() CacheStats {
 // holds it (BeginRead). It fails with ErrBusy, and the page stays changed,
 // while another connection reads the file.
 func (p *Pager) stress(e *pgEntry) error {
+	if p.noSpill {
+		return nil
+	}
 	pc := p.pc
 	pc.stat.Spill++
 	if e.needSync || !p.dbmod {
@@ -177,12 +183,8 @@ func (p *Pager) stress(e *pgEntry) error {
 		}
 	}
 	if !e.dontWrite && e.pgno <= p.dbSize {
-		if p.noRecord[e.pgno] && p.lost[e.pgno] == nil {
-			d, err := p.FilePage(e.pgno)
-			if err != nil {
-				return p.fail(err)
-			}
-			p.lost[e.pgno] = d
+		if err := p.keepLost(e.pgno); err != nil {
+			return p.fail(err)
 		}
 		if err := p.writePage(e.pgno, e.data); err != nil {
 			return p.fail(err)
@@ -209,7 +211,7 @@ func (p *Pager) pagerWrite(pgno uint32) ([]byte, error) {
 		return nil, err
 	}
 	if e.writeable && pgno <= p.dbSize {
-		return e.data, nil
+		return e.data, p.subjournal(e)
 	}
 	if p.failed != nil {
 		return nil, p.failed
@@ -227,11 +229,15 @@ func (p *Pager) pagerWrite(pgno uint32) ([]byte, error) {
 				return nil, err
 			}
 			p.inJournal[pgno] = true
+			p.inSavepoints(pgno)
 		} else if !p.dbmod {
 			e.needSync = true
 		}
 	}
 	e.writeable = true
+	if err := p.subjournal(e); err != nil {
+		return nil, err
+	}
 	p.dbSize = max(p.dbSize, pgno)
 	return e.data, nil
 }

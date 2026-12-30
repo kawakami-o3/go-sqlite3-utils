@@ -259,6 +259,8 @@ func (p *parser) statement() (Stmt, error) {
 		return p.deleteStmt()
 	case t.Keyword("UPDATE"):
 		return p.updateStmt()
+	case isTransaction(t):
+		return p.transaction()
 	case t.Kind == EOF:
 		return nil, p.errorf("empty statement")
 	case t.Kind != Ident || keywords[UpperName(t.Text)] == 0:

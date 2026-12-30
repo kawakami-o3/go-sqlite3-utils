@@ -81,7 +81,7 @@ func (vm *VM) openCursor(op *Op) error {
 		root = int(vm.regs[op.P2].Int)
 	}
 	vm.setCursor(op.P1, nil)
-	vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.peers())}
+	vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.db.Peers)}
 	if op.Opcode == OpOpenWrite {
 		// minWriteFileFormat: the schema format as the cursor opens.
 		f, err := vm.meta(2)
@@ -214,6 +214,9 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			return true, err
 		}
 		binary.BigEndian.PutUint32(h[36+4*op.P2:], uint32(op.P3))
+		if op.P2 == 1 { // BTREE_SCHEMA_VERSION
+			vm.db.schemaChanged = true
+		}
 	case OpCreateBtree:
 		root, err := btree.CreateTable(vm.pager)
 		if err != nil {
@@ -223,8 +226,9 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 	case OpClose:
 		vm.setCursor(op.P1, nil)
 	case OpParseSchema:
-		if vm.ParseSchema != nil {
-			return true, vm.ParseSchema()
+		if err := vm.db.ParseSchema(); err != nil {
+			vm.db.resetSchema()
+			return true, err
 		}
 	case OpJournalMode:
 		vm.regs[op.P2] = textVal([]byte("delete"))
@@ -241,7 +245,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		return true, c.bt.Delete(op.P5&FlagSavePosition != 0)
 	case OpClear:
 		// OP_Clear (103423). P3 > 0 would count the rows deleted.
-		return true, btree.ClearTable(vm.pager, uint32(op.P1), vm.peers())
+		return true, btree.ClearTable(vm.pager, uint32(op.P1), vm.db.Peers)
 	case OpOpenEphemeral:
 		// OP_OpenEphemeral: an index when P4 is a KeyInfo, else a rowid
 		// table.

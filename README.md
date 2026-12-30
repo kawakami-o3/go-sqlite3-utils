@@ -11,6 +11,12 @@ opens a file it cannot write read-only. What is not implemented yet (views,
 indexes, `WITHOUT ROWID` tables, WAL databases, ...) returns an
 error starting with "unsupported:" and leaves the file unchanged.
 
+`BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
+that fails in a transaction is undone alone, but for the errors that end the
+whole transaction, such as an I/O error. A write that fails with
+"unsupported:" after it has changed something also ends the transaction, and
+undoes all of it.
+
 Another program can use the file at the same time, through `sqlite3` or this
 package: both take the same locks and keep the same rollback journal. A
 statement that finds the file in use fails with "database is locked" and

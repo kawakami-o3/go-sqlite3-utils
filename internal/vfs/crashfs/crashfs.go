@@ -34,6 +34,9 @@ const (
 // Op is an operation that changes the files or makes changes durable.
 type Op struct{ Kind, Name string }
 
+// Temp is the name of the temporary files.
+const Temp = "(temp)"
+
 // FS is a set of files. Its methods may be called from one goroutine at a
 // time but for those of the files.
 type FS struct {
@@ -196,6 +199,16 @@ func (f *FS) Open(name string, flag int) (vfs.File, error) {
 
 func (f *FS) CreateJournal(name, _ string) (vfs.File, error) {
 	return f.Open(name, os.O_RDWR|os.O_CREATE)
+}
+
+// CreateTemp returns a file that is in no directory, and so is lost when the
+// power fails. Its operations have the name Temp.
+func (f *FS) CreateTemp() (vfs.File, error) {
+	n := &inode{}
+	if err := f.do(Op{Create, Temp}, func() {}); err != nil {
+		return nil, err
+	}
+	return &file{f, Temp, n}, nil
 }
 
 func (f *FS) Remove(name string) error {
