@@ -86,14 +86,20 @@ const (
 	// FlagCommuted marks a comparison whose operands were swapped by WHERE
 	// analysis while their collations differ (sqlite3's EP_Commuted).
 	FlagCommuted
-	// FlagSoftCollate marks a COLLATE that flattening put around the
-	// expression of a subquery's column: it gives the collation, but is not
-	// an explicit COLLATE (sqlite3's TK_COLLATE without EP_Collate).
-	FlagSoftCollate
+	// FlagCollate marks a COLLATE and the operators put over it (sqlite3's
+	// EP_Collate). An operator does not get it when name resolution replaces
+	// an operand by the expression of an alias. A COLLATE without it is one
+	// that flattening put around the expression of a subquery's column: it
+	// gives the collation, but is not an explicit COLLATE.
+	FlagCollate
 	// FlagSubquery marks a subquery and the operators the parser put over it
 	// (sqlite3's EP_Subquery). An operator does not get it when name
 	// resolution or flattening replaces an operand by one with a subquery.
 	FlagSubquery
+
+	// FlagPropagate are the flags an operator takes from its operands
+	// (EP_Propagate).
+	FlagPropagate = FlagCollate | FlagSubquery
 )
 
 // Expr is an expression node.
@@ -332,7 +338,7 @@ func (p *parser) node(e *Expr, check bool) *Expr {
 		}
 		h = max(h, x.Height)
 		if e.Op != OpCollate {
-			e.Flags |= x.Flags & FlagSubquery
+			e.Flags |= x.Flags & FlagPropagate
 		}
 	}
 	if s, ok := e.Query.(*Select); ok {
@@ -409,7 +415,7 @@ func (p *parser) exprUntil(minPrec int, stopAnd bool) (*Expr, error) {
 				return nil, err
 			}
 			p.pos++
-			left = p.node(&Expr{Op: OpCollate, Text: n.Text, Left: left, Pos: left.Pos, End: n.End}, true)
+			left = p.node(&Expr{Op: OpCollate, Text: n.Text, Left: left, Flags: FlagCollate, Pos: left.Pos, End: n.End}, true)
 			continue
 		}
 		if precEq < minPrec {
@@ -1045,7 +1051,7 @@ func (p *parser) vector(pos int, first *Expr) (*Expr, error) {
 	}
 	p.pos++
 	// sqlite3 does not count the height of the elements.
-	return &Expr{Op: OpVector, List: list, Flags: flags & FlagSubquery, Pos: pos, End: p.prev().End, Height: 1}, nil
+	return &Expr{Op: OpVector, List: list, Flags: flags & FlagPropagate, Pos: pos, End: p.prev().End, Height: 1}, nil
 }
 
 // dequoteNumber is sqlite3DequoteNumber: removes digit separators, which

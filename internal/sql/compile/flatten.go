@@ -150,7 +150,7 @@ func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn, dept
 		}
 		n = c.newNode(parse.Expr{Op: parse.OpCollate, Text: coll, Left: n, Pos: n.Pos, End: n.End})
 	}
-	n.Flags |= parse.FlagSoftCollate
+	n.Flags &^= parse.FlagCollate
 	return n
 }
 
@@ -164,9 +164,9 @@ func (c *compiler) newNode(e parse.Expr) *parse.Expr {
 		c.fail(errTooDeep)
 	}
 	if e.Op != parse.OpCollate {
-		e.Flags |= e.Left.Flags & parse.FlagSubquery
+		e.Flags |= e.Left.Flags & parse.FlagPropagate
 		if e.Right != nil {
-			e.Flags |= e.Right.Flags & parse.FlagSubquery
+			e.Flags |= e.Right.Flags & parse.FlagPropagate
 		}
 	}
 	return &e

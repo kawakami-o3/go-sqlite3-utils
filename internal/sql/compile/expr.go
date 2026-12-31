@@ -28,7 +28,7 @@ const opAggColumn parse.Op = 1002
 func toRegister(e *parse.Expr, reg int) {
 	p := skipCollate(e)
 	orig := *p
-	*p = parse.Expr{Op: opRegister, Left: &orig, Cursor: reg, Pos: orig.Pos, End: orig.End}
+	*p = parse.Expr{Op: opRegister, Left: &orig, Cursor: reg, Flags: orig.Flags & parse.FlagCollate, Pos: orig.Pos, End: orig.End}
 }
 
 // skipCollate is sqlite3ExprSkipCollateAndLikely.
@@ -70,25 +70,8 @@ func (c *compiler) failRow(e *parse.Expr) {
 	}
 }
 
-// hasCollate reports sqlite3's EP_Collate: a COLLATE operator somewhere in
-// the tree (not looking into constants hung off by constant propagation).
-func hasCollate(e *parse.Expr) bool {
-	if e == nil {
-		return false
-	}
-	if e.Op == parse.OpCollate {
-		return e.Flags&parse.FlagSoftCollate == 0
-	}
-	if hasCollate(e.Left) || hasCollate(e.Right) {
-		return true
-	}
-	for _, x := range e.List {
-		if hasCollate(x) {
-			return true
-		}
-	}
-	return false
-}
+// hasCollate reports sqlite3's EP_Collate.
+func hasCollate(e *parse.Expr) bool { return e != nil && e.Has(parse.FlagCollate) }
 
 // hasFunc reports sqlite3's EP_HasFunc.
 func hasFunc(e *parse.Expr) bool {
