@@ -54,9 +54,8 @@ type compiler struct {
 	// fnRefusal is the refusal of a statement that calls a function this
 	// package cannot run; coding goes on for the errors, see settle.
 	fnRefusal error
-	// selRefusal is the error or refusal of a SELECT that reads a view, once
-	// its names are resolved.
-	selRefusal error
+	// views are the views resolved so far, see newViewInfo.
+	views map[*schema.Table]*viewInfo
 	// agg is the table of aggregates of the query being coded, or nil.
 	agg *aggInfo
 	// inView is whether the names being resolved are of a view's SELECT
@@ -117,13 +116,25 @@ func (c *compiler) finishCoding(initAddr int) error {
 	return c.unsupported
 }
 
-// query is a SELECT whose names are resolved.
+// query is a SELECT: its FROM table, and its clauses once expand has read
+// them and resolveNames has resolved their names.
 type query struct {
-	cols   []parse.ResultColumn // with * expanded
-	where  *parse.Expr
-	terms  []orderTerm // ORDER BY, or nil
-	group  []orderTerm // GROUP BY, or nil
-	having *parse.Expr
+	sel     *parse.Select
+	tab     *schema.Table // the FROM table, or nil; for a view or subquery, its columns
+	tabName string        // the name that qualifies its columns
+	sub     *query        // the SELECT of a FROM view or subquery, or nil
+	inView  bool          // the SELECT is part of a view (EP_FromDDL)
+	refusal error         // the refusal of a FROM view or subquery that is not flattened
+	// complex is SF_ComplexResult: a result column calls a function.
+	complex bool
+
+	distinct bool
+	limit    *parse.Expr
+	cols     []parse.ResultColumn // with * expanded
+	where    *parse.Expr
+	terms    []orderTerm // ORDER BY, or nil
+	group    []orderTerm // GROUP BY, or nil
+	having   *parse.Expr
 	// isAgg is SF_Aggregate: a GROUP BY, or an aggregate in the result.
 	isAgg bool
 }
@@ -140,115 +151,170 @@ func (q *query) eachExpr(f func(e *parse.Expr)) {
 	}
 }
 
-// resolveSelect is the name resolution of a SELECT (sqlite3SelectPrep
-// without the type information): the FROM table, the result columns with
-// * expanded, LIMIT, HAVING, WHERE, ORDER BY and GROUP BY. A FROM table
-// already set in c.tab (a view's, see viewInfo) is used as it is.
+// resolveSelect is sqlite3SelectPrep: the names of a SELECT, and of the views
+// and subqueries it reads, are resolved. A FROM table already set in c.tab (a
+// view's, see viewInfo) is used as it is.
 func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, error) {
-	if f := s.From; f != nil && c.tab == nil {
-		// The temp schema exists in every connection, holding no tables
-		// until one is created; it is not implemented.
-		switch n := parse.FoldName(f.Name); {
-		case n == "sqlite_temp_master" || n == "sqlite_temp_schema",
-			parse.EqualName(f.Schema, "temp") && (n == "sqlite_master" || n == "sqlite_schema"):
-			return nil, fmt.Errorf("unsupported: the temp schema")
-		}
-		if f.Schema != "" && !parse.EqualName(f.Schema, "main") {
-			return nil, fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
-		}
-		t, ok := sch.Table(f.Name)
-		if !ok {
-			if f.Schema != "" {
-				return nil, fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
-			}
-			return nil, fmt.Errorf("no such table: %s", f.Name)
-		}
-		if t.IsView {
-			// selectExpander: the errors of the view's SELECT come first.
-			// The query is refused once its own names are resolved.
-			v, err := newViewInfo(t, sch, nil)
-			if err != nil {
-				return nil, err
-			}
-			if v == nil {
-				return nil, t.Unsupported
-			}
-			c.selRefusal = t.Unsupported
-			if n := len(v.tab.Columns); n != v.nSel {
-				// sqlite3Select checks this before it codes anything.
-				c.selRefusal = v.errColumns()
-			}
-			t = v.tab
-		}
-		if t.Unsupported != nil {
-			return nil, t.Unsupported
-		}
-		c.tab, c.tabName = t, t.Name
-		if f.Alias != "" {
-			c.tabName = f.Alias
-		}
-	}
-
-	if c.tab != nil {
-		c.nTab = 1 // sqlite3SrcListAssignCursors
-	}
-
-	c.colsRead = nil
-
-	// Name resolution (resolveSelectStep): LIMIT and OFFSET, the result
-	// columns, HAVING and WHERE, which may refer to their aliases, then
-	// ORDER BY and GROUP BY.
-	cols, err := c.expandColumns(s.Columns)
+	q, err := c.expand(s, sch, c.inView)
 	if err != nil {
 		return nil, err
 	}
-	// selectExpander: SQLITE_MAX_COLUMN, after * is expanded.
-	if len(cols) > maxColumns {
+	if err := c.resolveNames(q); err != nil {
+		return nil, err
+	}
+	// selectAddSubqueryTypeInfo looks up the collation of each column.
+	for sub := q.sub; sub != nil; sub = sub.sub {
+		for _, rc := range sub.cols {
+			c.collSeq(rc.Expr)
+		}
+	}
+	if c.tab != nil {
+		c.nTab = 1 // sqlite3SrcListAssignCursors
+	}
+	return q, c.err
+}
+
+// enter makes q the SELECT whose names are resolved.
+func (c *compiler) enter(q *query) { c.tab, c.tabName, c.inView = q.tab, q.tabName, q.inView }
+
+// expand is selectExpander: it finds the FROM table, after expanding a view's
+// SELECT or a subquery, and replaces * in the result by the columns.
+func (c *compiler) expand(s *parse.Select, sch *schema.Schema, inView bool) (*query, error) {
+	q := &query{sel: s, tab: c.tab, tabName: c.tabName, inView: inView, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
+	if f := s.From; f != nil && q.tab == nil {
+		if err := c.fromTable(q, f, sch); err != nil {
+			return nil, err
+		}
+	}
+	c.enter(q)
+	c.colsRead = nil
+	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool { return hasFunc(rc.Expr) })
+	var err error
+	if q.cols, err = c.expandColumns(s.Columns); err != nil {
+		return nil, err
+	}
+	// SQLITE_MAX_COLUMN, after * is expanded.
+	if len(q.cols) > maxColumns {
 		return nil, fmt.Errorf("too many columns in result set")
 	}
-	if err := c.resolveLimit(s.Limit); err != nil {
-		return nil, err
+	return q, nil
+}
+
+// fromTable finds the table, view or subquery f for q.
+func (c *compiler) fromTable(q *query, f *parse.TableRef, sch *schema.Schema) error {
+	expandSub := func(s *parse.Select, inView bool) (err error) {
+		c.tab, c.tabName = nil, ""
+		q.sub, err = c.expand(s, sch, inView)
+		return err
+	}
+	if f.Sub != nil {
+		q.refusal = fmt.Errorf("unsupported: subqueries that sqlite3 does not flatten")
+		if err := expandSub(f.Sub, q.inView); err != nil {
+			return err
+		}
+		names := c.viewColumnNames(q.sub.cols)
+		if names == nil {
+			return q.refusal
+		}
+		// The name of the table is no schema's.
+		q.tab, q.tabName = viewTable("", names), f.Alias
+		return nil
+	}
+	// The temp schema exists in every connection, holding no tables
+	// until one is created; it is not implemented.
+	switch n := parse.FoldName(f.Name); {
+	case n == "sqlite_temp_master" || n == "sqlite_temp_schema",
+		parse.EqualName(f.Schema, "temp") && (n == "sqlite_master" || n == "sqlite_schema"):
+		return fmt.Errorf("unsupported: the temp schema")
+	}
+	if f.Schema != "" && !parse.EqualName(f.Schema, "main") {
+		return fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
+	}
+	t, ok := sch.Table(f.Name)
+	if !ok {
+		if f.Schema != "" {
+			return fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
+		}
+		return fmt.Errorf("no such table: %s", f.Name)
+	}
+	q.tabName = t.Name
+	if f.Alias != "" {
+		q.tabName = f.Alias
+	}
+	if t.IsView {
+		// The errors of the view's SELECT come first.
+		if c.views == nil {
+			c.views = map[*schema.Table]*viewInfo{}
+		}
+		v, err := newViewInfo(t, sch, c.views)
+		if err != nil {
+			return err
+		}
+		if v == nil {
+			return t.Unsupported
+		}
+		q.refusal = t.Unsupported
+		q.tab = v.tab
+		return expandSub(v.parse(), true)
+	}
+	q.tab = t
+	return t.Unsupported
+}
+
+// resolveNames is resolveSelectStep: LIMIT and OFFSET, the FROM subquery, the
+// result columns, HAVING and WHERE, which may refer to their aliases, then
+// ORDER BY and GROUP BY.
+func (c *compiler) resolveNames(q *query) error {
+	c.enter(q)
+	if err := c.resolveLimit(q.limit); err != nil {
+		return err
+	}
+	if q.sub != nil {
+		if err := c.resolveNames(q.sub); err != nil {
+			return err
+		}
+		c.enter(q)
 	}
 	// sqlite3ResolveExprNames and sqlite3ResolveExprListNames check each
 	// expression's height first (it matters for a CAST, whose height the
 	// parser does not check).
 	res := &resolver{c: c, allowAgg: true}
-	for _, rc := range cols {
+	for _, rc := range q.cols {
 		if rc.Expr.Height > maxExprDepth {
-			return nil, errTooDeep
+			return errTooDeep
 		}
 		if err := res.resolve(rc.Expr); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	q := &query{cols: cols, where: s.Where, having: s.Having}
-	q.isAgg = s.GroupBy != nil || slices.ContainsFunc(cols, func(rc parse.ResultColumn) bool { return hasAgg(rc.Expr) })
-	if s.Having != nil && !q.isAgg {
-		return nil, fmt.Errorf("HAVING clause on a non-aggregate query")
+	q.isAgg = q.sel.GroupBy != nil || slices.ContainsFunc(q.cols, func(rc parse.ResultColumn) bool { return hasAgg(rc.Expr) })
+	if q.having != nil && !q.isAgg {
+		return fmt.Errorf("HAVING clause on a non-aggregate query")
 	}
-	for _, e := range []*parse.Expr{s.Having, s.Where} {
+	for _, e := range []*parse.Expr{q.having, q.where} {
 		if e == nil {
 			continue
 		}
 		if e.Height > maxExprDepth {
-			return nil, errTooDeep
+			return errTooDeep
 		}
-		r := &resolver{c: c, inWhere: e == s.Where, results: cols, allowAgg: q.isAgg}
+		r := &resolver{c: c, inWhere: e == q.where, results: q.cols, allowAgg: q.isAgg}
 		if err := r.resolve(e); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	if len(s.OrderBy) > 0 {
-		if q.terms, err = c.resolveOrderBy(s.OrderBy, cols); err != nil {
-			return nil, err
+	var err error
+	if len(q.sel.OrderBy) > 0 {
+		if q.terms, err = c.resolveOrderBy(q.sel.OrderBy, q.cols); err != nil {
+			return err
 		}
 	}
-	if len(s.GroupBy) > 0 {
-		if q.group, err = c.resolveGroupBy(s.GroupBy, cols); err != nil {
-			return nil, err
+	if len(q.sel.GroupBy) > 0 {
+		if q.group, err = c.resolveGroupBy(q.sel.GroupBy, q.cols); err != nil {
+			return err
 		}
 	}
-	return q, nil
+	return nil
 }
 
 // selectBody codes a SELECT from after Init to the end of its loop and
@@ -260,16 +326,19 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	if err != nil {
 		return nil, err
 	}
-	if c.selRefusal != nil {
-		return nil, c.selRefusal
-	}
-	if err := c.checkIndexes(q, s.Distinct); err != nil {
-		return nil, err
-	}
 	// sqlite3GenerateColumnNames.
 	var names []string
 	for _, rc := range q.cols {
 		names = append(names, c.columnName(rc))
+	}
+	if err := c.flatten(q); err != nil {
+		return nil, err
+	}
+	if q.sub != nil {
+		return nil, q.refusal
+	}
+	if err := c.checkIndexes(q, q.distinct); err != nil {
+		return nil, err
 	}
 	nColUsed := colUsed(q)
 	c.query = q
@@ -280,7 +349,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	o := &selOut{cols: q.cols, yield: yield, dest: dest}
 	// A DISTINCT whose result columns are the ORDER BY terms becomes a
 	// GROUP BY (tag-select-0500).
-	distinct, distinctGroup := s.Distinct, false
+	distinct, distinctGroup := q.distinct, false
 	if distinct && !q.isAgg && sameAsOrderBy(q.cols, q.terms) {
 		distinct, distinctGroup = false, true
 		for i, rc := range q.cols {
@@ -299,8 +368,8 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 			P2: len(q.terms) + 1 + len(q.cols), P4: ki})
 	}
 	iEnd := c.newLabel()
-	if s.Limit != nil {
-		o.iLimit, o.iOffset = c.computeLimit(s.Limit, iEnd)
+	if q.limit != nil {
+		o.iLimit, o.iOffset = c.computeLimit(q.limit, iEnd)
 	}
 	if o.sort != nil && o.iLimit == 0 {
 		c.ops[o.sort.addrIndex].Opcode = vdbe.OpSorterOpen
@@ -328,7 +397,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	if q.isAgg {
 		ok = c.aggregate(q, o, nColUsed, distinctGroup)
 	} else {
-		ok = c.plainSelect(q, o, nColUsed, s.Limit, dterms)
+		ok = c.plainSelect(q, o, nColUsed, q.limit, dterms)
 	}
 	if !ok {
 		return nil, c.err

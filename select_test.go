@@ -423,7 +423,7 @@ func TestSelectErrors(t *testing.T) {
 		ALTER TABLE def ADD COLUMN b DEFAULT 5;
 		CREATE TABLE gv(a, b AS (a * 2)); INSERT INTO gv(a) VALUES (1);
 		CREATE TABLE gs(a, b GENERATED ALWAYS AS (a + 1) STORED); INSERT INTO gs(a) VALUES (1);
-		CREATE VIEW v AS SELECT * FROM t;`)
+		CREATE VIEW v AS SELECT DISTINCT a FROM t;`)
 	cases := []struct{ sql, want string }{
 		{"SELECT * FROM nope", "no such table: nope"},
 		{"SELECT * FROM nr", "unsupported: WITHOUT ROWID table nr"},

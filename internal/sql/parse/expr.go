@@ -81,6 +81,10 @@ const (
 	// FlagCommuted marks a comparison whose operands were swapped by WHERE
 	// analysis while their collations differ (sqlite3's EP_Commuted).
 	FlagCommuted
+	// FlagSoftCollate marks a COLLATE that flattening put around the
+	// expression of a subquery's column: it gives the collation, but is not
+	// an explicit COLLATE (sqlite3's TK_COLLATE without EP_Collate).
+	FlagSoftCollate
 )
 
 // Expr is an expression node.
@@ -156,6 +160,7 @@ type ResultColumn struct {
 // TableRef is the table of a FROM clause.
 type TableRef struct {
 	Schema, Name, Alias string
+	Sub                 *Select // a subquery, in place of a name, or nil
 }
 
 // int32Value reports the value of an integer literal that fits in 32 bits

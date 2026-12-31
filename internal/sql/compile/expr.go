@@ -57,7 +57,7 @@ func hasCollate(e *parse.Expr) bool {
 		return false
 	}
 	if e.Op == parse.OpCollate {
-		return true
+		return e.Flags&parse.FlagSoftCollate == 0
 	}
 	if hasCollate(e.Left) || hasCollate(e.Right) {
 		return true

@@ -1,0 +1,160 @@
+package compile
+
+import (
+	"slices"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+)
+
+// flatten merges the subqueries in FROM into q, from the outermost one on,
+// for as long as sqlite3 does: the loop over the FROM terms in sqlite3Select
+// (tag-select-0200) for one term.
+func (c *compiler) flatten(q *query) error {
+	merged := false
+	for ; q.sub != nil; merged = true {
+		sub := q.sub
+		if len(q.tab.Columns) != len(sub.cols) {
+			return errViewColumns(q.tab, len(sub.cols))
+		}
+		if sub.isAgg {
+			break
+		}
+		// An ORDER BY under another does nothing (tag-select-0230).
+		if q.terms != nil && sub.limit == nil && !q.needsOrder() {
+			sub.terms = nil
+		}
+		if sub.terms != nil && q.complex || !canFlatten(q, sub) {
+			break
+		}
+		c.flattenSubquery(q, sub)
+		if c.err != nil {
+			return c.err
+		}
+	}
+	if merged {
+		// recomputeColumnsUsed.
+		c.colsRead = map[int]bool{}
+		q.eachExpr(func(e *parse.Expr) {
+			eachColumn(e, func(col int) { c.colsRead[col] = true })
+		})
+	}
+	c.enter(q)
+	return nil
+}
+
+// needsOrder is SF_OrderByReqd: the result has an aggregate that may depend on
+// the order of the rows.
+func (q *query) needsOrder() bool {
+	needs := false
+	for _, rc := range q.cols {
+		eachAgg(rc.Expr, func(f *parse.Expr) {
+			switch parse.FoldName(f.Text) {
+			case "count", "min", "max":
+			default:
+				needs = true
+			}
+		})
+	}
+	return needs
+}
+
+// canFlatten is the restrictions of flattenSubquery on a query and a
+// subquery without joins; the numbers are those of its comment.
+func canFlatten(q, sub *query) bool {
+	switch {
+	case sub.tab == nil, // (7)
+		sub.distinct,                       // (4)
+		q.terms != nil && sub.terms != nil, // (11)
+		q.isAgg && sub.terms != nil:        // (16)
+		return false
+	case sub.limit != nil:
+		return q.limit == nil && // (13)
+			sub.limit.Right == nil && // (14)
+			!q.isAgg && q.where == nil && !q.distinct // (9) (19) (21)
+	}
+	return true
+}
+
+// flattenSubquery is the rest of flattenSubquery: sub, in the FROM of q, becomes
+// part of q.
+func (c *compiler) flattenSubquery(q, sub *query) {
+	for i := range q.cols {
+		q.cols[i].Expr = c.subst(q.cols[i].Expr, sub.cols)
+	}
+	for _, t := range slices.Concat(q.group, q.terms) {
+		// The terms are shared with the slices of q.
+		*t.e = *c.subst(t.e, sub.cols)
+	}
+	q.having = c.subst(q.having, sub.cols)
+	q.where = c.subst(q.where, sub.cols)
+	if sub.where != nil {
+		if q.where == nil {
+			q.where = sub.where
+		} else {
+			q.where = c.newNode(parse.Expr{Op: parse.OpAnd, Left: sub.where, Right: q.where})
+		}
+	}
+	if sub.terms != nil {
+		q.terms = sub.terms
+		for i := range q.terms {
+			q.terms[i].col = 0
+		}
+	}
+	if sub.limit != nil {
+		q.limit = sub.limit
+	}
+	q.tab, q.tabName, q.inView, q.sub = sub.tab, sub.tabName, sub.inView, sub.sub
+}
+
+// subst is substExpr: e with each column replaced by the expression of cols
+// it stands for.
+func (c *compiler) subst(e *parse.Expr, cols []parse.ResultColumn) *parse.Expr {
+	if e == nil {
+		return nil
+	}
+	if e.Op != parse.OpColumn {
+		e.Left, e.Right = c.subst(e.Left, cols), c.subst(e.Right, cols)
+		for i, x := range e.List {
+			e.List[i] = c.subst(x, cols)
+		}
+		return e
+	}
+	n := cols[e.ColIdx].Expr.Copy()
+	if vectorSize(n) > 1 {
+		c.fail(errRowValue)
+		return e
+	}
+	if n.Op == parse.OpTrueFalse {
+		v := "0"
+		if n.AlwaysTrue() {
+			v = "1"
+		}
+		n = &parse.Expr{Op: parse.OpInteger, Text: v, Flags: n.Flags, Pos: n.Pos, End: n.End, Height: n.Height}
+	}
+	switch n.Op {
+	case parse.OpColumn:
+		return n
+	case parse.OpCollate:
+	default:
+		// The collation the column had, which is no COLLATE of the query.
+		coll := c.collSeq(n).name
+		if coll == "" {
+			coll = "BINARY"
+		}
+		n = c.newNode(parse.Expr{Op: parse.OpCollate, Text: coll, Left: n, Pos: n.Pos, End: n.End})
+	}
+	n.Flags |= parse.FlagSoftCollate
+	return n
+}
+
+// newNode is sqlite3PExpr: the height of e is set and checked.
+func (c *compiler) newNode(e parse.Expr) *parse.Expr {
+	e.Height = e.Left.Height + 1
+	if e.Right != nil {
+		e.Height = max(e.Height, e.Right.Height+1)
+	}
+	if e.Height > maxExprDepth {
+		c.fail(errTooDeep)
+	}
+	return &e
+}
