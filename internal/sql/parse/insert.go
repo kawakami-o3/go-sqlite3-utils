@@ -60,18 +60,9 @@ func (p *parser) insertStmt() (Stmt, error) {
 		return nil, unsupportedf("INSERT with an alias")
 	}
 	if p.peek().Is("(") {
-		p.pos++
-		for {
-			if !p.isNm(p.pos) {
-				return nil, p.syntaxError()
-			}
-			ins.Columns = append(ins.Columns, p.next().Text)
-			if p.acceptPunct(")") {
-				break
-			}
-			if !p.acceptPunct(",") {
-				return nil, p.syntaxError()
-			}
+		var err error
+		if ins.Columns, err = p.idList(); err != nil {
+			return nil, err
 		}
 	}
 	switch t := p.peek(); {
@@ -239,4 +230,22 @@ func ParseNext(sql string, cat Catalog) (Stmt, string, error) {
 		return s, sql[t.End:], nil
 	}
 	return s, "", nil
+}
+
+// idList parses LP idlist RP, at its "(".
+func (p *parser) idList() ([]string, error) {
+	p.pos++
+	var names []string
+	for {
+		if !p.isNm(p.pos) {
+			return nil, p.syntaxError()
+		}
+		names = append(names, p.next().Text)
+		if p.acceptPunct(")") {
+			return names, nil
+		}
+		if !p.acceptPunct(",") {
+			return nil, p.syntaxError()
+		}
+	}
 }

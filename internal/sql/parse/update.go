@@ -6,7 +6,7 @@ import (
 )
 
 // Update is `UPDATE [schema.]table [AS alias] SET col = expr, ... [WHERE
-// expr]`.
+// expr]`. An item `(col, ...) = (expr, ...)` is in Set as one for each column.
 type Update struct {
 	Table TableRef
 	Set   []SetItem
@@ -25,11 +25,13 @@ func (*Update) stmt() {}
 // orconf xfullname indexed_opt SET setlist from where_opt_ret): the first
 // SET expression has with, UPDATE, orconf, xfullname, indexed_opt, SET,
 // nm and EQ above the bottom entry; a later one has setlist COMMA nm EQ in
-// place of nm EQ; the WHERE has setlist, from and WHERE after SET.
+// place of nm EQ; the WHERE has setlist, from and WHERE after SET. A list of
+// columns has LP idlist RP in place of nm.
 const (
 	stkUpdateSet1  = 9
 	stkUpdateSetN  = 11
 	stkUpdateWhere = 10
+	stkUpdateList  = 2 // more for a list of columns
 )
 
 // maxSetList is SQLITE_MAX_COLUMN, checked by sqlite3ExprListCheckLength.
@@ -57,13 +59,17 @@ func (p *parser) updateStmt() (Stmt, error) {
 		return nil, p.syntaxError()
 	}
 	for {
-		if p.peek().Kind == Punct && p.peek().Text == "(" {
-			return nil, unsupportedf("row values in SET")
-		}
-		if !p.isNm(p.pos) {
+		var cols []string
+		list := p.peek().Is("(")
+		if list {
+			if cols, err = p.idList(); err != nil {
+				return nil, err
+			}
+		} else if p.isNm(p.pos) {
+			cols = []string{p.next().Text}
+		} else {
 			return nil, p.syntaxError()
 		}
-		col := p.next().Text
 		// The tokenizer makes TK_EQ of both = and ==.
 		if !p.acceptPunct("=") && !p.acceptPunct("==") {
 			return nil, p.syntaxError()
@@ -72,13 +78,27 @@ func (p *parser) updateStmt() (Stmt, error) {
 		if len(u.Set) > 0 {
 			stk = stkUpdateSetN
 		}
+		if list {
+			stk += stkUpdateList
+		}
 		p.stk += stk
 		e, err := p.expr(precOr)
 		p.stk -= stk
 		if err != nil {
 			return nil, err
 		}
-		u.Set = append(u.Set, SetItem{Column: col, Expr: e})
+		// sqlite3ExprListAppendVector.
+		values := []*Expr{e}
+		if list && e.Op == OpVector {
+			values = e.List
+		}
+		if len(cols) != len(values) {
+			p.fail(fmt.Errorf("%d columns assigned %d values", len(cols), len(values)))
+		} else {
+			for i, col := range cols {
+				u.Set = append(u.Set, SetItem{Column: col, Expr: values[i]})
+			}
+		}
 		if !p.acceptPunct(",") {
 			break
 		}

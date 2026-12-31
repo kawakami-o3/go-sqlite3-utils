@@ -120,6 +120,30 @@ func (g rowValueGen) scalar(depth int) string {
 	return "(" + cmp() + ")"
 }
 
+// TestRowValueSet assigns row values to lists of columns.
+func TestRowValueSet(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	const setup = "CREATE TABLE t(a, b, c TEXT); CREATE INDEX ti ON t(a, b); INSERT INTO t VALUES(1, 2, 3), (4, 5, 6), (7, 8, 9);" +
+		"CREATE TABLE r(i INTEGER PRIMARY KEY, x UNIQUE, y); INSERT INTO r VALUES(1, 2, 3), (2, 13, 4); CREATE TABLE u(a, b);"
+	names := func(n int, s string) string { return strings.TrimSuffix(strings.Repeat(s+", ", n), ", ") }
+	deep := func(n int) string { return "(" + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) + ", 2)" }
+	compareWrites(t, setup, []string{
+		// The parser's stack below the values (Recursion limit). One less is
+		// an error with EXPLAIN only.
+		"UPDATE t SET (a, b) = " + deep(2485), "UPDATE t SET (a, b) = " + deep(2487), "UPDATE t SET c = 1, (a, b) = " + deep(2483), "UPDATE t SET c = 1, (a, b) = " + deep(2485),
+		"UPDATE t SET (a, b) = (9, 8) WHERE a = 1", "UPDATE t SET (a, b) = (b, a), c = a", "UPDATE t SET c = 1, (b, a) = (a, b) WHERE a > 5", "UPDATE t SET (a) = 5 WHERE b = 9", "UPDATE t SET (a) = (6), (c, b) == (a, c || 'x')",
+		"UPDATE t SET (a, a) = (1, 2)", "UPDATE t SET (a, b) = (1, 2), a = 3", "UPDATE t SET a = 3, (a, b) = (1, 2)", "UPDATE t SET ('a', \"b\", [c]) = (1, 2, 3)", "UPDATE t SET (rowid, a) = (rowid + 10, b)", "UPDATE t AS q SET (a, b) = (q.b, q.rowid) WHERE (a, b) > (1, 2)",
+		"UPDATE r SET (i, x) = (i + 5, y)", "UPDATE r SET (x, y) = (7, 8)", "UPDATE r SET (y, i) = (1, 'x')", "UPDATE t SET (a, b) = ((1, 2) < (3, 4), 5)",
+		// Mistakes.
+		"UPDATE t SET (a) = (1, 2)", "UPDATE t SET (a, b) = 1", "UPDATE t SET (a, b) = (1, 2, 3)", "UPDATE t SET (a, b) = NULL", "UPDATE t SET (a, b) = +(1, 2)", "UPDATE t SET (a, b) = (1, 2) = (1, 2)", "UPDATE t SET (a, b) = ((1, 2), 3)", "UPDATE t SET a = (1, 2)", "UPDATE t SET (a, b) = CASE WHEN 1 THEN (1, 2) END",
+		"UPDATE t SET (a, zz) = (1, 2)", "UPDATE t SET (zz, a) = (yy, 2)", "UPDATE t SET (a, zz) = (1, yy)", "UPDATE t SET (a, b) = (1, max(a))", "UPDATE t SET (a, b) = (1, c COLLATE nosuch)", "UPDATE nosuch SET (a, b) = (1, 2)", "UPDATE nosuch SET (a, b) = 1", "UPDATE t SET (a, b) = 1 WHERE zz",
+		"UPDATE t SET () = (1, 2)", "UPDATE t SET (a, ) = (1, 2)", "UPDATE t SET (a b) = (1, 2)", "UPDATE t SET (a.b) = 1", "UPDATE t SET (a, b)", "UPDATE t SET (a, b) = 1 5", "UPDATE t SET (a, b) = 1, c 5", "UPDATE t SET (a, b) = 1, (a) = (1, 2)", "UPDATE t SET (a, b) = 1, !", "UPDATE t SET (select, b) = (1, 2)",
+		"UPDATE t SET (" + names(2000, "a") + ") = (" + names(2000, "1") + ")", "UPDATE t SET (" + names(2000, "a") + ") = (" + names(2000, "1") + "), b = 1",
+	}, func(s, err, want string) { t.Errorf("%s: %s", s, err) })
+	expectRefused(t, sqlitecli.NewDB(t, setup), "UPDATE t SET (a, b) = (SELECT 1, 2)", "subqueries")
+}
+
 var (
 	rowValueFrom  = flag.Int("rvfrom", 0, "first seed of TestRowValuesRandom")
 	rowValueSeeds = flag.Int("rvseeds", 8, "number of seeds of TestRowValuesRandom")
@@ -139,7 +163,8 @@ func TestRowValuesRandom(t *testing.T) {
 				for !strings.Contains(x, ",") { // no row value, or a number ORDER BY takes for a column
 					x = g.scalar(1 + g.Intn(3))
 				}
-				stmts = append(stmts, g.pick("SELECT "+x+" FROM t", "SELECT "+x+", "+g.scalar(2)+" FROM t", "SELECT a FROM t ORDER BY "+x+", rowid", "SELECT "+x+", count(*) FROM t GROUP BY 1", "SELECT max(a), sum("+x+") FROM t", "INSERT INTO u SELECT "+x+", a FROM t", "UPDATE t SET b = "+x+" WHERE a = 2"))
+				stmts = append(stmts, g.pick("SELECT "+x+" FROM t", "SELECT "+x+", "+g.scalar(2)+" FROM t", "SELECT a FROM t ORDER BY "+x+", rowid", "SELECT "+x+", count(*) FROM t GROUP BY 1", "SELECT max(a), sum("+x+") FROM t", "INSERT INTO u SELECT "+x+", a FROM t", "UPDATE t SET b = "+x+" WHERE a = 2",
+					"UPDATE t SET (b, a) = ("+x+", "+g.scalar(2)+") WHERE a = 2", "UPDATE t SET (a, b) = "+g.vector(2, 2)))
 			}
 			comparePlans(t, rowValueSetup, stmts)
 		})
