@@ -120,11 +120,11 @@ type wloop struct {
 	// nBtm and nTop are how many columns of the index the bounds are on:
 	// more than one for a row value.
 	nBtm, nTop int
-	flags   loopFlags
-	sortIdx int
-	rSetup  int
-	rRun    int
-	nOut    int
+	flags      loopFlags
+	sortIdx    int
+	rSetup     int
+	rRun       int
+	nOut       int
 	// transcons is WHERE_TRANSCONS: the equality was found through a
 	// column equivalence.
 	transcons bool
