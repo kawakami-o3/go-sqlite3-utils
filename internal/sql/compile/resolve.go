@@ -132,15 +132,17 @@ func (c *compiler) columnName(rc parse.ResultColumn) string {
 }
 
 // outerNames are the names a subquery in an expression can see besides its
-// own: those of the resolver the expression belongs to, then next. inWhere is
-// NC_Where, and allowAgg NC_AllowAgg.
+// own: those of the resolver r the expression belongs to, then next.
 type outerNames struct {
 	scope
-	results           []parse.ResultColumn
-	inWhere, allowAgg bool
-	next              *outerNames
+	r    *resolver
+	next *outerNames
 	// nRef counts the names in subqueries found here or further out (nRef).
 	nRef int
+	// nested is above 0 while a subquery in FROM is resolved (nNestedSelect):
+	// those names come right after its own, not after those of the SELECT
+	// around it.
+	nested int
 }
 
 // refs is o.nRef, 0 without a query around.
@@ -161,6 +163,9 @@ type resolver struct {
 	noTable bool
 	// allowAgg is whether an aggregate function may be called (NC_AllowAgg).
 	allowAgg bool
+	// hasAgg is set when an aggregate belongs to this query (NC_HasAgg), and
+	// orderAgg when it depends on the order of the rows (NC_OrderAgg).
+	hasAgg, orderAgg bool
 	// laterRow is set for the rows after the first of a co-routine VALUES,
 	// which sqlite3 codes without resolving them: likelihood() is not
 	// checked.
@@ -189,8 +194,13 @@ func (r *resolver) resolveChecked(e *parse.Expr) error {
 // (or nil): the walk stops where it would at an error of its own, and the
 // result is prior unless a later error replaces it.
 func (r *resolver) resolveAfter(e *parse.Expr, prior error) error {
-	r.last, r.unsup = prior, nil
+	hadAgg := r.hasAgg
+	r.last, r.unsup, r.hasAgg = prior, nil, false
 	err := r.walk(e)
+	if r.hasAgg {
+		e.Flags |= parse.FlagHasAgg
+	}
+	r.hasAgg = r.hasAgg || hadAgg
 	switch {
 	case r.unsup != nil:
 		return r.unsup
@@ -242,7 +252,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 		}
 		inWhere := r.inWhere
 		for o := r.c.outer; o != nil; o = o.next {
-			inWhere = inWhere && o.inWhere
+			inWhere = inWhere && o.r.inWhere
 		}
 		if inWhere && !canBeNull(e.Left) {
 			v := "0"
@@ -256,7 +266,11 @@ func (r *resolver) walk(e *parse.Expr) error {
 		}
 		return nil
 	case parse.OpFunction:
-		return r.function(e)
+		// IS resolves a name on its right twice: an alias may have made it an
+		// aggregate.
+		if !e.Has(parse.FlagAgg) {
+			return r.function(e)
+		}
 	case parse.OpSelect, parse.OpExists:
 		return r.subquery(e)
 	}
@@ -314,9 +328,9 @@ func (r *resolver) subquery(e *parse.Expr) error {
 		c.fnRefusal = errors.New("unsupported: a subquery in INSERT, UPDATE or DELETE")
 	}
 	saved, outer, prior := c.scope, c.outer, c.prior
-	c.outer, c.prior = &outerNames{}, r.last // LIMIT has no names
+	c.outer, c.prior = &outerNames{r: r}, r.last // LIMIT has no names
 	if !r.noTable {
-		c.outer = &outerNames{scope: saved, results: r.results, inWhere: r.inWhere, allowAgg: r.allowAgg, next: outer}
+		c.outer = &outerNames{scope: saved, r: r, next: outer}
 	}
 	err := c.resolveSubquery(e)
 	if q, ok := e.Query.(*query); ok && c.outer.nRef > 0 {
@@ -334,6 +348,9 @@ func (r *resolver) subquery(e *parse.Expr) error {
 
 func (c *compiler) resolveSubquery(e *parse.Expr) error {
 	if q, ok := e.Query.(*query); ok {
+		if q.resolved {
+			return nil
+		}
 		return c.resolveNames(q)
 	}
 	// An expression that is not of a SELECT: sqlite3SelectPrep.
@@ -376,13 +393,10 @@ func findAlias(results []parse.ResultColumn, e *parse.Expr) *parse.ResultColumn 
 	return nil
 }
 
-// errOuterAgg refuses a subquery with an aggregate of the query around it, or
-// with a column of one that has aggregates.
-var errOuterAgg = errors.New("unsupported: a subquery that reads an outer query with aggregates")
-
-// resolveAlias turns e into a copy of the result column rc.
-func resolveAlias(e *parse.Expr, rc *parse.ResultColumn, allowAgg bool) error {
-	if !allowAgg && hasAgg(rc.Expr) {
+// resolveAlias turns e into a copy of the result column rc, of the query n
+// levels out.
+func resolveAlias(e *parse.Expr, rc *parse.ResultColumn, allowAgg bool, n int) error {
+	if !allowAgg && rc.Expr.Has(parse.FlagHasAgg) {
 		return fmt.Errorf("misuse of aliased aggregate %s", rc.Alias)
 	}
 	if vectorSize(rc.Expr) > 1 {
@@ -391,22 +405,9 @@ func resolveAlias(e *parse.Expr, rc *parse.ResultColumn, allowAgg bool) error {
 	pos, end := e.Pos, e.End
 	*e = *rc.Expr.Copy()
 	e.Pos, e.End = pos, end
+	// incrAggFunctionDepth.
+	eachAgg(e, func(f *parse.Expr) { f.AggDepth += n })
 	return nil
-}
-
-// aggOfOuter reports whether the aggregate e belongs to a query around this
-// one: it reads columns of those, but none of this one (the
-// sqlite3ReferencesSrcList loop of resolveExprStep).
-func (c *compiler) aggOfOuter(e *parse.Expr) bool {
-	if c.tab != nil && readsCursor(e, c.cur) {
-		return false
-	}
-	for o := c.outer; o != nil; o = o.next {
-		if o.tab != nil && readsCursor(e, o.cur) {
-			return true
-		}
-	}
-	return false
 }
 
 // lookup is lookupName.
@@ -417,11 +418,13 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		return nil
 	}
 	if rc := findAlias(r.results, e); rc != nil {
-		return resolveAlias(e, rc, r.allowAgg)
+		return resolveAlias(e, rc, r.allowAgg, 0)
 	}
+	level := 0
 	for o := c.outer; o != nil && !r.noTable; o = o.next {
+		level++
 		i, ok := o.column(e)
-		rc := findAlias(o.results, e)
+		rc := findAlias(o.r.results, e)
 		if !ok && rc == nil {
 			continue
 		}
@@ -436,14 +439,7 @@ func (r *resolver) lookup(e *parse.Expr) error {
 			o.bindColumn(e, i)
 			return nil
 		}
-		if err := resolveAlias(e, rc, o.allowAgg); err != nil {
-			return err
-		}
-		if hasAgg(e) {
-			r.unsup = errOuterAgg
-			return r.unsup
-		}
-		return nil
+		return resolveAlias(e, rc, o.r.allowAgg, level)
 	}
 	if e.Table == "" {
 		if e.Flags&parse.FlagQuoted == 0 {

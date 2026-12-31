@@ -73,6 +73,9 @@ const (
 	// FlagAgg marks a call that name resolution found to be of an
 	// aggregate function (sqlite3's TK_AGG_FUNCTION).
 	FlagAgg
+	// FlagHasAgg marks an expression resolved as a whole that calls an
+	// aggregate of its own query, maybe in a subquery (sqlite3's EP_Agg).
+	FlagHasAgg
 	// FlagParen marks an expression written inside parentheses.
 	FlagParen
 	// FlagQuoted marks an OpID whose column name was quoted ("x", [x],
@@ -115,10 +118,14 @@ type Expr struct {
 	// Fixed is the constant an OpColumn was replaced with by WHERE constant
 	// propagation (sqlite3's EP_FixedCol), or nil.
 	Fixed *Expr
-	// Agg is one more than the index of an OpColumn or of an aggregate
-	// function call in the query's table of aggregates (sqlite3's pAggInfo
-	// and iAgg), or 0 outside of it.
-	Agg int
+	// AggInfo is the table of aggregates of a query in which a column or a call
+	// of an aggregate function has index Agg (sqlite3's pAggInfo and iAgg), or
+	// nil.
+	AggInfo any
+	Agg     int
+	// AggDepth is how many SELECTs out from the one it is in an aggregate
+	// function call belongs to (sqlite3's op2).
+	AggDepth int
 	// Query is the SELECT of an OpSelect or OpExists: a *Select, or what the
 	// compiler made of it.
 	Query Query

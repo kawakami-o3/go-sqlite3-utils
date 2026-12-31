@@ -20,6 +20,10 @@ const opRegister parse.Op = 1000
 // opNulls is sqlite3's TK_NULLS: Cursor registers set to NULL.
 const opNulls parse.Op = 1001
 
+// opAggColumn is sqlite3's TK_AGG_COLUMN: an OpColumn of a query with
+// aggregates, in its table of aggregates (AggInfo).
+const opAggColumn parse.Op = 1002
+
 // toRegister is sqlite3ExprToRegister.
 func toRegister(e *parse.Expr, reg int) {
 	p := skipCollate(e)
@@ -117,7 +121,7 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 		return true
 	}
 	switch e.Op {
-	case parse.OpColumn:
+	case parse.OpColumn, opAggColumn:
 		if e.Fixed != nil && !notJoin {
 			return exprConst(e.Fixed, notJoin)
 		}
@@ -177,6 +181,11 @@ func isColumn(e *parse.Expr, cur, col int) bool {
 	return e.Op == parse.OpColumn && e.Cursor == cur && e.ColIdx == col
 }
 
+// isTableColumn is isColumn for an opAggColumn too.
+func isTableColumn(e *parse.Expr, cur, col int) bool {
+	return (e.Op == parse.OpColumn || e.Op == opAggColumn) && e.Cursor == cur && e.ColIdx == col
+}
+
 // usesTable is sqlite3WhereExprUsage for the single table: whether e reads
 // a column (a fixed column reads only its constant).
 func (c *compiler) usesTable(e *parse.Expr) bool { return c.tab != nil && readsCursor(e, c.cur) }
@@ -190,8 +199,7 @@ func canBeNull(e *parse.Expr) bool {
 	case parse.OpInteger, parse.OpString, parse.OpFloat, parse.OpBlob:
 		return false
 	case parse.OpColumn:
-		// A column of an aggregate query (TK_AGG_COLUMN) always can.
-		return e.Agg > 0 || e.ColIdx >= 0 && !columnOf(e).NotNull
+		return e.ColIdx >= 0 && !columnOf(e).NotNull
 	}
 	return true
 }
@@ -200,7 +208,7 @@ func canBeNull(e *parse.Expr) bool {
 func affinity(e *parse.Expr) byte {
 	for {
 		switch e.Op {
-		case parse.OpColumn:
+		case parse.OpColumn, opAggColumn:
 			if col := columnOf(e); col != nil {
 				return colAffinity(col.Affinity)
 			}
@@ -257,7 +265,7 @@ func (c *compiler) collSeq(e *parse.Expr) collation {
 		case parse.OpVector:
 			p = p.List[0]
 			continue
-		case parse.OpColumn:
+		case parse.OpColumn, opAggColumn:
 			switch col := columnOf(p); {
 			case col == nil:
 				return collation{}
@@ -362,7 +370,7 @@ func exprEqual(a, b *parse.Expr) bool {
 		if !parse.EqualName(a.Text, b.Text) {
 			return false
 		}
-	case parse.OpColumn:
+	case parse.OpColumn, opAggColumn:
 		if a.Cursor != b.Cursor || a.ColIdx != b.ColIdx || !exprEqual(a.Fixed, b.Fixed) {
 			return false
 		}

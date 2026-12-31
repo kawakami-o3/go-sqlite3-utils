@@ -394,7 +394,7 @@ func (c *compiler) setUnsupported(err error) {
 // is fixed by the WHERE.
 func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 	for _, t := range dterms {
-		if isColumn(skipCollate(t.e), p.c.cur, -1) {
+		if isTableColumn(skipCollate(t.e), p.c.cur, -1) {
 			return true
 		}
 	}
@@ -409,7 +409,7 @@ func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 			}
 			// findIndexCol.
 			found := slices.ContainsFunc(dterms, func(t orderTerm) bool {
-				return isColumn(skipCollate(t.e), p.c.cur, col) && parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])
+				return isTableColumn(skipCollate(t.e), p.c.cur, col) && parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])
 			})
 			if !found || !p.notNull(ix, j) {
 				redundant = false
@@ -564,7 +564,7 @@ func cheaperProperSubset(x, y *wloop) bool {
 func (p *planner) sortIdx(i int, ix *schema.Index) int {
 	for _, t := range p.orderBy {
 		x := skipCollate(t.e)
-		if x.Op == parse.OpColumn && x.Cursor == p.c.cur && (x.ColIdx < 0 || ix != nil && slices.Contains(ix.Cols, x.ColIdx)) {
+		if (x.Op == parse.OpColumn || x.Op == opAggColumn) && x.Cursor == p.c.cur && (x.ColIdx < 0 || ix != nil && slices.Contains(ix.Cols, x.ColIdx)) {
 			return i + 1
 		}
 	}
@@ -616,7 +616,7 @@ func rowEst(ix *schema.Index) []int {
 // aside, those in the subqueries of e too if nested is set.
 func eachColumn(e *parse.Expr, cur int, nested bool, f func(col int)) {
 	eachNode(e, nested, func(e *parse.Expr) bool {
-		if e.Op == parse.OpColumn && e.Cursor == cur && e.ColIdx >= 0 {
+		if (e.Op == parse.OpColumn || e.Op == opAggColumn) && e.Cursor == cur && e.ColIdx >= 0 {
 			f(e.ColIdx)
 		}
 		return true
@@ -1227,7 +1227,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, b
 	// The terms a WHERE equality fixes.
 	for i, t := range terms {
 		x := skipCollate(t.e)
-		if x.Op != parse.OpColumn || x.Cursor != p.c.cur {
+		if x.Op != parse.OpColumn && x.Op != opAggColumn || x.Cursor != p.c.cur {
 			continue
 		}
 		wt := w.eqTerm(x.ColIdx, mode&minMaxMode != 0)
@@ -1255,7 +1255,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, b
 	if orderDistinct {
 		// The terms that read only the table or nothing.
 		for j, u := range terms {
-			if !sat[j] && (p.c.usesTable(u.e) && !u.agg || exprConst(u.e, false)) {
+			if !sat[j] && (p.c.usesTable(u.e) || exprConst(u.e, false)) {
 				sat[j] = true
 			}
 		}
@@ -1323,7 +1323,7 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 			if sat[i] || !once {
 				continue
 			}
-			if isColumn(skipCollate(t.e), p.c.cur, col) &&
+			if isTableColumn(skipCollate(t.e), p.c.cur, col) &&
 				(col < 0 || parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])) {
 				match = i
 				break

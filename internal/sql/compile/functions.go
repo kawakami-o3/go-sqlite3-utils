@@ -60,13 +60,36 @@ func (r *resolver) function(e *parse.Expr) error {
 		}
 	}
 	r.allowAgg = allowed
-	if r.unsup == nil && agg && r.c.aggOfOuter(e) {
-		r.unsup = errOuterAgg
+	if agg {
+		r.ownAgg(e)
 	}
 	if r.unsup != nil {
 		return r.unsup
 	}
 	return nil
+}
+
+// ownAgg finds the query that the call e of an aggregate belongs to: the
+// innermost one whose table it reads, or the one it is in if it reads none.
+func (r *resolver) ownAgg(e *parse.Expr) {
+	owner := r
+	e.AggDepth = 0
+	if r.c.tab == nil || !readsCursor(e, r.c.cur) {
+		depth := 0
+		for o := r.c.outer; o != nil; o = o.next {
+			depth += 1 + o.nested
+			if o.tab != nil && readsCursor(e, o.cur) {
+				owner, e.AggDepth = o.r, depth
+				break
+			}
+		}
+	}
+	owner.hasAgg = true
+	switch parse.FoldName(e.Text) {
+	case "count", "min", "max":
+	default:
+		owner.orderAgg = true
+	}
 }
 
 // isProbability is whether exprProbability takes e: a literal with a
@@ -106,7 +129,7 @@ func dropsAgg(e *parse.Expr) bool {
 	return dropsAgg(e.Left) || dropsAgg(e.Right) || slices.ContainsFunc(e.List, dropsAgg)
 }
 
-// hasAgg reports sqlite3's EP_Agg: a call of an aggregate in e.
+// hasAgg reports whether e calls an aggregate, not looking into subqueries.
 func hasAgg(e *parse.Expr) bool {
 	found := false
 	eachAgg(e, func(*parse.Expr) { found = true })
