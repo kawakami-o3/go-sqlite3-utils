@@ -274,8 +274,8 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 		// sqlite3WhereMinMaxOptEarlyOut: the first row has the result, or
 		// with IN the first of each value.
 		dest := l.brk
-		if pl.loop.kind == loopIN {
-			dest = l.cont
+		if l.in != nil {
+			dest = l.nxt
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: dest})
 	}

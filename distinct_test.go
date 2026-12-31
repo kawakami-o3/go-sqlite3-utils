@@ -198,7 +198,6 @@ func TestDistinctErrors(t *testing.T) {
 	for _, q := range []string{
 		"SELECT DISTINCT s FROM dd WHERE s = 'a' ORDER BY s, k",
 		"SELECT DISTINCT b FROM ix",
-		"SELECT DISTINCT b COLLATE nocase FROM ix",
 		"SELECT DISTINCT b FROM ux",
 		"SELECT DISTINCT s FROM dd WHERE k = 1 ORDER BY k, s",
 	} {
@@ -207,8 +206,9 @@ func TestDistinctErrors(t *testing.T) {
 			t.Errorf("%s: err = %v, want unsupported", q, err)
 		}
 	}
-	// Indexes that hold no result column do not stop a DISTINCT.
+	// The rows of these do not come in the order of an index.
 	diffQueries(t, db, []string{
+		"SELECT DISTINCT b COLLATE nocase FROM ix",
 		"SELECT DISTINCT a FROM ix",
 		// The GROUP BY sqlite3 makes of a DISTINCT.
 		"SELECT DISTINCT s FROM dd ORDER BY s",

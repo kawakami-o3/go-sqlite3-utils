@@ -125,6 +125,10 @@ type wloop struct {
 	// transcons is WHERE_TRANSCONS: the equality was found through a
 	// column equivalence.
 	transcons bool
+	// bigNull is WHERE_BIGNULL_SORT: matchOrder has matched the column after
+	// the equalities with a term whose NULLs go to the other end, which
+	// takes a scan of its own for them unless there is a range.
+	bigNull bool
 	// disabled is prereq = ALLBITS: whereInterstageHeuristic took the loop
 	// out of the second solver pass.
 	disabled bool
@@ -145,8 +149,12 @@ type wherePlan struct {
 	// rows in the order of the terms, their directions included.
 	sorted bool
 	// ordered is bOrderedInnerLoop of a min() or max() loop: the first row
-	// has the result.
-	ordered bool
+	// has the result. inner is that of another loop: it has the rows of
+	// each IN value in the order of the terms.
+	ordered, inner bool
+	// seekEq is OPFLAG_SEEKEQ: the loop on an index reads only the entries
+	// equal to its key.
+	seekEq bool
 }
 
 // orderMode is how the ORDER BY of a plan may be satisfied, after the
@@ -215,20 +223,32 @@ type planner struct {
 }
 
 // plan is the planning part of sqlite3WhereBegin for w over c.tab. When it
-// takes an index the statement is refused, and the plan is the one without
-// indexes, for the errors that coding goes on to find.
+// takes an index in a way that is not coded yet, the statement is refused, and
+// the plan is the one without indexes, for the errors that coding goes on to
+// find.
 //
 // With statistics no index is considered: checkIndexes and writeIndexes
 // have refused the statement if one could be.
 func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 	if c.tab != nil && !c.analyzed && c.lateRefusal == nil {
 		pl := c.planWith(w, r, c.tab.Indexes)
-		if pl.loop.kind != loopIndex {
+		if l := pl.loop; l.kind != loopIndex || !r.orSub && (l.flags&flagOneRow != 0 || !pl.usesOrder(r)) {
+			// A min() may start among the NULLs (WHERE_ORDERBY_MIN).
+			isMin := r.mode == minMaxMode && r.orderBy[0].flags&vdbe.OrderDesc == 0
+			pl.seekEq = l.constraint() && l.flags&(flagBtm|flagTop) == 0 && !isMin
 			return pl
 		}
 		c.refuseAfterErrors(fmt.Errorf("unsupported: %s", c.explainLoop(pl.loop, r)))
 	}
 	return c.planWith(w, r, nil)
+}
+
+// usesOrder reports whether the statement relies on the order of the rows:
+// for its ORDER BY or a part of it, or for its groups, its DISTINCT, or its
+// min() or max().
+func (pl *wherePlan) usesOrder(r planReq) bool {
+	return pl.distinct == distinctOrdered || pl.inner || pl.loop.bigNull ||
+		pl.nOBSat > 0 && r.orderBy != nil && (r.mode == 0 || pl.nOBSat == len(r.orderBy))
 }
 
 // explainLoop is what EXPLAIN QUERY PLAN prints for a loop on an index
@@ -363,6 +383,10 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 		} else {
 			pl.rev = rev
 			pl.ordered = p.mode&minMaxMode != 0 && isOrdered == 1
+			if isOrdered <= 0 && best.kind == loopIndex && best.flags&flagOneRow == 0 {
+				n, _ := p.orderedBy(best, p.orderBy, minMaxMode) // WHERE_ORDERBY_LIMIT
+				pl.inner = n == len(p.orderBy)
+			}
 		}
 		if r.sortByGroup && isOrdered == len(p.orderBy) {
 			if n, rev := p.orderedBy(best, p.orderBy, 0); n == len(p.orderBy) {
@@ -1284,8 +1308,12 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 				match = -1
 			}
 		}
-		if match >= 0 && terms[match].flags&vdbe.OrderBigNull != 0 && j != l.nEq {
-			match = -1
+		if match >= 0 && terms[match].flags&vdbe.OrderBigNull != 0 {
+			if j == l.nEq {
+				l.bigNull = true
+			} else {
+				match = -1
+			}
 		}
 		if match < 0 {
 			if j == 0 || j < nKey {

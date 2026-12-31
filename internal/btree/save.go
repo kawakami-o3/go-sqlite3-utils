@@ -35,13 +35,6 @@ func (c *Cursor) save() error {
 		c.positioned = false
 		return nil
 	}
-	if c.index {
-		// An index cursor is used only to write, which seeks each time: it
-		// gives up its place, and its pages.
-		c.releaseAll()
-		c.eof, c.positioned = true, false
-		return nil
-	}
 	leaf := &c.stack[len(c.stack)-1]
 	idx, skip := leaf.idx, c.skipNext
 	if skip > 0 && idx >= leaf.nCells {
@@ -54,14 +47,29 @@ func (c *Cursor) save() error {
 		c.positioned = false
 		return nil
 	}
-	k, err := leaf.key(idx)
-	if err != nil {
+	leaf.idx = idx
+	if err := c.saveKey(); err != nil {
 		return err
 	}
-	c.savedKey, c.oldSkip = k, skip
+	c.oldSkip = skip
 	c.releaseAll()
 	c.eof, c.requireSeek = true, true
 	return nil
+}
+
+// saveKey is saveCursorKey: it keeps the rowid, or the whole index entry,
+// that the cursor is on.
+func (c *Cursor) saveKey() (err error) {
+	top := &c.stack[len(c.stack)-1]
+	if !c.index {
+		c.savedKey, err = top.key(top.idx)
+		return err
+	}
+	n, err := c.PayloadSize()
+	if err == nil {
+		c.savedEntry, err = c.ReadPayload(0, n)
+	}
+	return err
 }
 
 // Fault makes every later use of the cursor fail with err (CURSOR_FAULT in
@@ -82,7 +90,7 @@ func (c *Cursor) Moved() bool { return c.requireSeek }
 // the first row after it, or past the end of the leaf, with skipNext
 // positive so that Next does not move it again; sqlite3 is on a neighbour
 // of the key with skipNext the sign of the comparison, and Next and Prev
-// end on the same rows.
+// end on the same rows. An index cursor is as sqlite3's.
 func (c *Cursor) Restore() (bool, error) {
 	if !c.requireSeek {
 		return c.skipNext == 0 && !c.eof, nil
@@ -91,6 +99,20 @@ func (c *Cursor) Restore() (bool, error) {
 		return false, c.fault
 	}
 	c.requireSeek = false
+	if c.index {
+		c.eof = true
+		res, err := c.IndexMoveto(c.compare(c.savedEntry))
+		if err != nil {
+			return false, err
+		}
+		if res == 0 {
+			res = int(c.oldSkip)
+		}
+		if !c.eof {
+			c.skipNext, c.oldSkip = int8(res), int8(res)
+		}
+		return res == 0 && !c.eof, nil
+	}
 	cmp, err := c.moveTo(c.savedKey)
 	if err != nil {
 		return false, err

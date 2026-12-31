@@ -51,9 +51,9 @@ func indexRefusalCase(t *testing.T, data []byte, sql string) (want, got string) 
 }
 
 // TestIndexRefusalAfterErrors checks that a statement on a table with
-// indexes reports sqlite3's error, a missing collation, before the
-// refusal for the indexes (issue #20), and is refused where the error
-// sqlite3 would report is not certain.
+// indexes reports sqlite3's error before the refusal for a plan on an index
+// (issue #20), and is refused where the error sqlite3 would report is not
+// certain.
 func TestIndexRefusalAfterErrors(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -85,25 +85,24 @@ func TestIndexRefusalAfterErrors(t *testing.T) {
 		"INSERT INTO ix SELECT a, b, c FROM ix ORDER BY a COLLATE x1",
 		"INSERT INTO ix SELECT a, b, c FROM ix WHERE c COLLATE x1 = 1",
 		"INSERT INTO ux SELECT a, b FROM ux WHERE b COLLATE x1 = 1",
+		"SELECT * FROM ix WHERE a COLLATE x3 >= 2 COLLATE x4 AND b COLLATE x2 >= 1",
+		"SELECT b FROM ix WHERE b COLLATE x1 = 'a' COLLATE X1",
+		"SELECT * FROM ix WHERE b = 0x10000000000000000",
 	} {
 		t.Run(fmt.Sprintf("error%02d", i), func(t *testing.T) {
 			t.Parallel()
 			want, got := indexRefusalCase(t, data, q)
-			if !strings.HasPrefix(want, "no such collation sequence") || got != want {
+			if want == "" || got != want {
 				t.Errorf("%s: err = %q, want %q", q, got, want)
 			}
 		})
 	}
 	// Refused, sqlite3 reporting an error or not.
 	for i, c := range []struct{ sql, why string }{
-		{"SELECT * FROM ix WHERE b = 1", "no error"},
-		{"DELETE FROM ix WHERE b = 1", "no error"},
-		{"UPDATE ix SET a = 1 WHERE c = 1", "no error"},
-		{"SELECT * FROM ix WHERE a COLLATE x3 >= 2 COLLATE x4 AND b COLLATE x2 >= 1", "three unknown collations: sqlite3 names x2"},
-		{"SELECT b FROM ix WHERE b COLLATE x1 = 'a' COLLATE X1", "two spellings"},
+		{"SELECT * FROM ix ORDER BY b", "no error"},
+		{"DELETE FROM ix WHERE b = 1 OR c = 2", "no error"},
 		{"INSERT INTO ix SELECT a, b, c FROM ix WHERE rowid COLLATE x1 < 'a' ORDER BY b",
 			"sqlite3 codes the rowid term only with the index plan"},
-		{"SELECT * FROM ix WHERE b = 0x10000000000000000", "an error other than a collation's"},
 	} {
 		t.Run(fmt.Sprintf("refused%02d", i), func(t *testing.T) {
 			t.Parallel()

@@ -2,10 +2,11 @@ package btree
 
 import "github.com/kawakami-o3/go-sqlite3-utils/internal/pager"
 
-// OpenIndex opens a cursor on the index B-tree rooted at page root, for
-// writing. See OpenTable.
-func OpenIndex(p *pager.Pager, root uint32, peers Peers) *Cursor {
-	return &Cursor{p: p, root: root, peers: peers, eof: true, index: true}
+// OpenIndex opens a cursor on the index B-tree rooted at page root. compare
+// returns the comparison with a whole entry, with which the cursor finds its
+// entry again after a write moved it. See OpenTable.
+func OpenIndex(p *pager.Pager, root uint32, peers Peers, compare func(entry []byte) KeyCompare) *Cursor {
+	return &Cursor{p: p, root: root, peers: peers, eof: true, index: true, compare: compare}
 }
 
 // KeyCompare compares an index entry with the key sought: negative when the
@@ -18,7 +19,7 @@ type KeyCompare func(entry []byte) (int, error)
 // a leaf or not. Otherwise it is that of the last comparison, and the
 // cursor is on the entry compared, on the leaf where the key would go: just
 // after that entry when the result is negative, and just before it when it
-// is positive. In an empty index it is -1.
+// is positive. In an empty index it is -1, and the cursor is at EOF.
 func (c *Cursor) IndexMoveto(cmp KeyCompare) (int, error) {
 	// A cursor on the last leaf stays there when the key belongs on it.
 	if c.onLastLeaf() {
@@ -39,6 +40,7 @@ func (c *Cursor) IndexMoveto(cmp KeyCompare) (int, error) {
 		return 0, err
 	}
 	if f := &c.stack[0]; f.leaf && f.nCells == 0 {
+		c.eof = true
 		return -1, nil
 	}
 	return c.searchIndex(cmp)
@@ -47,7 +49,7 @@ func (c *Cursor) IndexMoveto(cmp KeyCompare) (int, error) {
 // onLastLeaf reports whether the cursor is on an entry of the right-most
 // leaf (CURSOR_VALID and cursorOnLastPage).
 func (c *Cursor) onLastLeaf() bool {
-	if !c.valid() {
+	if !c.valid() || !c.stack[len(c.stack)-1].leaf {
 		return false
 	}
 	for _, f := range c.stack[:len(c.stack)-1] {
@@ -167,6 +169,20 @@ func (c *Cursor) wholeKey() ([]byte, error) {
 func (c *Cursor) PayloadSize() (uint64, error) {
 	_, n, _, err := c.cell()
 	return n & 0xffffffff, err
+}
+
+// Entry returns the entry the cursor is on, of the size PayloadSize gives
+// (sqlite3VdbeMemFromBtreeZeroOffset): the bytes of the page, valid until the
+// cursor moves, when they are all there.
+func (c *Cursor) Entry(size uint64) ([]byte, error) {
+	_, n, b, err := c.cell()
+	if err != nil {
+		return nil, err
+	}
+	if local := uint64(c.localSize(n)); size <= local && size <= uint64(len(b)) {
+		return b[:size], nil
+	}
+	return c.ReadPayload(0, size)
 }
 
 // InsertKey adds an entry to the index: the index branch of

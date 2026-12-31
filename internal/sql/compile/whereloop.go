@@ -1,7 +1,10 @@
 package compile
 
 import (
+	"slices"
+
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
@@ -17,8 +20,13 @@ const (
 // to go on to the next row (cont), and the loop's Next.
 type whereLoop struct {
 	cur, brk, cont int
-	// The loop's end: Next or Prev on the table (P5 1), or for an OR loop
-	// Return to the body's start.
+	// stop is the label at the end of the loop (addrBrk), which the second
+	// pass of a LIKE range follows; brk is after that (WhereInfo.iBreak). nxt
+	// is addrNxt: where to go on to the next value of the innermost IN loop,
+	// stop without one.
+	stop, nxt int
+	// The loop's end: Next or Prev on the table (P5 1) or the index, or for
+	// an OR loop Return to the body's start.
 	loopOp    vdbe.Opcode
 	loopP1    int
 	loopStart int
@@ -27,11 +35,35 @@ type whereLoop struct {
 	// (WHERE_ONEPASS_DESIRED): onePassSingle for a rowid lookup
 	// (WHERE_ONEROW), else onePassMulti.
 	onePass int
-	// The IN loop around the rowid lookup: its cursor, Next or Prev, and
-	// the address it goes back to.
-	inCur int
-	inOp  vdbe.Opcode
-	inTop int
+	// in are the IN loops around the seek, the outermost first.
+	in []inLoop
+
+	// The rest is for a loop on the index ix, whose cursor is idxCur; atIx is
+	// its place in the table's list when the loop opened it for writing
+	// (aiCurOnePass[1]), else -1.
+	ix           *schema.Index
+	idxCur, atIx int
+	// The code of whereBegin for the loop is from body to bodyEnd.
+	body, bodyEnd int
+	// earlyOut is WHERE_IN_EARLYOUT: an IN loop on a column that is not the
+	// first ends when no entry has the values of the columns before it.
+	earlyOut bool
+	// deferred is WhereInfo.bDeferredSeek.
+	deferred bool
+	// The two passes of a LIKE range (iLikeRepCntr and addrLikeRep): the
+	// counter's register, its value on the pass over the BLOBs, and the
+	// address the second pass starts from.
+	likeReg, likeBlob, likeTop int
+}
+
+// inLoop is an InLoop: the values of an IN list. top is the address that
+// reads a value, op the Next or Prev to the next one (Noop for a second use
+// of the list's value). The nPrefix registers from base hold the values of
+// the columns before.
+type inLoop struct {
+	cur, top      int
+	op            vdbe.Opcode
+	base, nPrefix int
 }
 
 // whereFlags are the wctrlFlags of sqlite3WhereBegin in scope.
@@ -52,16 +84,19 @@ type whereFlags struct {
 // opened, the loop pl chose, and the other terms.
 //
 // A one-pass loop opens the table with OP_OpenWrite (P4 nColWrite),
-// others with OP_OpenRead (P4 nColRead).
+// others with OP_OpenRead (P4 nColRead), and a loop on an index opens that
+// the same way, without the table when the index has all columns read.
 //
 // It returns nil after an error in the terms that read no table (or before
 // it, in a branch of an OR loop); an error in the loop itself does not stop
 // the coding of its body.
 func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColRead, nColWrite int) *whereLoop {
 	const cur = 0
-	l := &whereLoop{cur: cur}
+	l := &whereLoop{cur: cur, atIx: -1}
 	desire := f.desire
 	brk, cont := c.newLabel(), c.newLabel()
+	l.brk, l.cont, l.stop = brk, cont, c.newLabel()
+	l.nxt = l.stop
 
 	// The False-WHERE-Term-Bypass: terms that read no table are tested once.
 	nBase := len(w.terms)
@@ -81,46 +116,31 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 		lp := pl.loop
 		// An OR loop is one pass only when it may visit a row twice.
 		switch {
-		case lp.kind == loopEq && desire != onePassOff:
+		case lp.flags&flagOneRow != 0 && desire != onePassOff:
 			l.onePass = onePassSingle
-		case lp.kind != loopEq && desire == onePassMulti && (lp.kind != loopOr || f.dupOK):
+		case desire == onePassMulti && (lp.kind != loopOr || f.dupOK):
 			l.onePass = onePassMulti
 		}
+		covering := lp.flags&flagCovering != 0 && l.onePass == onePassOff
 		switch {
-		case f.orSub:
+		case f.orSub || covering:
 		case l.onePass != onePassOff:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(c.tab.Root), P4: nColWrite, Comment: c.tab.Name})
 		default:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColRead, Comment: c.tab.Name})
 		}
+		if lp.kind == loopIndex {
+			c.openLoopIndex(l, pl)
+		}
+		l.body = c.addr()
 		switch lp.kind {
-		case loopEq:
-			// codeEqualityTerm, then a single-row lookup.
-			reg := c.newReg()
-			r := c.codeTarget(lp.eq.t.e.Right, reg)
-			// A term found through an equivalence stays when it is
-			// itself one (WHERE_TRANSCONS).
-			if !lp.transcons || !w.isEquivalence(lp.eq.i) {
-				w.disable(lp.eq.i)
-			}
-			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: r})
-		case loopIN:
-			// codeEqualityTerm with an IN: the values from an ephemeral
-			// index, each one a rowid lookup (wherecode.c Case 2).
-			reg := c.newReg()
-			iTab := c.nTab
-			c.nTab++
-			c.codeRhsOfIN(lp.eq.t.e, iTab)
-			first, next := vdbe.OpRewind, vdbe.OpNext
-			if pl.rev {
-				first, next = vdbe.OpLast, vdbe.OpPrev
-			}
-			c.emit(vdbe.Op{Opcode: first, P1: iTab, P2: brk})
-			top := c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: 0, P3: reg})
-			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: reg, P2: cont})
-			w.disable(lp.eq.i)
-			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: cont, P3: reg})
-			l.inCur, l.inOp, l.inTop = iTab, next, top
+		case loopEq, loopIN:
+			// A single-row lookup, of each value for an IN (wherecode.c
+			// Case 2).
+			r := c.codeEqualityTerm(w, l, lp, 0, pl.rev, c.newReg())
+			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: l.nxt, P3: r})
+		case loopIndex:
+			c.indexLoop(w, l, pl, covering)
 		case loopOr:
 			c.orLoop(w, lp.eq.i, f.dupOK, brk, l)
 		default:
@@ -178,16 +198,34 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 					P5: uint16(vdbe.AffNumeric) | vdbe.JumpIfNull})
 			}
 		}
-		for i := range w.terms {
-			t := &w.terms[i]
-			if t.virtual || t.coded {
+		// The other terms: first those that need only the index, before the
+		// row of the table is sought.
+		for pass := 1; pass <= 2; pass++ {
+			if pass == 1 && (l.ix == nil || covering) {
 				continue
 			}
-			c.ifFalse(t.e, cont, vdbe.JumpIfNull)
-			t.coded = true
+			for i := range w.terms {
+				t := &w.terms[i]
+				if t.virtual || t.coded || pass == 1 && !coveredBy(t.e, l.ix) {
+					continue
+				}
+				skip := -1
+				if t.likeCond && l.likeReg != 0 {
+					op := vdbe.OpIf
+					if l.likeBlob != 0 {
+						op = vdbe.OpIfNot
+					}
+					skip = c.emit(vdbe.Op{Opcode: op, P1: l.likeReg})
+				}
+				c.ifFalse(t.e, cont, vdbe.JumpIfNull)
+				if skip >= 0 {
+					c.jumpHere(skip)
+				}
+				t.coded = true
+			}
 		}
 	}
-	l.brk, l.cont = brk, cont
+	l.bodyEnd = c.addr()
 	if loopOp != 0 {
 		l.loopOp, l.loopP1, l.loopStart, l.loopP5 = loopOp, cur, loopStart, 1
 	}
@@ -283,15 +321,351 @@ var moveOps = map[parse.Op]vdbe.Opcode{
 	parse.OpLt: vdbe.OpSeekLT, parse.OpGe: vdbe.OpSeekGE,
 }
 
+// openLoopIndex opens the index of the loop pl: for writing in a one-pass
+// loop, on the cursor the statement writes the index with.
+func (c *compiler) openLoopIndex(l *whereLoop, pl *wherePlan) {
+	l.ix = pl.loop.ix
+	op := vdbe.Op{Opcode: vdbe.OpOpenRead, P2: int(l.ix.Root), P4: c.indexKeyInfo(l.ix)}
+	if l.onePass != onePassOff {
+		l.atIx = slices.Index(c.tab.Indexes, l.ix)
+		op.Opcode, op.P1 = vdbe.OpOpenWrite, l.cur+1+l.atIx
+	} else {
+		op.P1 = c.nTab
+		c.nTab++
+	}
+	if pl.seekEq {
+		op.P5 = vdbe.FlagSeekEq
+	}
+	l.idxCur = op.P1
+	c.emit(op)
+}
+
+// coveredBy is sqlite3ExprCoveredByIndex: e reads no column that is not in ix.
+func coveredBy(e *parse.Expr, ix *schema.Index) bool {
+	if e == nil {
+		return true
+	}
+	if e.Op == parse.OpColumn && e.ColIdx >= 0 && !slices.Contains(ix.Cols, e.ColIdx) {
+		return false
+	}
+	return coveredBy(e.Left, ix) && coveredBy(e.Right, ix) &&
+		!slices.ContainsFunc(e.List, func(x *parse.Expr) bool { return !coveredBy(x, ix) })
+}
+
+// codeEqualityTerm is codeEqualityTerm for the term iEq of lp, whose value
+// goes to the register returned, target if possible.
+func (c *compiler) codeEqualityTerm(w *whereClause, l *whereLoop, lp *wloop, iEq int, rev bool, target int) int {
+	lt := lp.terms[iEq]
+	reg := target
+	switch e := lt.t.e; e.Op {
+	case parse.OpEq, parse.OpIs:
+		reg = c.codeTarget(e.Right, target)
+	case parse.OpIsNull:
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
+	default:
+		c.codeINTerm(l, lp, iEq, rev, target)
+	}
+	// A term found through an equivalence stays when it is itself one
+	// (WHERE_TRANSCONS).
+	if !lp.transcons || !w.isEquivalence(lt.i) {
+		w.disable(lt.i)
+	}
+	return reg
+}
+
+// codeINTerm is codeINTerm: a loop over the values of the IN list of term
+// iEq of lp, from an ephemeral index. The term may be that of later columns
+// of the index too.
+func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target int) {
+	e := lp.terms[iEq].t.e
+	for _, x := range lp.terms[:iEq] {
+		if x.t.e == e {
+			return
+		}
+	}
+	if lp.ix != nil && iEq < len(lp.ix.Cols) && lp.ix.Desc[iEq] {
+		rev = !rev
+	}
+	iTab := c.nTab
+	c.nTab++
+	c.codeRhsOfIN(e, iTab)
+	first, next := vdbe.OpRewind, vdbe.OpNext
+	if rev {
+		first, next = vdbe.OpLast, vdbe.OpPrev
+	}
+	c.emit(vdbe.Op{Opcode: first, P1: iTab})
+	if l.in == nil {
+		l.nxt = c.newLabel()
+	}
+	for i := iEq; i < len(lp.terms); i++ {
+		if lp.terms[i].t.e != e {
+			continue
+		}
+		reg := target + i - iEq
+		in := inLoop{cur: iTab, op: vdbe.OpNoop}
+		in.top = c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P3: reg})
+		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: reg})
+		if i == iEq {
+			in.op, in.base, in.nPrefix = next, target-i, i
+		}
+		l.in = append(l.in, in)
+	}
+	if iEq > 0 {
+		l.earlyOut = true
+		c.emit(vdbe.Op{Opcode: vdbe.OpSeekHit, P1: l.idxCur, P3: iEq})
+	}
+}
+
+// indexAffinity is sqlite3IndexAffinityStr.
+func (c *compiler) indexAffinity(ix *schema.Index) []byte {
+	var aff []byte
+	for _, col := range ix.Cols {
+		a := colAffinity(c.tab.Columns[col].Affinity)
+		aff = append(aff, min(max(a, byte(vdbe.AffBlob)), byte(vdbe.AffNumeric)))
+	}
+	return append(aff, byte(vdbe.AffNumeric)) // the rowid
+}
+
+// keepsAffinity reports whether applying aff changes nothing in a comparison
+// with e: its affinity takes none, or e has the type already
+// (sqlite3ExprNeedsNoAffinityChange).
+func keepsAffinity(e *parse.Expr, aff byte) bool {
+	if compareAffinity(e, aff) == byte(vdbe.AffBlob) || aff == byte(vdbe.AffBlob) {
+		return true
+	}
+	minus := false
+	for e.Op == parse.OpUPlus || e.Op == parse.OpUMinus {
+		minus = minus || e.Op == parse.OpUMinus
+		e = e.Left
+	}
+	switch e.Op {
+	case parse.OpInteger, parse.OpFloat:
+		return aff >= byte(vdbe.AffNumeric)
+	case parse.OpString:
+		return !minus && aff == byte(vdbe.AffText)
+	case parse.OpBlob:
+		return !minus
+	case parse.OpColumn:
+		return aff >= byte(vdbe.AffNumeric) && e.ColIdx < 0
+	}
+	return false
+}
+
+// applyAffinity is codeApplyAffinity: aff on the registers from base, but for
+// those at both ends that take none.
+func (c *compiler) applyAffinity(base int, aff []byte) {
+	for len(aff) > 0 && aff[0] <= byte(vdbe.AffBlob) {
+		base, aff = base+1, aff[1:]
+	}
+	for len(aff) > 1 && aff[len(aff)-1] <= byte(vdbe.AffBlob) {
+		aff = aff[:len(aff)-1]
+	}
+	if len(aff) > 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: base, P2: len(aff), P4: string(aff)})
+	}
+}
+
+// indexLoop is wherecode.c Case 4, a loop over the entries of an index: those
+// whose first columns have the values of the =, IS, IN and IS NULL terms and
+// whose next column is in a range. A NULL in a range is not one of its
+// values. With a covering index the table is not read.
+func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, covering bool) {
+	lp, ix, cur, rev := pl.loop, l.ix, l.idxCur, pl.rev
+	nEq, nKey := lp.nEq, len(ix.Cols)
+	desc := nEq < nKey && ix.Desc[nEq]
+	start, end := lp.btm, lp.top
+	nRange := 0
+	if start.t != nil || end.t != nil {
+		nRange = 1
+	}
+	if end.t != nil && end.t.likeOpt {
+		// The entries in the range are strings, then BLOBs.
+		l.likeReg, l.likeBlob = c.newReg(), b2i(rev != desc)
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: l.likeReg, Comment: "LIKE loop counter"})
+		l.likeTop = c.addr()
+	}
+	pastNull, stopAtNull := false, false
+	if start.t == nil && end.t != nil && nEq < nKey {
+		pastNull = !c.tab.Columns[ix.Cols[nEq]].NotNull
+	}
+	if nEq <= nKey && rev != desc {
+		start, end = end, start
+		pastNull, stopAtNull = stopAtNull, pastNull
+	}
+
+	// codeAllEqualityTerms.
+	base := c.nMem + 1
+	c.nMem += nEq + nRange
+	aff := c.indexAffinity(ix)
+	for j := range nEq {
+		if r := c.codeEqualityTerm(w, l, lp, j, rev, base+j); r != base+j {
+			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: r, P2: base + j})
+		}
+		switch e := lp.terms[j].t.e; e.Op {
+		case parse.OpEq, parse.OpIs:
+			if e.Op == parse.OpEq && canBeNull(e.Right, c.tab) {
+				c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: base + j, P2: l.stop})
+			}
+			if keepsAffinity(e.Right, aff[j]) {
+				aff[j] = byte(vdbe.AffBlob)
+			}
+		}
+	}
+	// bound codes the value of a range's bound after those of the equalities,
+	// and returns the affinity it takes and whether it is in the range.
+	bound := func(x lterm) (byte, bool) {
+		right := x.t.e.Right
+		c.code(right, base+nEq)
+		if x.t.likeOpt { // whereLikeOptimizationStringFixup
+			op := &c.ops[len(c.ops)-1]
+			op.P3, op.P5 = l.likeReg, uint16(l.likeBlob)
+		}
+		if !x.t.vnull && canBeNull(right, c.tab) {
+			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: base + nEq, P2: l.nxt})
+		}
+		a := aff[nEq]
+		if keepsAffinity(right, a) {
+			a = byte(vdbe.AffBlob)
+		}
+		return a, x.t.e.Op == parse.OpLe || x.t.e.Op == parse.OpGe
+	}
+
+	// Seek the first entry.
+	n, startEq := nEq, true
+	startAff := slices.Clone(aff[:nEq])
+	switch {
+	case start.t != nil:
+		var a byte
+		a, startEq = bound(start)
+		startAff = append(startAff, a)
+		w.disable(start.i)
+		n++
+	case pastNull:
+		startEq = false
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})
+		n++
+	}
+	c.applyAffinity(base, startAff)
+	op := vdbe.Op{P1: cur, P2: l.nxt, P3: base, P4: n}
+	switch {
+	case n == 0 && rev:
+		op.Opcode = vdbe.OpLast
+	case n == 0:
+		op.Opcode = vdbe.OpRewind
+	case startEq && rev:
+		op.Opcode = vdbe.OpSeekLE
+	case startEq:
+		op.Opcode = vdbe.OpSeekGE
+	case rev:
+		op.Opcode = vdbe.OpSeekLT
+	default:
+		op.Opcode = vdbe.OpSeekGT
+	}
+	c.emit(op)
+
+	// The end of the range, tested at the top of the loop.
+	n, endEq := nEq, true
+	switch {
+	case end.t != nil:
+		var a byte
+		a, endEq = bound(end)
+		c.applyAffinity(base+nEq, []byte{a})
+		w.disable(end.i)
+		n++
+	case stopAtNull:
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})
+		endEq = false
+		n++
+	}
+	top := c.addr()
+	if n > 0 {
+		op := vdbe.Op{Opcode: vdbe.OpIdxGE, P1: cur, P2: l.nxt, P3: base, P4: n}
+		switch {
+		case endEq && rev:
+			op.Opcode = vdbe.OpIdxLT
+		case endEq:
+			op.Opcode = vdbe.OpIdxGT
+		case rev:
+			op.Opcode = vdbe.OpIdxLE
+		}
+		c.emit(op)
+	}
+	if l.earlyOut {
+		c.emit(vdbe.Op{Opcode: vdbe.OpSeekHit, P1: cur, P2: nEq, P3: nEq})
+	}
+	if !covering {
+		l.deferred = true
+		c.emit(vdbe.Op{Opcode: vdbe.OpDeferredSeek, P1: cur, P3: l.cur})
+	}
+
+	// whereLoopIsOneRow: each combination of IN values has one entry at most.
+	oneRow := l.in != nil && ix.Unique && nEq == nKey
+	for _, x := range lp.terms[:nEq] {
+		oneRow = oneRow && x.t.e.Op != parse.OpIs && x.t.e.Op != parse.OpIsNull
+	}
+	if lp.flags&flagOneRow != 0 || oneRow {
+		return
+	}
+	l.loopOp, l.loopP1, l.loopStart = vdbe.OpNext, cur, top
+	if rev {
+		l.loopOp = vdbe.OpPrev
+	}
+	if !lp.constraint() {
+		l.loopP5 = 1
+	}
+}
+
 // whereEnd is sqlite3WhereEnd: the continue label, Next (or the OR
-// loop's Return), the break label.
+// loop's Return), the next value of each IN loop, the break label, and the
+// second pass of a LIKE range. The body then reads the columns that an index
+// has from it.
 func (c *compiler) whereEnd(l *whereLoop) {
+	end := c.addr()
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {
 		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.loopP1, P2: l.loopStart, P5: l.loopP5})
 	}
-	if l.inOp != 0 {
-		c.emit(vdbe.Op{Opcode: l.inOp, P1: l.inCur, P2: l.inTop})
+	if l.in != nil {
+		c.resolveLabel(l.nxt)
+	}
+	for i := len(l.in) - 1; i >= 0; i-- {
+		in := l.in[i]
+		c.jumpHere(in.top + 1)
+		if in.op != vdbe.OpNoop {
+			if in.nPrefix > 0 && l.earlyOut {
+				c.emit(vdbe.Op{Opcode: vdbe.OpIfNoHope, P1: l.idxCur, P2: c.addr() + 2, P3: in.base, P4: in.nPrefix})
+				// A NULL skips it: the values before do not have their
+				// affinity yet.
+				c.jumpHere(in.top + 1)
+			}
+			c.emit(vdbe.Op{Opcode: in.op, P1: in.cur, P2: in.top})
+		}
+		c.jumpHere(in.top - 1)
+	}
+	c.resolveLabel(l.stop)
+	if l.likeReg != 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: l.likeReg, P2: l.likeTop})
 	}
 	c.resolveLabel(l.brk)
+	if l.ix == nil {
+		return
+	}
+	if l.onePass != onePassOff {
+		// What follows writes the entry.
+		end = l.bodyEnd
+	}
+	for i := l.body; i < end; i++ {
+		op := &c.ops[i]
+		if op.P1 != l.cur {
+			continue
+		}
+		switch op.Opcode {
+		case vdbe.OpColumn:
+			if j := slices.Index(l.ix.Cols, op.P2); j >= 0 {
+				op.P1, op.P2 = l.idxCur, j
+			}
+		case vdbe.OpRowid:
+			op.Opcode, op.P1 = vdbe.OpIdxRowid, l.idxCur
+		}
+	}
 }

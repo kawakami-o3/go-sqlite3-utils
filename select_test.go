@@ -83,6 +83,11 @@ func query(t *testing.T, db, sql string) (cols, rows []string, err error) {
 		return nil, nil, err
 	}
 	defer conn.Close()
+	return queryConn(conn, sql)
+}
+
+// queryConn is query on an open connection.
+func queryConn(conn *sqlite.Conn, sql string) (cols, rows []string, err error) {
 	st, err := conn.Prepare(sql)
 	if err != nil {
 		return nil, nil, err

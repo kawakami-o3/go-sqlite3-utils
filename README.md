@@ -6,13 +6,15 @@ compatibility with the reference `sqlite3`.
 
 Work in progress: today it can run `SELECT` with expressions and `WHERE` on
 ordinary rowid tables, and write with `CREATE TABLE`, `INSERT`, `UPDATE` and
-`DELETE`, which keep the indexes of a table in step. `Open` creates the file
+`DELETE`, which keep the indexes of a table in step. A `WHERE` searches the
+index that `sqlite3` would choose. `Open` creates the file
 if it does not exist, and opens a file it cannot write read-only. What is not
 implemented yet (views, `CREATE INDEX`, `WITHOUT ROWID` tables, WAL databases,
 ...) returns an error starting with "unsupported:" and leaves the file
-unchanged. So does a statement for which `sqlite3` would read an index; the
-error has its line of `EXPLAIN QUERY PLAN`, such as
-`unsupported: SEARCH t USING INDEX tab (a=?)`.
+unchanged. So does a statement for which `sqlite3` would use the order of an
+index instead of sorting, or an index for one side of an `OR`; the error has
+its line of `EXPLAIN QUERY PLAN`, such as
+`unsupported: SCAN t USING INDEX tab`.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
 that fails in a transaction is undone alone, but for the errors that end the

@@ -7,9 +7,9 @@ import (
 )
 
 // Delete removes the row or index entry the cursor is on
-// (sqlite3BtreeDelete, 82600). With savePosition (BTREE_SAVEPOSITION, for
-// a table) the next Next moves to the row after the deleted one; otherwise
-// the cursor is left nowhere.
+// (sqlite3BtreeDelete, 82600). With savePosition (BTREE_SAVEPOSITION) the
+// next Next moves to the one after the deleted one; otherwise the cursor is
+// left nowhere.
 //
 // An entry of an interior page of an index is replaced by the one before
 // it, which is always the last of a leaf below.
@@ -24,13 +24,6 @@ func (c *Cursor) Delete(savePosition bool) error {
 		return errors.New("btree: cursor is not on a row")
 	}
 	leaf := &c.stack[len(c.stack)-1]
-	var rowid int64
-	if !c.index {
-		var err error
-		if rowid, err = leaf.key(leaf.idx); err != nil {
-			return err
-		}
-	}
 	b := newBtFor(c)
 	// The cursor's path, which it holds while the cell goes and through
 	// balance.
@@ -58,8 +51,11 @@ func (c *Cursor) Delete(savePosition bool) error {
 	// saves the key to seek it again (saveCursorKey).
 	bPreserve := 0
 	if savePosition {
-		if pg.nFree+pg.cellSize(pg.data[pCell:])+2 > b.usable*2/3 || pg.nCell == 1 {
+		if !pg.leaf || pg.nFree+pg.cellSize(pg.data[pCell:])+2 > b.usable*2/3 || pg.nCell == 1 {
 			bPreserve = 1
+			if err := c.saveKey(); err != nil {
+				return err
+			}
 		} else {
 			bPreserve = 2
 		}
@@ -171,7 +167,6 @@ func (c *Cursor) Delete(savePosition bool) error {
 	c.rootHeld = true
 	c.validNKey, c.atLast = false, false
 	c.eof = true
-	c.savedKey = rowid
 	if bPreserve == 1 {
 		c.releaseAll()
 		c.requireSeek = true

@@ -315,16 +315,6 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		if !x.found(vm.regs[op.P3:op.P3+n], n) {
 			vm.pc = op.P2
 		}
-	case OpIdxLE:
-		// The current record against the P4 registers from P3, equal
-		// prefixes counting as smaller (default_rc -1): jump when the
-		// record is at most the key.
-		x := vm.cursors[op.P1].index
-		n := op.P4.(int)
-		res := -recordCompare(x.cur().vals, vm.regs[op.P3:op.P3+n], x.ki, n, -1)
-		if res > 0 {
-			vm.pc = op.P2
-		}
 	case OpLast:
 		c := vm.cursors[op.P1]
 		c.invalidate()
@@ -358,6 +348,9 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		}
 	case OpSeekLT, OpSeekLE:
 		c := vm.cursors[op.P1]
+		if c.ki != nil {
+			return true, vm.seekIndex(c, op)
+		}
 		c.invalidate()
 		key, orEqual, how := seekKeyBack(vm.regs[op.P3], op.Opcode == OpSeekLE)
 		var err error

@@ -335,7 +335,6 @@ func TestOrderByErrors(t *testing.T) {
 		"SELECT id FROM v WHERE i IS NULL AND t = 'a' ORDER BY t, i, r",
 		"SELECT * FROM ix ORDER BY b",
 		"SELECT * FROM ix ORDER BY b DESC LIMIT 1",
-		"SELECT a FROM ix ORDER BY a",
 		"SELECT a FROM ix ORDER BY c, b",
 		"SELECT id FROM v WHERE (i = 3 OR i = 3) ORDER BY i, t",
 		"SELECT t FROM v ORDER BY abs(t)",
@@ -352,6 +351,7 @@ func TestOrderByErrors(t *testing.T) {
 	}
 	// Tables whose indexes sqlite3 does not use are read as it reads them.
 	diffQueries(t, db, []string{
+		"SELECT a FROM ix ORDER BY a",
 		"SELECT a, b FROM ix ORDER BY rowid DESC",
 		"SELECT b FROM ix WHERE a > 0 ORDER BY a",
 		"SELECT a FROM ix ORDER BY a + 1, b",

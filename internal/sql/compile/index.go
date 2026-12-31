@@ -62,19 +62,20 @@ func (c *compiler) allocIndexRegs(ix *schema.Index) int {
 }
 
 // openIndexes is the indexes' part of sqlite3OpenTableAndIndices, for
-// those with registers in regs, or all when regs is nil.
-func (c *compiler) openIndexes(t *schema.Table, cur int, regs []int) {
+// those with registers in regs, or all when regs is nil. The WHERE loop has
+// opened the one at place open of the list already (-1 for none).
+func (c *compiler) openIndexes(t *schema.Table, cur int, regs []int, open int) {
 	for i, ix := range t.Indexes {
-		if regs == nil || regs[i] != 0 {
+		if i != open && (regs == nil || regs[i] != 0) {
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur + 1 + i, P2: int(ix.Root), P4: c.indexKeyInfo(ix)})
 		}
 	}
 }
 
 // openIndexesOnce opens the indexes inside a loop over the table.
-func (c *compiler) openIndexesOnce(t *schema.Table, cur int, regs []int) {
+func (c *compiler) openIndexesOnce(t *schema.Table, cur int, regs []int, open int) {
 	once := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
-	c.openIndexes(t, cur, regs)
+	c.openIndexes(t, cur, regs, open)
 	// sqlite3VdbeJumpHereOrPopInst.
 	if c.addr() == once+1 {
 		c.ops = c.ops[:once]
@@ -186,18 +187,19 @@ func (c *compiler) insertIndexes(t *schema.Table, cur int, regs []int, p5 uint16
 
 // deleteIndexes is sqlite3GenerateRowIndexDelete: it deletes the entries
 // of the row the table's cursor is on, from the indexes with registers in
-// regs, or from all when regs is nil.
+// regs, or from all when regs is nil, but not from the one at place noSeek of
+// the list, whose cursor is on the entry already (-1 for none).
 //
 // A column that the index before has at the same place is not read again
 // when the key goes to the same registers, which depends on how sqlite3
 // reuses registers (sqlite3GetTempRange and sqlite3ReleaseTempRange). What
 // the code before left for reuse makes no difference: at most three
 // registers, the arguments of a function.
-func (c *compiler) deleteIndexes(t *schema.Table, cur int, regs []int) {
+func (c *compiler) deleteIndexes(t *schema.Table, cur int, regs []int, noSeek int) {
 	var prior *schema.Index
 	var priorReg, tempReg, rangeReg, nRange int
 	for i, ix := range t.Indexes {
-		if regs != nil && regs[i] == 0 {
+		if regs != nil && regs[i] == 0 || i == noSeek {
 			continue
 		}
 		nCol := indexKeyLen(ix)

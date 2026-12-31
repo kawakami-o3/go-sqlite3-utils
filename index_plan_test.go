@@ -1,15 +1,18 @@
 package sqlite3utils_test
 
 import (
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"math/rand"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	sqlite "github.com/kawakami-o3/go-sqlite3-utils"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
 )
 
@@ -22,10 +25,15 @@ var (
 // of a statement for which this package chose it.
 var indexPlan = regexp.MustCompile(`(SEARCH|SCAN) \w+ USING (COVERING )?INDEX .*`)
 
-// comparePlans checks each statement against sqlite3: one for which sqlite3
-// uses an index is refused with that plan, and another has its opcodes. It
-// returns how many had an index, had none, and were refused without one.
-func comparePlans(t *testing.T, setup string, stmts []string) (indexed, coded, refused int) {
+// planCounts are the statements comparePlans compared: those coded with and
+// without an index, and those refused for their plan and otherwise.
+type planCounts struct{ indexed, other, plans, refused int }
+
+// comparePlans checks each statement against sqlite3: it has the same
+// opcodes, rows and errors, or it is refused for a plan on an index that
+// sqlite3 has too. The SELECTs run first, then the others, which leave the
+// same file.
+func comparePlans(t *testing.T, setup string, stmts []string) (n planCounts) {
 	t.Helper()
 	b := sqlitecli.NewDB(t, setup)
 	a := filepath.Join(t.TempDir(), "go.db")
@@ -39,6 +47,7 @@ func comparePlans(t *testing.T, setup string, stmts []string) (indexed, coded, r
 		t.Fatalf("sqlite3: %q\n%s", msgs, setup)
 	}
 	parts := strings.Split(stdout, marker+"\n")[1:]
+	var reads, writes []string
 	for i, s := range stmts {
 		eqp := parts[2*i]
 		var plans, want []string
@@ -55,24 +64,94 @@ func comparePlans(t *testing.T, setup string, stmts []string) (indexed, coded, r
 		msg := strings.TrimPrefix(errString(err), "unsupported: ")
 		switch {
 		case indexPlan.MatchString(msg):
-			indexed++
+			n.plans++
 			if !slices.Contains(plans, msg) {
 				t.Errorf("%s\n got  %s\n want %s\n%s", s, msg, eqp, setup)
 			}
-		case plans != nil:
-			t.Errorf("%s\n got  no index (%v)\n want %s\n%s", s, err, eqp, setup)
 		case err == nil:
-			coded++
+			if plans != nil {
+				n.indexed++
+			} else {
+				n.other++
+			}
 			if !slices.Equal(got, want) {
 				t.Errorf("EXPLAIN %s\n got  %v\n want %v\n%s", s, got, want, setup)
 			}
-		case strings.HasPrefix(err.Error(), "unsupported: "):
-			refused++
+			if strings.HasPrefix(s, "SELECT") {
+				reads = append(reads, s)
+			} else {
+				writes = append(writes, s)
+			}
+		case plans == nil && strings.HasPrefix(err.Error(), "unsupported: "):
+			n.refused++
 		default:
-			t.Errorf("%s: %v\n%s", s, err, setup)
+			t.Errorf("%s: %v\n want %s\n%s", s, err, eqp, setup)
 		}
 	}
-	return indexed, coded, refused
+
+	conn := openConn(t, a)
+	script = ".bail off\n" + cliPrelude + ".mode quote\n.separator \"\\037\"\n"
+	for _, s := range reads {
+		script += ".print " + marker + "\n" + s + ";\n"
+	}
+	stdout, msgs = sqlitecli.RunBoth(t, b, script)
+	if len(msgs) > 0 {
+		t.Fatalf("sqlite3: %q\n%s", msgs, setup)
+	}
+	for i, part := range strings.Split(stdout, marker+"\n")[1:] {
+		want := splitLines(part)
+		for k, line := range want {
+			want[k] = encodeQuoted(t, line)
+		}
+		_, got, err := queryConn(conn, reads[i])
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: %v\n got  %d %v\n want %d %v\n%s", reads[i], err, len(got), got, len(want), want, setup)
+		}
+	}
+	for _, s := range writes {
+		_, want := sqlitecli.RunBoth(t, b, cliPrelude+s+";\n")
+		if got := errString(conn.Exec(s)); got != strings.Join(want, "\n") {
+			t.Errorf("%s: err = %q, want %q\n%s", s, got, want, setup)
+		}
+		if string(readFile(t, a)) != string(readFile(t, b)) {
+			t.Fatalf("%s: the files differ\n%s", s, setup)
+		}
+	}
+	return n
+}
+
+// encodeQuoted turns a row of the shell's quote mode into the form of encode.
+func encodeQuoted(t *testing.T, line string) string {
+	t.Helper()
+	var vals []string
+	for _, f := range strings.Split(line, unitSep) {
+		var v sqlite.Value
+		switch {
+		case f == "NULL":
+		case f[0] == '\'':
+			v = sqlite.Value{Type: sqlite.Text, Bytes: []byte(strings.ReplaceAll(f[1:len(f)-1], "''", "'"))}
+		case f[0] == 'x' || f[0] == 'X':
+			b, err := hex.DecodeString(f[2 : len(f)-1])
+			if err != nil {
+				t.Fatalf("%q: %v", line, err)
+			}
+			v = sqlite.Value{Type: sqlite.Blob, Bytes: b}
+		case strings.ContainsAny(f, ".e"):
+			x, err := strconv.ParseFloat(f, 64)
+			if err != nil {
+				t.Fatalf("%q: %v", line, err)
+			}
+			v = sqlite.Value{Type: sqlite.Real, Float: x}
+		default:
+			x, err := strconv.ParseInt(f, 10, 64)
+			if err != nil {
+				t.Fatalf("%q: %v", line, err)
+			}
+			v = sqlite.Value{Type: sqlite.Integer, Int: x}
+		}
+		vals = append(vals, encode(v))
+	}
+	return strings.Join(vals, "|")
 }
 
 // planScript makes a random table with indexes, and statements for it.
@@ -88,10 +167,12 @@ func planScript(rnd *rand.Rand) (setup string, stmts []string) {
 		return strings.Join(s, ", ")
 	}
 	var defs []string
+	ipk := false
 	for i, n := range names {
 		typ := pick("", "", "INT", "TEXT", "TEXT", "REAL", "NUMERIC", "BLOB", "VARCHAR", "VARCHAR(40)", "CHAR(3)", "BLOB(100)", "BLOB (9)", "VARCHAR(9000)")
 		if i == 0 && rnd.Intn(3) == 0 {
 			defs = append(defs, n+" INTEGER PRIMARY KEY")
+			ipk = true
 			continue
 		}
 		defs = append(defs, n+" "+typ+pick("", "", "", " NOT NULL", " UNIQUE", " UNIQUE NOT NULL")+coll())
@@ -111,10 +192,26 @@ func planScript(rnd *rand.Rand) (setup string, stmts []string) {
 	if rnd.Intn(5) == 0 {
 		defs = append(defs, "UNIQUE("+keys()+")")
 	}
-	setup = "CREATE TABLE t(" + strings.Join(defs, ", ") + ");\n"
+	setup = fmt.Sprintf("PRAGMA page_size=%d;\n", []int{512, 512, 1024, 4096}[rnd.Intn(4)]) + "CREATE TABLE t(" + strings.Join(defs, ", ") + ");\n"
 	for i := range 1 + rnd.Intn(4) {
 		setup += fmt.Sprintf("CREATE %sINDEX i%d ON t(%s);\n", pick("", "", "", "UNIQUE "), i, keys())
 	}
+	// The rows: values that the statements look for, and others that make
+	// the trees grow, some with overflow pages. Those that break a
+	// constraint are left out.
+	long := pick("''", "''", "hex(zeroblob(100))", "hex(zeroblob(i % 7 * 90))")
+	vals := []string{}
+	for i := range names {
+		k := []int{1, 3, 5, 7, 11, 13, 17}[rnd.Intn(7)]
+		if i == 0 && ipk {
+			vals = append(vals, fmt.Sprintf("(i * %d) %% 1009 - 3", k))
+			continue
+		}
+		vals = append(vals, fmt.Sprintf("CASE i * %d %% %d WHEN 0 THEN 1 WHEN 1 THEN NULL WHEN 2 THEN 'abc' WHEN 3 THEN 'ab' || i || %s "+
+			"WHEN 4 THEN i %% 9 WHEN 5 THEN x'01' WHEN 6 THEN CAST('ab' || i AS BLOB) WHEN 7 THEN 'ABc' || i %% 4 WHEN 8 THEN i / 2.0 WHEN 9 THEN '7' ELSE i END", k, 8+rnd.Intn(8), long))
+	}
+	setup += fmt.Sprintf("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < %d) INSERT OR IGNORE INTO t(%s) SELECT %s FROM s;\n",
+		[]int{1, 10, 100, 400}[rnd.Intn(4)], strings.Join(names, ", "), strings.Join(vals, ", "))
 	col := func() string {
 		if rnd.Intn(9) == 0 {
 			return "rowid"
@@ -214,8 +311,8 @@ func planScript(rnd *rand.Rand) (setup string, stmts []string) {
 	return setup, stmts
 }
 
-// TestIndexPlansRandom compares the plans of random statements on random
-// tables with indexes.
+// TestIndexPlansRandom compares random statements on random tables with
+// indexes.
 func TestIndexPlansRandom(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -223,8 +320,7 @@ func TestIndexPlansRandom(t *testing.T) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
 			t.Parallel()
 			setup, stmts := planScript(rand.New(rand.NewSource(int64(seed))))
-			indexed, coded, refused := comparePlans(t, setup, stmts)
-			t.Logf("%d with an index, %d without, %d refused", indexed, coded, refused)
+			t.Logf("%+v", comparePlans(t, setup, stmts))
 		})
 	}
 }

@@ -27,8 +27,9 @@ const cmpNotNull = 0x90
 //	           checks] → MakeRecord → NotExists → [IdxDelete] → Delete
 //	           → [IdxInsert] → Insert → Next …
 //
-// Only the indexes whose entries change are updated: those on a column that
-// is set, or all when the rowid is.
+// A loop on an index whose entries change takes two passes too, both opened
+// with OpenWrite. Only the indexes whose entries change are updated: those on
+// a column that is set, or all when the rowid is.
 func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(u)
 	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
@@ -171,36 +172,42 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if l == nil {
 		return nil, c.err
 	}
-	if l.onePass != onePassSingle {
+	onePass := l.onePass
+	if onePass != onePassSingle {
 		c.multiWrite = true // sqlite3MultiWrite (update.c 769)
+	}
+	if onePass == onePassMulti && l.atIx >= 0 && regIdx[l.atIx] != 0 {
+		// The loop is on an index whose entries change: the rows are
+		// collected first, so as not to meet one again.
+		onePass = onePassOff
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: regOldRowid})
 	regRec := regRowSet
-	if l.onePass == onePassOff {
+	if onePass == onePassOff {
 		regRec = c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: iEph, P2: regRowSet, P3: regOldRowid})
 	} else {
 		// sqlite3VdbeChangeToNoop keeps the operands.
 		c.ops[addrOpen].Opcode = vdbe.OpNoop
 	}
-	if l.onePass != onePassMulti {
+	if onePass != onePassMulti {
 		c.whereEnd(l)
 	}
 
 	// sqlite3OpenTableAndIndices (the one-pass loop has the table open),
 	// then the top of the update loop.
 	addrTop := 0
-	if l.onePass != onePassOff {
-		if l.onePass == onePassMulti {
+	if onePass != onePassOff {
+		if onePass == onePassMulti {
 			labelContinue = c.newLabel()
-			c.openIndexesOnce(t, cur, regIdx)
+			c.openIndexesOnce(t, cur, regIdx, l.atIx)
 		} else {
-			c.openIndexes(t, cur, regIdx)
+			c.openIndexes(t, cur, regIdx, l.atIx)
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regOldRowid, P2: labelBreak})
 	} else {
 		c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: nCol, Comment: t.Name})
-		c.openIndexes(t, cur, regIdx)
+		c.openIndexes(t, cur, regIdx, -1)
 		c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: iEph, P2: labelBreak})
 		labelContinue = c.newLabel()
 		addrTop = c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: iEph, P2: regOldRowid})
@@ -213,6 +220,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	}
 	// The new row: NULL for the INTEGER PRIMARY KEY, the SET expression,
 	// or the column as it is.
+	finishSeek := l.deferred
 	for i := 0; i < nCol; i++ {
 		k := regNew + i
 		switch {
@@ -222,6 +230,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 			c.code(u.Set[xref[i]].Expr, k)
 		default:
 			c.codeColumn(i, k)
+			finishSeek = false // reading the column does it
 		}
 	}
 
@@ -254,19 +263,22 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if chngRowid {
 		c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: cur, P2: labelContinue, P3: regOldRowid})
 	}
-	c.deleteIndexes(t, cur, regIdx)
+	c.deleteIndexes(t, cur, regIdx, -1)
+	if finishSeek {
+		c.emit(vdbe.Op{Opcode: vdbe.OpFinishSeek, P1: cur})
+	}
 	if chngRowid {
 		c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: cur})
 	}
 	// sqlite3CompleteInsertion.
 	c.insertIndexes(t, cur, regIdx, 0)
 	p5 := uint16(vdbe.FlagNChange | vdbe.FlagIsUpdate)
-	if l.onePass == onePassMulti {
+	if onePass == onePassMulti {
 		p5 |= vdbe.FlagSavePosition
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regNewRowid, P4: t.Name, P5: p5})
 
-	switch l.onePass {
+	switch onePass {
 	case onePassSingle:
 	case onePassMulti:
 		c.resolveLabel(labelContinue)
