@@ -232,36 +232,26 @@ type planner struct {
 func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 	if c.tab != nil && !c.analyzed && c.lateRefusal == nil {
 		pl := c.planWith(w, r, c.tab.Indexes)
-		if l := pl.loop; l.kind != loopIndex || !r.orSub && (l.flags&flagOneRow != 0 || !pl.usesOrder(r)) {
+		if l := pl.loop; l.kind != loopIndex || !r.orSub {
 			// A min() may start among the NULLs (WHERE_ORDERBY_MIN).
 			isMin := r.mode == minMaxMode && r.orderBy[0].flags&vdbe.OrderDesc == 0
-			pl.seekEq = l.constraint() && l.flags&(flagBtm|flagTop) == 0 && !isMin
+			pl.seekEq = l.constraint() && l.flags&(flagBtm|flagTop) == 0 && !l.bigNull && !isMin && pl.distinct != distinctOrdered
 			return pl
 		}
-		c.refuseAfterErrors(fmt.Errorf("unsupported: %s", c.explainLoop(pl.loop, r)))
+		c.refuseAfterErrors(fmt.Errorf("unsupported: %s", c.explainLoop(pl.loop)))
 	}
 	return c.planWith(w, r, nil)
 }
 
-// usesOrder reports whether the statement relies on the order of the rows:
-// for its ORDER BY or a part of it, or for its groups, its DISTINCT, or its
-// min() or max().
-func (pl *wherePlan) usesOrder(r planReq) bool {
-	return pl.distinct == distinctOrdered || pl.inner || pl.loop.bigNull ||
-		pl.nOBSat > 0 && r.orderBy != nil && (r.mode == 0 || pl.nOBSat == len(r.orderBy))
-}
-
 // explainLoop is what EXPLAIN QUERY PLAN prints for a loop on an index
 // (sqlite3WhereAddExplainText).
-func (c *compiler) explainLoop(l *wloop, r planReq) string {
+func (c *compiler) explainLoop(l *wloop) string {
 	verb := "SCAN"
-	if l.nEq > 0 || l.flags&(flagBtm|flagTop) != 0 || r.mode == minMaxMode {
+	if l.nEq > 0 || l.flags&(flagBtm|flagTop) != 0 {
 		verb = "SEARCH"
 	}
 	covering := ""
-	// A one-pass loop goes to the table for each row.
-	onePass := r.desire == onePassMulti || r.desire == onePassSingle && l.flags&flagOneRow != 0
-	if l.flags&flagCovering != 0 && !onePass {
+	if l.flags&flagCovering != 0 {
 		covering = "COVERING "
 	}
 	column := func(j int) string {
@@ -356,6 +346,11 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 	}
 	best, isOrdered, rev := p.solve(0)
 	if p.orderBy != nil {
+		if p.mode&distinctByMode == 0 && best.kind == loopIndex && best.flags&flagOneRow == 0 {
+			// The first pass looks for an ordered inner loop too, which may
+			// leave WHERE_BIGNULL_SORT on its loop.
+			p.orderedBy(best, p.orderBy, minMaxMode)
+		}
 		// whereInterstageHeuristic: after an equality or IN loop, the
 		// loops without a constraint are left out of the second pass.
 		if best.flags&(flagEq|flagIn|flagNull) != 0 {
@@ -384,8 +379,9 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 			pl.rev = rev
 			pl.ordered = p.mode&minMaxMode != 0 && isOrdered == 1
 			if isOrdered <= 0 && best.kind == loopIndex && best.flags&flagOneRow == 0 {
-				n, _ := p.orderedBy(best, p.orderBy, minMaxMode) // WHERE_ORDERBY_LIMIT
-				pl.inner = n == len(p.orderBy)
+				if n, rev := p.orderedBy(best, p.orderBy, minMaxMode); n == len(p.orderBy) { // WHERE_ORDERBY_LIMIT
+					pl.inner, pl.rev = true, rev
+				}
 			}
 		}
 		if r.sortByGroup && isOrdered == len(p.orderBy) {
@@ -1227,7 +1223,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, b
 	if orderDistinct {
 		// The terms that read only the table or nothing.
 		for j, u := range terms {
-			if !sat[j] && (usesTable(u.e) || exprConst(u.e, false)) {
+			if !sat[j] && (usesTable(u.e) && !u.agg || exprConst(u.e, false)) {
 				sat[j] = true
 			}
 		}

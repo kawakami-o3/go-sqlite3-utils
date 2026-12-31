@@ -372,27 +372,23 @@ func (c *compiler) plainSelect(q *query, o *selOut, nColUsed int, limit *parse.E
 	if o.dist != nil {
 		o.dist.kind = pl.distinct
 	}
-	partly := false
 	if o.sort != nil {
 		if pl.nOBSat == len(q.terms) {
 			c.toNoop(o.sort.addrIndex)
 			o.sort = nil
 		} else {
-			partly = pl.nOBSat > 0
+			o.sort.nOBSat = pl.nOBSat
 		}
 	}
 	l := c.whereBegin(w, pl, whereFlags{}, nColUsed, 0)
 	if l == nil {
 		return false
 	}
+	if o.sort != nil && pl.inner {
+		o.sort.full = l.nxt // sqlite3WhereOrderByLimitOptLabel
+	}
 	c.innerLoop(o, l.cont, l.brk)
 	c.whereEnd(l)
-	if partly {
-		// Block sorting (SequenceTest, Compare, ResetSorter, ...) is not
-		// implemented. The caller refuses the statement past the errors
-		// sqlite3 reports while coding it (an INSERT's value count too).
-		c.unsupported = fmt.Errorf("unsupported: ORDER BY partly satisfied by WHERE equalities")
-	}
 	return true
 }
 
@@ -433,12 +429,13 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 		c.nMem += len(cols)
 	}
 	o.base = base
-	// With a sort and no DISTINCT, a result column that an ORDER BY term
-	// copies is not loaded (SQLITE_ECEL_OMITREF): the sorter key holds it.
+	// With a sort and no DISTINCT, a result column that an ORDER BY term in
+	// the sorter key copies is not loaded (SQLITE_ECEL_OMITREF): the key
+	// holds it.
 	obCol := make([]int, len(cols))
 	o.obCol = obCol
 	if sort != nil && dist == nil {
-		for i, t := range sort.terms {
+		for i, t := range sort.terms[sort.nOBSat:] {
 			if t.col > 0 {
 				obCol[t.col-1] = i + 1
 			}
@@ -462,12 +459,17 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 			k++
 		}
 	}
+	// With all result columns loaded, the ORDER BY terms that copy one copy its
+	// register (SQLITE_ECEL_REF).
+	regOrig := 0
 	if sort != nil && dist == nil && o.iLimit != 0 && nPrefixReg > 0 {
 		sort.deferred = loadRow
 	} else {
 		loadRow()
+		if nData == len(cols) {
+			regOrig = base
+		}
 	}
-	regOrig := 0
 	if dist != nil {
 		var exprs []*parse.Expr
 		for _, rc := range cols {
@@ -478,9 +480,6 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 		if sort == nil {
 			c.codeOffset(o.iOffset, cont)
 		}
-		// No result column is omitted: the ORDER BY terms that copy one
-		// copy its register (SQLITE_ECEL_REF).
-		regOrig = base
 	}
 	switch {
 	case sort != nil:

@@ -331,12 +331,6 @@ func TestOrderByErrors(t *testing.T) {
 	diffQueries(t, db, queries)
 	// What is refused, past the errors.
 	for _, q := range []string{
-		"SELECT id FROM v WHERE i = 3 ORDER BY i, t",
-		"SELECT id FROM v WHERE i IS NULL AND t = 'a' ORDER BY t, i, r",
-		"SELECT * FROM ix ORDER BY b",
-		"SELECT * FROM ix ORDER BY b DESC LIMIT 1",
-		"SELECT a FROM ix ORDER BY c, b",
-		"SELECT id FROM v WHERE (i = 3 OR i = 3) ORDER BY i, t",
 		"SELECT t FROM v ORDER BY abs(t)",
 		"SELECT t FROM v LIMIT abs(1)",
 		"SELECT t FROM v LIMIT 1 UNION ALL SELECT 1",
@@ -349,8 +343,15 @@ func TestOrderByErrors(t *testing.T) {
 			t.Errorf("%s: err = %v, want unsupported", q, err)
 		}
 	}
-	// Tables whose indexes sqlite3 does not use are read as it reads them.
+	// Terms that the WHERE or an index satisfies, and tables whose indexes
+	// sqlite3 does not use.
 	diffQueries(t, db, []string{
+		"SELECT id FROM v WHERE i = 3 ORDER BY i, t",
+		"SELECT id FROM v WHERE i IS NULL AND t = 'a' ORDER BY t, i, r",
+		"SELECT * FROM ix ORDER BY b",
+		"SELECT * FROM ix ORDER BY b DESC LIMIT 1",
+		"SELECT a FROM ix ORDER BY c, b",
+		"SELECT id FROM v WHERE (i = 3 OR i = 3) ORDER BY i, t",
 		"SELECT a FROM ix ORDER BY a",
 		"SELECT a, b FROM ix ORDER BY rowid DESC",
 		"SELECT b FROM ix WHERE a > 0 ORDER BY a",

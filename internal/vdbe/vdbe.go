@@ -137,6 +137,8 @@ const (
 	OpFinishSeek
 	OpSeekHit
 	OpIfNoHope
+	OpSequenceTest
+	OpResetSorter
 )
 
 var opNames = [...]string{
@@ -260,6 +262,8 @@ var opNames = [...]string{
 	OpFinishSeek:    "FinishSeek",
 	OpSeekHit:       "SeekHit",
 	OpIfNoHope:      "IfNoHope",
+	OpSequenceTest:  "SequenceTest",
+	OpResetSorter:   "ResetSorter",
 }
 
 func (o Opcode) String() string {

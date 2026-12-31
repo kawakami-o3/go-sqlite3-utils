@@ -229,6 +229,12 @@ func (x *index) del() {
 	}
 }
 
+// clear is OP_ResetSorter on the index: it is empty, and the cursor at EOF.
+func (x *index) clear() {
+	x.blocks = nil
+	x.b, x.i = 0, 0
+}
+
 // decodeRow caches the fields of the row under c for OP_Column: the
 // current record of an index, the record in the register of a pseudo
 // cursor, or the B-tree row. An index at EOF has no row (nullRow): every
@@ -377,6 +383,21 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		c := vm.cursors[op.P1]
 		vm.regs[op.P2] = intVal(c.seq)
 		c.seq++
+	case OpSequenceTest:
+		c := vm.cursors[op.P1]
+		if c.seq == 0 {
+			vm.pc = op.P2
+		}
+		c.seq++
+	case OpResetSorter:
+		// The sequence number goes on: it tells the first row of all.
+		c := vm.cursors[op.P1]
+		if c.sorter != nil {
+			c.sorter.recs = nil
+			break
+		}
+		c.invalidate()
+		c.index.clear()
 	case OpIfNotZero:
 		if r := &vm.regs[op.P1]; r.Int != 0 {
 			if r.Int > 0 {

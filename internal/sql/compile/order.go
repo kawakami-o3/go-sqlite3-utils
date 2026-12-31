@@ -23,6 +23,10 @@ type orderTerm struct {
 	// col is iOrderByCol: the result column (from 1) the term is a copy
 	// of, or 0.
 	col int
+	// agg is set for the argument of an aggregate, whose columns are
+	// TK_AGG_COLUMN: sqlite3WhereExprUsage does not see that it reads the
+	// table.
+	agg bool
 }
 
 // resolveLimit resolves LIMIT and OFFSET, which may name nothing
@@ -362,6 +366,14 @@ type sortCtx struct {
 	addrIndex int  // addrSortIndex: the OpenEphemeral, or -1
 	useSorter bool // SORTFLAG_UseSorter
 	labelDone int
+	// nOBSat is the number of leading terms the loop delivers in order. The
+	// rows are then sorted by the others in groups that have the same values
+	// of these, and the code that outputs a group is a subroutine at bkOut
+	// with its return address in register regReturn.
+	nOBSat, bkOut, regReturn int
+	// full is labelOBLopt: where to go on when a LIMIT's index is full and
+	// the row is after all of it; 0 for the next row.
+	full int
 	// deferred is pDeferredRowLoad: the result columns are coded in
 	// makeSorterRecord.
 	deferred func()
@@ -398,9 +410,9 @@ func (c *compiler) codeOffset(iOffset, cont int) {
 	}
 }
 
-// pushOntoSorter is pushOntoSorter with nOBSat 0: the ORDER BY key, the
-// sequence number of a LIMIT's index, and the nData result registers from
-// regData go into one record.
+// pushOntoSorter is pushOntoSorter: the ORDER BY key without the terms the
+// loop satisfies, the sequence number of a LIMIT's index, and the nData result
+// registers from regData go into one record.
 func (c *compiler) pushOntoSorter(s *sortCtx, regData, regOrigData, nData, nPrefixReg, iLimit, iOffset int) {
 	bSeq := 0
 	if !s.useSorter {
@@ -437,25 +449,57 @@ func (c *compiler) pushOntoSorter(s *sortCtx, regData, regOrigData, nData, nPref
 	if nPrefixReg == 0 && nData > 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpMove, P1: regData, P2: regBase + nExpr + bSeq, P3: nData})
 	}
+	makeRecord := func() int { // makeSorterRecord
+		r := c.newReg()
+		if s.deferred != nil {
+			s.deferred()
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regBase + s.nOBSat, P2: nBase - s.nOBSat, P3: r})
+		return r
+	}
+	regRecord := 0
+	if s.nOBSat > 0 {
+		// A row that starts a new group: output the last one.
+		regRecord = makeRecord()
+		prev := c.nMem + 1
+		c.nMem += s.nOBSat
+		var first int
+		if bSeq != 0 {
+			first = c.emit(vdbe.Op{Opcode: vdbe.OpIfNot, P1: regBase + nExpr})
+		} else {
+			first = c.emit(vdbe.Op{Opcode: vdbe.OpSequenceTest, P1: s.cursor})
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpCompare, P1: prev, P2: regBase, P3: s.nOBSat, P4: c.keyInfo(s.terms[:s.nOBSat])})
+		open := &c.ops[s.addrIndex]
+		open.P2, open.P4 = nExpr-s.nOBSat+bSeq+nData, c.keyInfo(s.terms[s.nOBSat:])
+		jump := c.addr()
+		c.emit(vdbe.Op{Opcode: vdbe.OpJump, P1: jump + 1, P3: jump + 1})
+		s.bkOut, s.regReturn = c.newLabel(), c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: s.regReturn, P2: s.bkOut})
+		c.emit(vdbe.Op{Opcode: vdbe.OpResetSorter, P1: s.cursor})
+		if iLimit > 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpIfNot, P1: iLimit, P2: s.labelDone})
+		}
+		c.jumpHere(first)
+		c.emit(vdbe.Op{Opcode: vdbe.OpMove, P1: regBase, P2: prev, P3: s.nOBSat})
+		c.jumpHere(jump)
+	}
 	iSkip := -1
 	if iLimit > 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpIfNotZero, P1: iLimit, P2: c.addr() + 4})
 		c.emit(vdbe.Op{Opcode: vdbe.OpLast, P1: s.cursor})
-		iSkip = c.emit(vdbe.Op{Opcode: vdbe.OpIdxLE, P1: s.cursor, P3: regBase, P4: nExpr})
+		iSkip = c.emit(vdbe.Op{Opcode: vdbe.OpIdxLE, P1: s.cursor, P2: s.full, P3: regBase + s.nOBSat, P4: nExpr - s.nOBSat})
 		c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: s.cursor})
 	}
-	// makeSorterRecord.
-	regRecord := c.newReg()
-	if s.deferred != nil {
-		s.deferred()
+	if regRecord == 0 {
+		regRecord = makeRecord()
 	}
-	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regBase, P2: nBase, P3: regRecord})
 	op := vdbe.OpIdxInsert
 	if s.useSorter {
 		op = vdbe.OpSorterInsert
 	}
-	c.emit(vdbe.Op{Opcode: op, P1: s.cursor, P2: regRecord, P3: regBase, P4: nBase})
-	if iSkip >= 0 {
+	c.emit(vdbe.Op{Opcode: op, P1: s.cursor, P2: regRecord, P3: regBase + s.nOBSat, P4: nBase - s.nOBSat})
+	if iSkip >= 0 && s.full == 0 {
 		c.jumpHere(iSkip)
 	}
 }
@@ -465,14 +509,26 @@ func (c *compiler) pushOntoSorter(s *sortCtx, regData, regOrigData, nData, nPref
 // regRow and hands them on.
 func (c *compiler) generateSortTail(s *sortCtx, obCol []int, regRow, yield, iLimit, iOffset int) {
 	nColumn := len(obCol)
-	nKey := len(s.terms)
+	nKey := len(s.terms) - s.nOBSat
 	cont := c.newLabel()
+	if s.nOBSat > 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: s.regReturn, P2: s.bkOut})
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: s.labelDone})
+		c.resolveLabel(s.bkOut)
+	}
 	var addr, iSortTab, bSeq int
 	if s.useSorter {
 		regSortOut := c.newReg()
 		iSortTab = c.nTab
 		c.nTab++
+		once := -1
+		if s.nOBSat > 0 {
+			once = c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpOpenPseudo, P1: iSortTab, P2: regSortOut, P3: nKey + 1 + nColumn})
+		if once >= 0 {
+			c.jumpHere(once)
+		}
 		addr = 1 + c.emit(vdbe.Op{Opcode: vdbe.OpSorterSort, P1: s.cursor, P2: s.labelDone})
 		c.emit(vdbe.Op{Opcode: vdbe.OpSorterData, P1: s.cursor, P2: regSortOut, P3: iSortTab})
 	} else {
@@ -508,6 +564,9 @@ func (c *compiler) generateSortTail(s *sortCtx, obCol []int, regRow, yield, iLim
 		c.emit(vdbe.Op{Opcode: vdbe.OpSorterNext, P1: s.cursor, P2: addr})
 	} else {
 		c.emit(vdbe.Op{Opcode: vdbe.OpNext, P1: s.cursor, P2: addr})
+	}
+	if s.nOBSat > 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: s.regReturn})
 	}
 	c.resolveLabel(s.labelDone)
 }

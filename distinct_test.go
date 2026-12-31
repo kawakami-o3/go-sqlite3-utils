@@ -194,18 +194,13 @@ func TestDistinctErrors(t *testing.T) {
 		"SELECT DISTINCT a, b FROM ix ORDER BY c",
 		"SELECT DISTINCT a, b FROM ux",
 	})
-	// What is refused, past the errors.
-	for _, q := range []string{
+	// What the order of the rows or of an index decides.
+	diffQueries(t, db, []string{
 		"SELECT DISTINCT s FROM dd WHERE s = 'a' ORDER BY s, k",
 		"SELECT DISTINCT b FROM ix",
 		"SELECT DISTINCT b FROM ux",
 		"SELECT DISTINCT s FROM dd WHERE k = 1 ORDER BY k, s",
-	} {
-		_, _, err := query(t, db, q)
-		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {
-			t.Errorf("%s: err = %v, want unsupported", q, err)
-		}
-	}
+	})
 	// The rows of these do not come in the order of an index.
 	diffQueries(t, db, []string{
 		"SELECT DISTINCT b COLLATE nocase FROM ix",
