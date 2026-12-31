@@ -1,7 +1,9 @@
 package compile
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -33,6 +35,25 @@ func skipCollate(e *parse.Expr) *parse.Expr {
 		e = e.Left
 	}
 	return e
+}
+
+var errRowValue = errors.New("row value misused")
+
+// vectorSize is sqlite3ExprVectorSize: the number of elements of a row
+// value, and 1 for any other expression.
+func vectorSize(e *parse.Expr) int {
+	if e != nil && e.Op == opRegister {
+		e = e.Left
+	}
+	if e != nil && e.Op == parse.OpVector {
+		return len(e.List)
+	}
+	return 1
+}
+
+// hasVector reports whether there is a row value in e.
+func hasVector(e *parse.Expr) bool {
+	return e != nil && (e.Op == parse.OpVector || hasVector(e.Left) || hasVector(e.Right) || slices.ContainsFunc(e.List, hasVector))
 }
 
 // hasCollate reports sqlite3's EP_Collate: a COLLATE operator somewhere in
@@ -154,6 +175,9 @@ func affinity(e *parse.Expr) byte {
 		case parse.OpCollate, opRegister:
 			e = e.Left
 			continue
+		case parse.OpVector:
+			e = e.List[0]
+			continue
 		}
 		return 0
 	}
@@ -189,6 +213,9 @@ func (c *compiler) collSeq(e *parse.Expr) collation {
 		switch p.Op {
 		case opRegister, parse.OpCast, parse.OpUPlus:
 			p = p.Left
+			continue
+		case parse.OpVector:
+			p = p.List[0]
 			continue
 		case parse.OpColumn:
 			if p.ColIdx >= 0 {

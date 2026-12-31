@@ -208,6 +208,16 @@ func (r *resolver) walk(e *parse.Expr) error {
 	case parse.OpFunction:
 		return r.function(e)
 	}
+	switch n := vectorSize(e.Left); e.Op {
+	case parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNot:
+		if vectorSize(e.Right) != n {
+			r.last = errRowValue
+		}
+	case parse.OpBetween:
+		if vectorSize(e.List[0]) != n || vectorSize(e.List[1]) != n {
+			r.last = errRowValue
+		}
+	}
 	if r.last != nil {
 		return r.last
 	}
@@ -248,6 +258,9 @@ func (r *resolver) lookup(e *parse.Expr) error {
 				if rc.Alias != "" && parse.EqualName(rc.Alias, e.Column) {
 					if !r.allowAgg && hasAgg(rc.Expr) {
 						return fmt.Errorf("misuse of aliased aggregate %s", rc.Alias)
+					}
+					if vectorSize(rc.Expr) > 1 {
+						return errRowValue
 					}
 					pos, end := e.Pos, e.End
 					*e = *rc.Expr.Copy()

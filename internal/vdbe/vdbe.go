@@ -140,6 +140,7 @@ const (
 	OpSequenceTest
 	OpResetSorter
 	OpReopenIdx
+	OpElseEq
 )
 
 var opNames = [...]string{
@@ -266,6 +267,7 @@ var opNames = [...]string{
 	OpSequenceTest:  "SequenceTest",
 	OpResetSorter:   "ResetSorter",
 	OpReopenIdx:     "ReopenIdx",
+	OpElseEq:        "ElseEq",
 }
 
 func (o Opcode) String() string {
@@ -406,7 +408,7 @@ type VM struct {
 	once    map[int]bool    // addresses of OP_Once already passed
 	rowSets map[int]*rowSet // the RowSet objects of registers (OP_RowSetTest)
 	aggs    map[int]any     // the aggregates' states of registers (OP_AggStep)
-	compare int             // the result of the last OP_Compare
+	compare int             // iCompare: the result of the last comparison
 	// format4 is false once a cursor is opened for writing on a database
 	// whose schema format is below 4 (minWriteFileFormat).
 	format4 bool
@@ -832,8 +834,10 @@ func (vm *VM) step() (bool, error) {
 				if op.P5&JumpIfNull != 0 {
 					vm.pc = op.P2
 				}
+				vm.compare = 1
 				break
 			}
+			vm.compare = res
 			var jump bool
 			switch op.Opcode {
 			case OpEq:
@@ -850,6 +854,10 @@ func (vm *VM) step() (bool, error) {
 				jump = res >= 0
 			}
 			if jump {
+				vm.pc = op.P2
+			}
+		case OpElseEq:
+			if vm.compare == 0 {
 				vm.pc = op.P2
 			}
 		case OpZeroOrNull:

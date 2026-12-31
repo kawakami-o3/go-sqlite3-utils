@@ -696,7 +696,7 @@ func TestUnsupported(t *testing.T) {
 		"SELECT abs(1)",
 		"SELECT median(a) FROM p",
 		"SELECT ?",
-		"SELECT (1, 2) = (1, 2)",
+		"SELECT (1, 2) IN ((1, 2))",
 		"SELECT 'a' REGEXP 'a'",
 		"SELECT 'a' -> 'a'",
 		"SELECT CURRENT_TIME",

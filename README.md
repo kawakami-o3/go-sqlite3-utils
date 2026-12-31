@@ -10,9 +10,9 @@ ordinary rowid tables, and write with `CREATE TABLE`, `INSERT`, `UPDATE` and
 index that `sqlite3` would choose, and `ORDER BY`, `GROUP BY`, `DISTINCT`,
 `min()` and `max()` take the order of an index where it would. `Open` creates
 the file if it does not exist, and opens a file it cannot write read-only.
-What is not implemented yet (views, `CREATE INDEX`, row values, `WITHOUT ROWID`
-tables, WAL databases, ...) returns an error starting with "unsupported:" and
-leaves the file unchanged.
+What is not implemented yet (views, `CREATE INDEX`, row values in `WHERE`,
+`SET` and `IN`, `WITHOUT ROWID` tables, WAL databases, ...) returns an error
+starting with "unsupported:" and leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
 that fails in a transaction is undone alone, but for the errors that end the

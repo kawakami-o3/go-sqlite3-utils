@@ -54,6 +54,7 @@ const (
 	OpTruth  // IS [NOT] TRUE/FALSE, after name resolution (sqlite3's TK_TRUTH)
 	OpColumn // a resolved column (set by name resolution)
 	OpLimit  // LIMIT Left [OFFSET Right] (sqlite3's TK_LIMIT)
+	OpVector // (List...): a row value, of two or more
 )
 
 // Flags on expression nodes.
@@ -685,11 +686,23 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 		}
 		// sqlite3 builds the result in place of IN, without NOT.
 		return e, nil
-	case len(list) == 1 && list[0].Op != OpCollate && parseConst(list[0]):
+	case len(list) == 1 && parseConst(list[0]) && list[0].Op != OpCollate && left.Op != OpVector:
 		// expr IN (constant) is expr == +constant.
 		r := p.node(&Expr{Op: OpUPlus, Left: list[0], Pos: list[0].Pos, End: list[0].End}, true)
 		e = p.node(&Expr{Op: OpEq, Left: left, Right: r, Pos: left.Pos, End: end}, true)
 	default:
+		if left.Op == OpVector {
+			// sqlite3ExprListToValues.
+			for _, x := range list {
+				n, s := 1, ""
+				if x.Op == OpVector {
+					n, s = len(x.List), "s"
+				}
+				if n != len(left.List) {
+					return nil, fmt.Errorf("IN(...) element has %d term%s - expected %d", n, s, len(left.List))
+				}
+			}
+		}
 		e = p.node(&Expr{Op: OpIn, Left: left, List: list, Pos: left.Pos, End: end}, true)
 	}
 	if not {
@@ -851,8 +864,8 @@ func (p *parser) primary() (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if p.peek().Kind == Punct && p.peek().Text == "," {
-			return nil, fmt.Errorf("unsupported: row values")
+		if p.peek().Is(",") {
+			return p.vector(t.Pos, x)
 		}
 		if !p.peek().Is(")") {
 			return nil, p.syntaxError()
@@ -906,6 +919,32 @@ func (p *parser) primary() (*Expr, error) {
 		return p.columnRef()
 	}
 	return nil, p.syntaxError()
+}
+
+// vector parses the rest of LP nexprlist COMMA expr RP, a row value, from
+// the comma after its first element.
+func (p *parser) vector(pos int, first *Expr) (*Expr, error) {
+	list := []*Expr{first}
+	for p.peek().Is(",") {
+		if err := p.need(3); err != nil { // LP nexprlist COMMA
+			return nil, err
+		}
+		p.pos++
+		x, err := p.sub(3, func() (*Expr, error) { return p.expr(precOr) })
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, x)
+	}
+	if !p.peek().Is(")") {
+		return nil, p.syntaxError()
+	}
+	if err := p.need(5); err != nil { // LP nexprlist COMMA expr RP
+		return nil, err
+	}
+	p.pos++
+	// sqlite3 does not count the height of the elements.
+	return &Expr{Op: OpVector, List: list, Pos: pos, End: p.prev().End, Height: 1}, nil
 }
 
 // dequoteNumber is sqlite3DequoteNumber: removes digit separators, which
