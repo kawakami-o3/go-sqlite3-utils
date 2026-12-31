@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"errors"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
@@ -22,6 +21,7 @@ type term struct {
 	parent  int  // index of the parent term, or -1
 	nChild  int  // children not yet disabled
 	coded   bool // TERM_CODED
+	slice   bool // TERM_SLICE: from an = or IS of two row values
 	usesTab bool // prereqAll != 0
 	// equiv is WO_EQUIV: an = or IS between two columns that
 	// termIsEquivalence accepts, on the term and on its commuted copy.
@@ -200,7 +200,7 @@ func (w *whereClause) add(e *parse.Expr, parent int) int {
 // commute is exprCommute.
 func (w *whereClause) commute(e *parse.Expr) {
 	c := w.c
-	if c.binaryCompareCollSeq(e.Left, e.Right) != c.binaryCompareCollSeq(e.Right, e.Left) {
+	if vectorSize(e.Left) > 1 || c.binaryCompareCollSeq(e.Left, e.Right) != c.binaryCompareCollSeq(e.Right, e.Left) {
 		e.Flags ^= parse.FlagCommuted
 	}
 	e.Left, e.Right = e.Right, e.Left
@@ -214,6 +214,19 @@ func (w *whereClause) commute(e *parse.Expr) {
 	case parse.OpLe:
 		e.Op = parse.OpGe
 	}
+}
+
+// comparedColumn is exprMightBeIndexed for the operand e of op: the column
+// it is, or that its first element is for an inequality, or nil.
+func comparedColumn(e *parse.Expr, op parse.Op) *parse.Expr {
+	e = skipCollate(e)
+	if vectorSize(e) > 1 && (op == parse.OpLt || op == parse.OpLe || op == parse.OpGt || op == parse.OpGe) {
+		e = e.List[0]
+	}
+	if e == nil || e.Op != parse.OpColumn {
+		return nil
+	}
+	return e
 }
 
 // allowedOp is allowedOp, for the operators in scope.
@@ -244,9 +257,6 @@ restart:
 	t.usesTab = usesTable(e)
 	t.leftCol, t.allowed, t.single, t.eq = false, allowedOp(e.Op), false, false
 	t.equiv, t.orWc, t.indexable = false, nil, false
-	if w.c.unsupported == nil && hasVector(e) {
-		w.c.unsupported = errors.New("unsupported: row values in WHERE")
-	}
 	switch e.Op {
 	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull:
 		left, right := skipCollate(e.Left), skipCollate(e.Right)
@@ -254,11 +264,11 @@ restart:
 		// Both sides reading the table leaves only WO_EQUIV in opMask, which
 		// is not one of WO_SINGLE.
 		opAll := !(prereqLeft && usesTable(e.Right))
-		leftCol := left.Op == parse.OpColumn
+		leftCol := comparedColumn(left, e.Op) != nil
 		if leftCol {
 			t.leftCol, t.single, t.eq = true, opAll, opAll && e.Op == parse.OpEq
 		}
-		if right != nil && right.Op == parse.OpColumn && right.Fixed == nil {
+		if comparedColumn(right, e.Op) != nil && right.Fixed == nil {
 			n, dup := i, e
 			equiv := false
 			if leftCol {
@@ -279,6 +289,17 @@ restart:
 			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Left: e.Left, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
 			// eOperator 0: no longer a constraint on the column.
 			t.usesTab, t.single, t.allowed, t.leftCol = false, false, false, false
+		}
+		if n := vectorSize(e.Left); n > 1 && n == vectorSize(e.Right) && (e.Op == parse.OpEq || e.Op == parse.OpIs) && !w.or {
+			// A term for each element takes the place of this one.
+			for k := range n {
+				x := &parse.Expr{Op: e.Op, Left: e.Left.List[k].Copy(), Right: e.Right.List[k].Copy()}
+				w.terms = append(w.terms, term{e: x, parent: -1, slice: true})
+				if err := w.analyze(len(w.terms) - 1); err != nil {
+					return err
+				}
+			}
+			w.terms[i].coded, w.terms[i].virtual = true, true
 		}
 	case parse.OpIn:
 		// exprAnalyze: a column on the left makes a WO_IN term, unless the

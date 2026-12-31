@@ -170,9 +170,22 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 			}
 			if start >= 0 {
 				x := w.terms[start].e
-				r := c.codeTemp(x.Right)
-				w.disable(start)
-				c.emit(vdbe.Op{Opcode: moveOps[x.Op], P1: cur, P2: brk, P3: r})
+				op, r := moveOps[x.Op], 0
+				if vectorSize(x.Right) > 1 {
+					// The row at the bound may be in the range by the
+					// elements after the rowid: the term stays.
+					r = c.newReg()
+					c.code(x.Right.List[0], r)
+					if op == vdbe.OpSeekGT {
+						op = vdbe.OpSeekGE
+					} else if op == vdbe.OpSeekLT {
+						op = vdbe.OpSeekLE
+					}
+				} else {
+					r = c.codeTemp(x.Right)
+					w.disable(start)
+				}
+				c.emit(vdbe.Op{Opcode: op, P1: cur, P2: brk, P3: r})
 			} else if pl.rev {
 				c.emit(vdbe.Op{Opcode: vdbe.OpLast, P1: cur, P2: brk})
 			} else {
@@ -183,8 +196,14 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 			if end >= 0 {
 				x := w.terms[end].e
 				endReg = c.newReg()
-				c.code(x.Right, endReg)
 				strict := x.Op == parse.OpLt || x.Op == parse.OpGt
+				if vectorSize(x.Right) > 1 {
+					c.code(x.Right.List[0], endReg)
+					strict = false
+				} else {
+					c.code(x.Right, endReg)
+					w.disable(end)
+				}
 				switch {
 				case strict && pl.rev:
 					testOp = vdbe.OpLe
@@ -195,7 +214,6 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 				default:
 					testOp = vdbe.OpGt
 				}
-				w.disable(end)
 			}
 			loopOp, loopStart = vdbe.OpNext, c.addr()
 			if pl.rev {
@@ -275,7 +293,7 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 	if len(w.terms) > 1 {
 		for k := range w.terms {
 			t := &w.terms[k]
-			if k == i || t.virtual || t.coded || !w.woAll(k) {
+			if k == i || t.virtual || t.coded || t.slice || !w.woAll(k) {
 				continue
 			}
 			x := t.e.Copy()
@@ -504,10 +522,8 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	nEq, nKey := lp.nEq, len(ix.Cols)
 	desc := nEq < nKey && ix.Desc[nEq]
 	start, end := lp.btm, lp.top
-	nRange := 0
-	if start.t != nil || end.t != nil {
-		nRange = 1
-	}
+	nStart, nEnd := lp.nBtm, lp.nTop
+	nRange := max(nStart, nEnd)
 	if end.t != nil && end.t.likeOpt {
 		// The entries in the range are strings, then BLOBs.
 		l.likeReg, l.likeBlob = c.newReg(), b2i(rev != desc)
@@ -525,6 +541,7 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	}
 	if nEq <= nKey && rev != desc {
 		start, end = end, start
+		nStart, nEnd = nEnd, nStart
 		pastNull, stopAtNull = stopAtNull, pastNull
 	}
 
@@ -546,11 +563,19 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 			}
 		}
 	}
-	// bound codes the value of a range's bound after those of the equalities,
-	// and returns the affinity it takes and whether it is in the range.
-	bound := func(x lterm) (byte, bool) {
+	// bound codes the values of a range's bound, on n columns, after those of
+	// the equalities, and returns the affinities they take and whether the
+	// bound is in the range. The term of a row value stays, to test the
+	// elements that are not in the bound.
+	bound := func(x lterm, n int) ([]byte, bool) {
 		right := x.t.e.Right
-		c.code(right, base+nEq)
+		values, vector := []*parse.Expr{right}, vectorSize(right) > 1
+		if vector {
+			values = right.List[:n]
+		}
+		for i, v := range values {
+			c.code(v, base+nEq+i)
+		}
 		if x.t.likeOpt { // whereLikeOptimizationStringFixup
 			op := &c.ops[len(c.ops)-1]
 			op.P3, op.P5 = l.likeReg, uint16(l.likeBlob)
@@ -558,11 +583,16 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 		if !x.t.vnull && canBeNull(right, c.tab) {
 			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: base + nEq, P2: l.nxt})
 		}
-		a := aff[nEq]
-		if keepsAffinity(right, a) {
-			a = byte(vdbe.AffBlob)
+		a := slices.Clone(aff[nEq : nEq+n])
+		for i, v := range values {
+			if keepsAffinity(v, a[i]) {
+				a[i] = byte(vdbe.AffBlob)
+			}
 		}
-		return a, x.t.e.Op == parse.OpLe || x.t.e.Op == parse.OpGe
+		if !vector {
+			w.disable(x.i)
+		}
+		return a, vector || x.t.e.Op == parse.OpLe || x.t.e.Op == parse.OpGe
 	}
 
 	// Seek the first entry.
@@ -574,11 +604,10 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	startAff := slices.Clone(aff[:nEq])
 	switch {
 	case start.t != nil:
-		var a byte
-		a, startEq = bound(start)
-		startAff = append(startAff, a)
-		w.disable(start.i)
-		n++
+		var a []byte
+		a, startEq = bound(start, nStart)
+		startAff = append(startAff, a...)
+		n += nStart
 	case pastNull:
 		startEq = false
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})
@@ -628,11 +657,10 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	n, endEq := nEq, true
 	switch {
 	case end.t != nil:
-		var a byte
-		a, endEq = bound(end)
-		c.applyAffinity(base+nEq, []byte{a})
-		w.disable(end.i)
-		n++
+		var a []byte
+		a, endEq = bound(end, nEnd)
+		c.applyAffinity(base+nEq, a)
+		n += nEnd
 	case stopAtNull:
 		if !bigNull {
 			c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})

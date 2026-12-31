@@ -143,9 +143,12 @@ func planScript(rnd *rand.Rand) (setup string, stmts []string) {
 	pick := func(s ...string) string { return s[rnd.Intn(len(s))] }
 	coll := func() string { return pick("", "", "", "", " COLLATE nocase", " COLLATE binary") }
 	names := []string{"a", "b", "c", "d", "e"}[:2+rnd.Intn(4)]
+	var indexed [][]string // the columns of each index
 	keys := func() string {
-		var s []string
+		var s, cols []string
+		defer func() { indexed = append(indexed, cols) }()
 		for _, i := range rnd.Perm(len(names))[:1+rnd.Intn(min(4, len(names)))] {
+			cols = append(cols, names[i])
 			s = append(s, names[i]+coll()+pick("", "", "", " DESC"))
 		}
 		return strings.Join(s, ", ")
@@ -205,10 +208,39 @@ func planScript(rnd *rand.Rand) (setup string, stmts []string) {
 	val := func() string {
 		return pick("1", "1", "5", "'abc'", "2.5", "NULL", "'7'", "1 + 1", "x'01'", "-1", "CAST('5' AS TEXT)", "CAST('5' AS INT)")
 	}
+	// rowValue is a comparison of row values, mostly of the columns of an index
+	// in order.
+	rowValue := func() string {
+		cols := append(slices.Clone(indexed[rnd.Intn(len(indexed))]), "rowid")
+		cols = cols[rnd.Intn(len(cols)-1):]
+		for len(cols) < 3 || rnd.Intn(9) == 0 {
+			cols = append(cols, col())
+		}
+		cols = cols[:2+rnd.Intn(2)]
+		row := func() string {
+			v := make([]string, len(cols))
+			for i := range v {
+				v[i] = val() + coll()
+			}
+			return "(" + strings.Join(v, ", ") + ")"
+		}
+		if rnd.Intn(9) == 0 {
+			i := rnd.Intn(len(cols))
+			cols[i] = pick("+"+cols[i], cols[i]+" COLLATE nocase", "1")
+		}
+		l, op := "("+strings.Join(cols, ", ")+")", pick("=", "IS", "<", "<=", ">", ">=", "<>")
+		switch rnd.Intn(6) {
+		case 0:
+			return l + " BETWEEN " + row() + " AND " + row()
+		case 1:
+			return row() + " " + op + " " + l
+		}
+		return l + " " + op + " " + row()
+	}
 	var term func(depth int) string
 	term = func(depth int) string {
 		c := col()
-		switch rnd.Intn(18) {
+		switch rnd.Intn(21) {
 		case 0, 1, 2, 3:
 			return c + " = " + val() + coll()
 		case 4:
@@ -233,6 +265,8 @@ func planScript(rnd *rand.Rand) (setup string, stmts []string) {
 			return c + " IS " + val()
 		case 15:
 			return c + pick(" <> ", " + 1 = ") + val()
+		case 16, 17, 18:
+			return rowValue()
 		}
 		if depth == 0 {
 			return "+" + c + " = " + val()
@@ -280,7 +314,7 @@ func planScript(rnd *rand.Rand) (setup string, stmts []string) {
 			s = "SELECT " + pick("count(*)", "count("+col()+")", "min("+col()+")", "max("+col()+")", "max("+col()+"), "+col(), "count(DISTINCT "+col()+")", "sum("+col()+"), count(*)") + " FROM t" + where(2)
 		case 3:
 			s = "SELECT " + pick("count(*)", "min("+col()+")", "count(DISTINCT "+col()+")") + ", " + col() + " FROM t" + where(2) + " GROUP BY " + list(col)
-			s += pick("", "", " ORDER BY "+order(), " HAVING count(*) > 1", " HAVING "+col()+" = 1")
+			s += pick("", "", " ORDER BY "+order(), " HAVING count(*) > 1", " HAVING "+col()+" = 1", " HAVING "+rowValue())
 		case 4, 5:
 			s = "SELECT DISTINCT " + list(col) + " FROM t" + where(2) + pick("", "", " ORDER BY "+order(), " LIMIT 5")
 		default:
@@ -346,6 +380,22 @@ func TestIndexPlans(t *testing.T) {
 		// IS NULL on a NOT NULL column is false in each branch of an OR.
 		{"false in an OR", "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL, c); CREATE INDEX tc ON t(c, b);",
 			[]string{"DELETE FROM t WHERE (b IS NULL AND a > 3) OR a = 5", "DELETE FROM t WHERE (a = 7 AND rowid IS NULL) OR a = 5"}},
+		// A range on a row value takes the next columns of the index that are
+		// compared as they are ordered, and the rowid after them only when its
+		// comparison has a collation.
+		{"row value ranges", "CREATE TABLE t(a, b INT, c TEXT COLLATE nocase, id INTEGER PRIMARY KEY); CREATE INDEX abc ON t(a, b, c); CREATE INDEX cb ON t(c, b DESC, a); CREATE INDEX bi ON t(b, id);" +
+			"INSERT INTO t VALUES(1, 1, 'a', 1), (1, 2, 'B', 2), (1, NULL, 'b', 3), (2, 1, 'A', 4), (2, 2, NULL, 5), (NULL, 2, 'c', 6), (1, 2, 'b', 7), (1, 2, 'C', 8);",
+			[]string{"SELECT * FROM t WHERE (a, b) > (1, 1)", "SELECT * FROM t WHERE (a, b, c) >= (1, 2, 'B') AND (a, b) < (2, 2)", "SELECT * FROM t WHERE (1, 2, 'b') < (a, b, c)", "SELECT * FROM t WHERE (a, b, c) <= (1, 2, 'b' COLLATE binary)", "SELECT * FROM t WHERE (1, 2, 'b' COLLATE binary) >= (a, b, c)",
+				"SELECT * FROM t WHERE a = 1 AND (b, c) > (1, 'b')", "SELECT * FROM t WHERE a = 1 AND (b, c, id) > (2, 'b', 2)", "SELECT * FROM t WHERE a = 1 AND (b, c, id) > (2, 'b', 2 COLLATE binary)", "SELECT * FROM t WHERE a = 1 AND (b, c, id, a) > (2, 'b', '2' COLLATE binary, 3)",
+				"SELECT * FROM t WHERE (c, b) > ('a', 1)", "SELECT id FROM t WHERE (b, id) > (1, 2 COLLATE binary)", "SELECT id FROM t WHERE (b, a) > (1, 0)", "SELECT * FROM t WHERE (a, b) > (1, 'x')", "SELECT * FROM t WHERE (a, b) > (1, CAST(1 AS TEXT))", "SELECT * FROM t WHERE (a, b) > (NULL, 1)", "SELECT * FROM t WHERE (a, b) > (1, NULL)",
+				"SELECT * FROM t WHERE (a, b) > (1, 1) ORDER BY a DESC, b DESC", "SELECT * FROM t WHERE (a, b) BETWEEN (1, 2) AND (2, 1) ORDER BY a DESC",
+				"SELECT * FROM t WHERE (id, a) > (2, 1)", "SELECT * FROM t WHERE (id, a) < (7, 2)", "SELECT * FROM t WHERE (id, a) < (7, 2) ORDER BY id DESC", "SELECT * FROM t WHERE ('b' COLLATE nocase, 'b' COLLATE binary) > (c, c COLLATE nocase)", "SELECT * FROM t WHERE (2, 1) <= (id, a) AND (id, a) <= (7, 2) ORDER BY id DESC", "SELECT * FROM t WHERE id = 2 AND (2, 1) <= (id, a)",
+				"SELECT * FROM t WHERE (a, b) = (1, 2)", "SELECT * FROM t WHERE (a, b, id) IS (1, 2, 7)", "SELECT * FROM t WHERE (a, b) = (1, 2) OR (c, b) = ('a', 1)", "SELECT * FROM t WHERE (a, b) = (1, 2) AND (c = 'b' OR id = 2)", "SELECT * FROM t WHERE (a, b) > (1, 2) AND (c = 'b' OR id = 2)", "SELECT * FROM t WHERE (a, b) = (b, a)",
+				"DELETE FROM t WHERE (a, b) = (1, 2) AND id > 7", "UPDATE t SET b = 9 WHERE (a, b) >= (2, 1)"}},
+		// The branches of an OR loop do not take the terms of a row value, and an
+		// expression on a column is not the column.
+		{"row values beside an OR", "CREATE TABLE t(a TEXT, b, c); CREATE INDEX ba ON t(b, a); INSERT INTO t VALUES('x', 1, 1), ('y', 1, 2), ('x', 2, 1);",
+			[]string{"SELECT * FROM t WHERE (c, +a) = (1, 'x') AND (b = 1 OR rowid = 3)", "SELECT * FROM t WHERE (c, +a) > (0, 'x') AND (b = 1 OR rowid = 3)", "SELECT * FROM t WHERE (b, CAST(a AS TEXT)) > (1, 'x')", "SELECT * FROM t WHERE (b, a) > (1, 'x')"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

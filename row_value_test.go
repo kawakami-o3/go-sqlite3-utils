@@ -15,7 +15,7 @@ const rowValueSetup = "CREATE TABLE t(a INT, b, c TEXT COLLATE nocase, d REAL); 
 	"CREATE TABLE u(x, y); INSERT INTO u VALUES(1, 2);"
 
 // TestRowValues compares row values in each place of a statement that takes
-// one, but for WHERE and SET.
+// one, but for SET.
 func TestRowValues(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -32,6 +32,9 @@ func TestRowValues(t *testing.T) {
 		"SELECT (count(*), sum(a)) = (6, 14), (max(a), 1) > (3, 1) FROM t", "SELECT (a, b) < (3, 2), count(*) FROM t GROUP BY (a, b) < (3, 2)", "SELECT (a, 1) = (3, 1), count(*) FROM t GROUP BY 1 ORDER BY 1 DESC", "SELECT a FROM t GROUP BY a HAVING (count(*), 1) > (1, 1)", "SELECT sum((a, b) < (3, 2)) FROM t",
 		"SELECT (1, 2) IN (), (a, b) NOT IN () FROM t",
 		"INSERT INTO u VALUES((1, 2) < (3, 4), (1, 2) IS NOT (3, 4))", "INSERT INTO u VALUES(1, 2), ((1, 2) >= (1, 2), 3)", "INSERT INTO u SELECT (a, b) = (1, 2), a FROM t", "UPDATE t SET a = (b, 1) < (2, 3), b = CASE (a, b) WHEN (1, 2) THEN 7 ELSE 8 END",
+		"SELECT a FROM t WHERE (a, b) < (3, 2)", "SELECT a FROM t WHERE a = 1 OR (b = 2 AND NOT (a, b) < (3, 2))", "SELECT (a, b) < (3, 2) AS x FROM t WHERE x", "SELECT a FROM t WHERE CASE WHEN (a, b) < (3, 2) THEN 1 END", "SELECT a FROM t WHERE (1, 2) = (1, 2)", "SELECT a FROM t WHERE (1, 2) > (1, 2)",
+		"SELECT a FROM t GROUP BY a HAVING (a, 1) < (2, 3)", "SELECT a FROM t GROUP BY a HAVING (a, count(*)) = (3, 2)", "SELECT a FROM t WHERE a = 3 AND (a, b) = (3, 1)", "SELECT a FROM t WHERE a = 3 AND (3, 0) < (a, b)",
+		"UPDATE t SET a = 1 WHERE (a, b) = (3, 1)", "DELETE FROM t WHERE (a, b) > (3, 2)",
 		"CREATE TABLE v(a DEFAULT ((1, 2) < (3, 4)), b)",
 	})
 }
@@ -52,7 +55,7 @@ func TestRowValueErrors(t *testing.T) {
 		"SELECT CASE (nosuch, b) WHEN 1 THEN 2 END FROM t", "SELECT CASE (a, b) WHEN 1 THEN 2 END FROM t", "SELECT CASE a WHEN (1, 2) THEN 2 END FROM t", "SELECT CASE WHEN (1, 2) THEN 2 END", "SELECT CASE WHEN a THEN (1, 2) END FROM t", "SELECT a FROM t GROUP BY (a, b)", "SELECT a FROM t ORDER BY (a, b)", "SELECT (a, b) AS x FROM t ORDER BY x", "SELECT a FROM t LIMIT (1, 2)",
 		"INSERT INTO u VALUES((1, 2), 3)", "INSERT INTO u VALUES(1, 2), ((1, 2) = (1, 2, 3), 2)", "UPDATE t SET a = (1, 2)", "UPDATE t SET a = (1, 2) = (1, 2, 3)", "SELECT (a, c COLLATE nosuch) = (1, 'x') FROM t", "SELECT (a, c COLLATE nosuch) = (1, 'x'), CASE (a, b) WHEN 1 THEN 2 END FROM t", "SELECT max((a, b COLLATE nosuch)) FROM t",
 		// The errors of what is refused come before the refusal.
-		"SELECT a FROM t WHERE (a, b) = 1", "SELECT a FROM t WHERE (a, b)", "SELECT a FROM t WHERE (a, b) < (3, 2) AND nosuch", "SELECT a FROM t WHERE (a, b COLLATE nosuch) < (3, 2)", "DELETE FROM t WHERE (a, b) < (3, 2) AND (a, b)",
+		"SELECT a FROM t WHERE (a, b) = 1", "SELECT a FROM t WHERE (a, b)", "SELECT a FROM t WHERE (a, b) < (3, 2) AND nosuch", "SELECT a FROM t WHERE (a, b COLLATE nosuch) < (3, 2)", "DELETE FROM t WHERE (a, b) < (3, 2) AND (a, b)", "SELECT a FROM t WHERE ((1, 2), b) = (3, 4)", "SELECT a FROM t WHERE (a, 3) IS (b COLLATE nosuch, (1, 2))", "SELECT a FROM t WHERE ((a, 2), b) < (3, 4)",
 		"SELECT (1, 2) IN (1)", "SELECT (1, 2) NOT IN ((1, 2, 3))", "SELECT (1, 2) IN ((1, 2), 3)", "SELECT 1 IN ((1, 2))", "SELECT 1 IN ((1, 2), 3)", "SELECT (a, b) IN ((1, 2)), nosuch FROM t", "SELECT (a, b) IN ((1, (2, 3))) FROM t", "SELECT (a, b COLLATE nosuch) IN ((1, 2), (3, 4)) FROM t", "SELECT (1, (2, 3)) IN ((1, 2))",
 		"SELECT (1, 2", "SELECT (1,)", "SELECT (1,, 2)", "SELECT (1, 2 3)",
 		// The elements do not add to the height of the expression.
@@ -72,9 +75,7 @@ func TestRowValueErrors(t *testing.T) {
 		}
 	}
 	for _, c := range []struct{ sql, want string }{
-		{"SELECT a FROM t WHERE (a, b) < (3, 2)", "row values in WHERE"}, {"SELECT a FROM t WHERE a = 1 OR (b = 2 AND NOT (a, b) < (3, 2))", "row values in WHERE"}, {"SELECT (a, b) < (3, 2) AS x FROM t WHERE x", "row values in WHERE"}, {"SELECT a FROM t WHERE CASE WHEN (a, b) < (3, 2) THEN 1 END", "row values in WHERE"},
-		{"SELECT a FROM t GROUP BY a HAVING (a, 1) < (2, 3)", "row values in WHERE"}, {"DELETE FROM t WHERE (a, b) = (3, 2)", "row values in WHERE"}, {"UPDATE t SET a = 1 WHERE (a, b) = (3, 2)", "row values in WHERE"},
-		{"SELECT (a, b) IN ((1, 2), (3, 4)) FROM t", "row values in IN"}, {"SELECT CASE WHEN (a, b) IN ((1, 2)) THEN 1 END FROM t", "row values in IN"},
+		{"SELECT (a, b) IN ((1, 2), (3, 4)) FROM t", "row values in IN"}, {"SELECT CASE WHEN (a, b) IN ((1, 2)) THEN 1 END FROM t", "row values in IN"}, {"SELECT a FROM t WHERE (a, b) IN ((1, 2), (3, 4))", "row values in IN"}, {"DELETE FROM t WHERE a = 1 AND (a, b) IN ((1, 2))", "row values in IN"},
 	} {
 		expectRefused(t, db, c.sql, c.want)
 	}

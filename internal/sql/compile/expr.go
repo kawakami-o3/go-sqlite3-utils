@@ -3,7 +3,6 @@ package compile
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -49,11 +48,6 @@ func vectorSize(e *parse.Expr) int {
 		return len(e.List)
 	}
 	return 1
-}
-
-// hasVector reports whether there is a row value in e.
-func hasVector(e *parse.Expr) bool {
-	return e != nil && (e.Op == parse.OpVector || hasVector(e.Left) || hasVector(e.Right) || slices.ContainsFunc(e.List, hasVector))
 }
 
 // hasCollate reports sqlite3's EP_Collate: a COLLATE operator somewhere in

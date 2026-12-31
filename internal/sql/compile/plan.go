@@ -114,9 +114,12 @@ type wloop struct {
 	btm, top lterm // the range bounds; t is nil without one
 	// ix is the index of a loopIndex, terms aLTerm and nEq how many of them
 	// are on one column of the index each (=, IS, IN or IS NULL).
-	ix      *schema.Index
-	terms   []lterm
-	nEq     int
+	ix    *schema.Index
+	terms []lterm
+	nEq   int
+	// nBtm and nTop are how many columns of the index the bounds are on:
+	// more than one for a row value.
+	nBtm, nTop int
 	flags   loopFlags
 	sortIdx int
 	rSetup  int
@@ -723,8 +726,7 @@ func woOf(t *term) (int, int) {
 	if !t.leftCol || !t.single {
 		return 0, 0
 	}
-	left := skipCollate(e.Left)
-	col := left.ColIdx
+	col := comparedColumn(e.Left, e.Op).ColIdx
 	if e.Op == parse.OpIn {
 		if listUsesTable(e.List) {
 			return col, 0
@@ -809,7 +811,7 @@ func (w *whereClause) scan(col, mask int, fits func(e *parse.Expr) bool) []scanH
 		for x := w; x != nil; x = x.outer {
 			for i := range x.terms {
 				t := &x.terms[i]
-				if !t.leftCol || skipCollate(t.e.Left).ColIdx != equiv[k] {
+				if !t.leftCol || comparedColumn(t.e.Left, t.e.Op).ColIdx != equiv[k] {
 					continue
 				}
 				if t.equiv && len(equiv) < 11 {
@@ -876,15 +878,15 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			l.flags |= flagNull
 		case woGt, woGe:
 			l.flags |= flagBtm
-			l.btm = lt
+			l.btm, l.nBtm = lt, p.rangeVectorLen(ix, base.nEq, t.e)
 			if t.likeOpt {
-				l.top = lterm{&h.wc.terms[h.i+1], h.i + 1}
+				l.top, l.nTop = lterm{&h.wc.terms[h.i+1], h.i + 1}, 1
 				l.terms = append(l.terms, l.top)
 				l.flags |= flagTop
 			}
 		default:
 			l.flags |= flagTop
-			l.top = lt
+			l.top, l.nTop = lt, p.rangeVectorLen(ix, base.nEq, t.e)
 		}
 		isRange := l.flags&(flagBtm|flagTop) != 0
 		if isRange {
@@ -924,6 +926,42 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			p.addSearches(wc, ix, next, nInMul+nIn)
 		}
 	}
+}
+
+// rangeVectorLen is whereRangeVectorLen: how many columns of ix, from column
+// nEq on, the inequality e is a bound on. The elements of a row value after
+// the first are to be the next columns of the index, in the same direction,
+// compared as the index compares them.
+func (p *planner) rangeVectorLen(ix *schema.Index, nEq int, e *parse.Expr) int {
+	n := vectorSize(e.Left)
+	if ix == nil {
+		return 1
+	}
+	// column is column j of the index, the rowid after the others. An INTEGER
+	// PRIMARY KEY in the index is not the rowid here, as in sqlite3.
+	column := func(j int) (col int, desc bool, coll string) {
+		if j == len(ix.Cols) {
+			return -1, false, "BINARY"
+		}
+		return ix.Cols[j], ix.Desc[j], ix.Colls[j]
+	}
+	_, desc, _ := column(nEq)
+	for i := 1; i < n; i++ {
+		if nEq+i > len(ix.Cols) {
+			return i
+		}
+		col, d, coll := column(nEq + i)
+		l, r := e.Left.List[i], e.Right.List[i]
+		if l.Op != parse.OpColumn || l.ColIdx != col || d != desc || compareAffinity(r, affinity(l)) != affinity(l) {
+			return i
+		}
+		// A comparison of the rowid has no collation unless r has one.
+		k := p.c.compareCollSeq(&parse.Expr{Left: l, Right: r, Flags: e.Flags})
+		if !parse.EqualName(k.name, coll) {
+			return i
+		}
+	}
+	return n
 }
 
 // rangeOut is the nOut of a range with the bounds btm and top, nil for none,
