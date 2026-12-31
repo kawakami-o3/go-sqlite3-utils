@@ -262,7 +262,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 	case OpClear:
 		// OP_Clear (103423). P3 > 0 would count the rows deleted.
 		return true, btree.ClearTable(vm.pager, uint32(op.P1), vm.db.Peers)
-	case OpOpenEphemeral:
+	case OpOpenEphemeral, OpOpenAutoindex:
 		// OP_OpenEphemeral: an index when P4 is a KeyInfo, else a rowid
 		// table.
 		if ki, ok := op.P4.(*KeyInfo); ok {
@@ -275,7 +275,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// row until it moves.
 		orig := vm.cursors[op.P2]
 		vm.setCursor(op.P1, &cursor{index: &index{indexData: orig.index.indexData}, nullRow: true})
-	case OpNoop, OpExpire, OpClrSubtype:
+	case OpNoop, OpExplain, OpExpire, OpClrSubtype:
 		// Expire: the schema cookie has changed, so the other statements
 		// are compiled again when they next start. ClrSubtype: no value has a
 		// subtype.

@@ -199,6 +199,14 @@ func (vm *VM) seekIndex(c *cursor, op *Op) error {
 	if op.Opcode == OpSeekGT || op.Opcode == OpSeekLE {
 		equal = -1
 	}
+	if x := c.index; x != nil { // an automatic index: only OP_SeekGE
+		key := vm.regs[op.P3 : op.P3+op.P4.(int)]
+		x.b, x.i = x.search(func(vals []record.Value) bool { return recordCompare(vals, key, x.ki, len(key), 0) >= 0 })
+		if x.eof() {
+			vm.pc = op.P2
+		}
+		return nil
+	}
 	eqSeen := false
 	cmp := c.key(vm.regs[op.P3 : op.P3+op.P4.(int)])
 	res, err := c.bt.IndexMoveto(func(entry []byte) (int, error) {
@@ -393,6 +401,10 @@ func (vm *VM) stepIndex(op *Op) (ok bool, err error) {
 // idxRowid is sqlite3VdbeIdxRowid: the rowid is the last field of the
 // entry the cursor is on.
 func (c *cursor) idxRowid() (int64, error) {
+	if c.index != nil {
+		vals := c.index.cur().vals
+		return vals[len(vals)-1].Int, nil
+	}
 	n, err := c.bt.PayloadSize()
 	if err != nil {
 		return 0, err

@@ -147,7 +147,6 @@ func TestExprSubqueryErrors(t *testing.T) {
 		"EXISTS as a term of WHERE":                           {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
 		"a subquery as a row value":                           {"SELECT (1, 2) = (SELECT 1, 2)", "SELECT (SELECT 1, 2) < (SELECT 1, 2)", "SELECT (SELECT 1, 2) BETWEEN (1, 2) AND (3, 4)", "SELECT a FROM t WHERE (a, b) = (SELECT 1, 'b')"},
 		"row values in IN":                                    {"SELECT (1, 2) IN (SELECT 1, 2)", "SELECT (SELECT 1, 2) IN (SELECT 1, 2)", "SELECT a FROM t WHERE (a, b) IN u"},
-		"a subquery with an automatic index":                  {"SELECT (SELECT n FROM agg WHERE n = 1) FROM t", "SELECT (SELECT n FROM agg WHERE n = 1) FROM (SELECT * FROM t LIMIT 1)", "SELECT 1 FROM t WHERE c > (SELECT p FROM (SELECT DISTINCT p FROM v2) WHERE p = 1)"},
 		"table-valued functions":                              {"SELECT 1 IN t(1)"},
 		"VALUES in an expression":                             {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))", "SELECT 1 NOT IN (VALUES (1))"},
 		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
@@ -199,8 +198,7 @@ func TestExprSubqueryErrors(t *testing.T) {
 }
 
 // TestExprSubqueryLoops compares the plans of subqueries by how often they are
-// expected to run. Those that sqlite3 runs with an automatic index, and no
-// others, are refused.
+// expected to run. An automatic index is only refused with statistics.
 func TestExprSubqueryLoops(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -219,26 +217,19 @@ func TestExprSubqueryLoops(t *testing.T) {
 	for _, n := range []int{1, 2, 3, 4, 6, 10, 20, 28, 40, 200} {
 		outer = append(outer, fmt.Sprintf("SELECT (#) FROM (SELECT DISTINCT c FROM t LIMIT %d)", n), fmt.Sprintf("SELECT (#) FROM (SELECT c FROM w LIMIT %d) WHERE c > 0", n), fmt.Sprintf("SELECT (#) FROM (SELECT count(*) AS n FROM w GROUP BY a LIMIT %d) WHERE n <> 5", n))
 	}
-	db := sqlitecli.NewDB(t, flattenSetup)
-	var stmts, refused []string
+	var stmts []string
 	for _, o := range outer {
 		for _, i := range inner {
-			s := strings.Replace(o, "#", i, 1)
-			if _, err := goExplain(db, s); err != nil && strings.HasSuffix(err.Error(), "a subquery with an automatic index") {
-				refused = append(refused, s)
-			} else {
-				stmts = append(stmts, s)
-			}
+			stmts = append(stmts, strings.Replace(o, "#", i, 1))
 		}
 	}
 	comparePlans(t, flattenSetup, stmts)
-	expectAutoIndex(t, db, refused)
 	// The rows of a table with statistics are not known here.
 	const setup = "CREATE TABLE t(a, b); INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) SELECT i, i FROM n; ANALYZE;"
-	db = sqlitecli.NewDB(t, setup)
-	refused = []string{"SELECT (SELECT 1 FROM t WHERE a = 1) FROM t"}
+	db := sqlitecli.NewDB(t, setup)
+	refused := []string{"SELECT (SELECT 1 FROM t WHERE a = 1) FROM t"}
 	expectAutoIndex(t, db, refused)
-	expectRefused(t, db, refused[0], "automatic index")
+	expectRefused(t, db, refused[0], "an automatic index with ANALYZE statistics")
 	comparePlans(t, setup, []string{"SELECT (SELECT 1 FROM t WHERE a > 1) FROM t", "SELECT (SELECT 1 FROM t WHERE a = 1)"})
 }
 
@@ -283,7 +274,7 @@ func TestExprSubqueryRandom(t *testing.T) {
 // literals.
 func compareExprSubqueries(t *testing.T, g flattenGen, setup string) {
 	db := sqlitecli.NewDB(t, setup)
-	var stmts, auto, wrong []string
+	var stmts, wrong []string
 	for len(stmts) < 80 {
 		s, _ := g.query(g.Intn(3), true)
 		s = g.putSubqueries(s, 2)
@@ -296,13 +287,10 @@ func compareExprSubqueries(t *testing.T, g flattenGen, setup string) {
 			if len(wrong) < 8 {
 				wrong = append(wrong, s)
 			}
-		case strings.HasSuffix(got, "with an automatic index"):
-			auto = append(auto, s)
 		case !strings.HasSuffix(got, "EXISTS as a term of WHERE"):
 			stmts = append(stmts, s)
 		}
 	}
-	expectAutoIndex(t, db, auto)
 	comparePlans(t, setup, stmts)
 	compareWrites(t, setup, wrong, func(s, err, want string) { t.Errorf("%s: %s, want %s", s, err, want) })
 }

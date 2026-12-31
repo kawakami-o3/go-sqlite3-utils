@@ -354,8 +354,8 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 	}
 	pl.nRowOut += best.nOut
 	// The statistics of a table are not known here.
-	if best.kind == loopAuto || p.nRow >= 3 && c.analyzed && slices.ContainsFunc(p.loops, func(l *wloop) bool { return l.kind == loopAuto }) {
-		c.setUnsupported(errors.New("unsupported: a subquery with an automatic index"))
+	if p.nRow >= 3 && c.analyzed && slices.ContainsFunc(p.loops, func(l *wloop) bool { return l.kind == loopAuto }) {
+		c.setUnsupported(errors.New("unsupported: an automatic index with ANALYZE statistics"))
 		best = &wloop{kind: loopScan} // for the errors yet to be found
 	}
 	pl.loop = best
@@ -693,18 +693,14 @@ func (p *planner) addAutoIndexes(wc *whereClause) {
 	if p.c.query != nil && p.c.query.subCorrelated {
 		return
 	}
-	t := p.c.tab
 	rLogSize := estLog(p.rows)
 	setup := 28
 	if p.c.co != nil {
 		setup = -25
 	}
 	for i := range wc.terms {
-		// termCanDriveIndex and columnIsGoodIndexCandidate.
 		wt := &wc.terms[i]
-		col, op := p.c.woOf(wt)
-		if op&(woEq|woIs) == 0 || col < 0 || !wt.ownCol(p.c.cur) || !p.c.indexAffinityOK(wt.e, colAffinity(t.Columns[col].Affinity)) ||
-			slices.ContainsFunc(p.indexes, func(ix *schema.Index) bool { return ix.Cols[0] == col }) {
+		if _, ok := p.c.drivesIndex(wt); !ok {
 			continue
 		}
 		const nOut = 43 // 20 rows
