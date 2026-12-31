@@ -25,19 +25,17 @@ type compiler struct {
 	// than one row (sqlite3MultiWrite, or sqlite3BeginWriteOperation with
 	// setStatement).
 	multiWrite bool
-	tab        *schema.Table // the FROM table, or nil
-	// colsRead are the columns of tab the names resolved so far read, the
-	// rowid aside (colUsed), and query the SELECT being coded, or nil.
-	colsRead map[int]bool
-	query    *query
-	tabName  string // the name that qualifies its columns (alias or name)
-	// cur is the cursor of tab, and co the co-routine that makes its rows, or
-	// nil for a table that is read.
-	cur      int
-	co       *coroutine
-	readsDB  bool // the statement reads a table or view
-	analyzed bool // the database has ANALYZE statistics
-	writes   bool // the statement writes the database (writeMask)
+	sch        *schema.Schema
+	// scope is that of the SELECT being resolved or coded, and query that SELECT
+	// while it is coded, or nil.
+	scope
+	query *query
+	// queryLoop estimates how often the code being generated runs
+	// (Parse.nQueryLoop).
+	queryLoop int
+	readsDB   bool // the statement reads a table or view
+	analyzed  bool // the database has ANALYZE statistics
+	writes    bool // the statement writes the database (writeMask)
 
 	ops           []vdbe.Op
 	nMem          int
@@ -45,8 +43,6 @@ type compiler struct {
 	consts        []constExpr
 	okConstFactor bool
 	err           error
-	// selBase is the first result register of the last SELECT coded.
-	selBase int
 	// nTab is the number of cursors allocated (pParse->nTab).
 	nTab int
 	// unsupported is a refusal found while coding, returned once coding
@@ -63,9 +59,20 @@ type compiler struct {
 	views map[*schema.Table]*viewInfo
 	// agg is the table of aggregates of the query being coded, or nil.
 	agg *aggInfo
-	// inView is whether the names being resolved are of a view's SELECT
-	// (EP_FromDDL).
-	inView bool
+}
+
+// scope is the FROM table of a SELECT.
+type scope struct {
+	tab     *schema.Table // the table, or nil; for a view or subquery, its columns
+	tabName string        // the name that qualifies its columns (alias or name)
+	// cur is the cursor of tab, and co the co-routine that makes its rows, or
+	// nil for a table that is read.
+	cur int
+	co  *coroutine
+	// colsRead are the columns of tab the names resolved so far read, the
+	// rowid aside (colUsed).
+	colsRead map[int]bool
+	inView   bool // the SELECT is part of a view (EP_FromDDL)
 }
 
 // Select compiles a SELECT. The layout follows sqlite3Select for a simple
@@ -83,7 +90,7 @@ func Select(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 
 func (c *compiler) selectStmt(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
-	names, err := c.selectBody(s, sch, 0, 0)
+	names, err := c.selectBody(s, sch, &selDest{})
 	if err != nil {
 		return nil, err
 	}
@@ -124,15 +131,10 @@ func (c *compiler) finishCoding(initAddr int) error {
 // query is a SELECT: its FROM table, and its clauses once expand has read
 // them and resolveNames has resolved their names.
 type query struct {
-	sel     *parse.Select
-	tab     *schema.Table // the FROM table, or nil; for a view or subquery, its columns
-	tabName string        // the name that qualifies its columns
-	sub     *query        // the SELECT of a FROM view or subquery, or nil
-	inView  bool          // the SELECT is part of a view (EP_FromDDL)
-	cur     int           // the cursor of tab
-	co      *coroutine    // makes the rows of sub, once codeSub has coded it
-	// colsRead is colUsed of tab, see compiler.
-	colsRead map[int]bool
+	sel *parse.Select
+	scope
+	sub  *query // the SELECT of a FROM view or subquery, or nil
+	nRow int    // nSelectRow: estimated rows, once coded
 	// complex is SF_ComplexResult: a result column calls a function.
 	complex bool
 
@@ -163,7 +165,8 @@ func (q *query) eachExpr(f func(e *parse.Expr)) {
 // and subqueries it reads, are resolved. A FROM table already set in c.tab (a
 // view's, see viewInfo) is used as it is.
 func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, error) {
-	q, err := c.expand(s, sch, c.inView)
+	c.sch, c.nTab = sch, 0
+	q, err := c.expand(s)
 	if err != nil {
 		return nil, err
 	}
@@ -171,28 +174,26 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, e
 		return nil, err
 	}
 	c.lookupTypes(q.sub)
-	// sqlite3SrcListAssignCursors.
-	c.nTab = 0
-	for s := q; s != nil && s.tab != nil; s = s.sub {
-		s.cur = c.nTab
-		c.nTab++
-	}
 	return q, c.err
 }
 
 // enter makes q the SELECT that is resolved or coded.
-func (c *compiler) enter(q *query) {
-	c.tab, c.tabName, c.inView, c.colsRead, c.cur, c.co = q.tab, q.tabName, q.inView, q.colsRead, q.cur, q.co
-}
+func (c *compiler) enter(q *query) { c.scope = q.scope }
 
 // expand is selectExpander: it finds the FROM table, after expanding a view's
 // SELECT or a subquery, and replaces * in the result by the columns.
-func (c *compiler) expand(s *parse.Select, sch *schema.Schema, inView bool) (*query, error) {
-	q := &query{sel: s, tab: c.tab, tabName: c.tabName, inView: inView, colsRead: map[int]bool{}, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
+func (c *compiler) expand(s *parse.Select) (*query, error) {
+	q := &query{sel: s, scope: c.scope, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
+	q.colsRead = map[int]bool{}
 	if f := s.From; f != nil && q.tab == nil {
-		if err := c.fromTable(q, f, sch); err != nil {
+		if err := c.fromTable(q, f); err != nil {
 			return nil, err
 		}
+	}
+	if q.tab != nil {
+		// sqlite3SrcListAssignCursors.
+		q.cur = c.nTab
+		c.nTab++
 	}
 	c.enter(q)
 	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool { return hasFunc(rc.Expr) })
@@ -208,10 +209,10 @@ func (c *compiler) expand(s *parse.Select, sch *schema.Schema, inView bool) (*qu
 }
 
 // fromTable finds the table, view or subquery f for q.
-func (c *compiler) fromTable(q *query, f *parse.TableRef, sch *schema.Schema) error {
+func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
 	expandSub := func(s *parse.Select, inView bool) (err error) {
-		c.tab, c.tabName = nil, ""
-		q.sub, err = c.expand(s, sch, inView)
+		c.scope = scope{inView: inView}
+		q.sub, err = c.expand(s)
 		return err
 	}
 	if f.Sub != nil {
@@ -236,7 +237,7 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef, sch *schema.Schema) er
 	if f.Schema != "" && !parse.EqualName(f.Schema, "main") {
 		return fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
 	}
-	t, ok := sch.Table(f.Name)
+	t, ok := c.sch.Table(f.Name)
 	if !ok {
 		if f.Schema != "" {
 			return fmt.Errorf("no such table: %s.%s", f.Schema, f.Name)
@@ -252,7 +253,7 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef, sch *schema.Schema) er
 		if c.views == nil {
 			c.views = map[*schema.Table]*viewInfo{}
 		}
-		v, err := newViewInfo(t, sch, c.views)
+		v, err := newViewInfo(t, c.sch, c.views)
 		if err != nil {
 			return err
 		}
@@ -324,10 +325,8 @@ func (c *compiler) resolveNames(q *query) error {
 }
 
 // selectBody codes a SELECT from after Init to the end of its loop and
-// returns the result column names. With yield 0 each row is a ResultRow;
-// otherwise it goes to the co-routine whose return address is in register
-// yield (SRT_Coroutine), in the registers from dest (allocated if 0).
-func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest int) ([]string, error) {
+// returns the result column names. The rows go to d.
+func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, d *selDest) ([]string, error) {
 	q, err := c.resolveSelect(s, sch)
 	if err != nil {
 		return nil, err
@@ -337,7 +336,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	for _, rc := range q.cols {
 		names = append(names, c.columnName(rc))
 	}
-	if err := c.codeQuery(q, yield, dest); err != nil {
+	if err := c.codeQuery(q, d); err != nil {
 		return nil, err
 	}
 	return names, c.err
@@ -345,7 +344,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 
 // codeQuery is the rest of sqlite3Select, for a SELECT whose names are
 // resolved.
-func (c *compiler) codeQuery(q *query, yield, dest int) error {
+func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if err := c.flatten(q); err != nil {
 		return err
 	}
@@ -366,7 +365,7 @@ func (c *compiler) codeQuery(q *query, yield, dest int) error {
 	}
 	c.query = q
 
-	o := &selOut{cols: q.cols, yield: yield, dest: dest}
+	o := &selOut{cols: q.cols, dest: d}
 	// A DISTINCT whose result columns are the ORDER BY terms becomes a
 	// GROUP BY (tag-select-0500).
 	distinct, distinctGroup := q.distinct, false
@@ -388,6 +387,10 @@ func (c *compiler) codeQuery(q *query, yield, dest int) error {
 			P2: len(q.terms) + 1 + len(q.cols), P4: ki})
 	}
 	iEnd := c.newLabel()
+	q.nRow = 320
+	if n, ok := fixedLimit(q.limit); ok {
+		q.nRow = n
+	}
 	if q.limit != nil {
 		o.iLimit, o.iOffset = c.computeLimit(q.limit, iEnd)
 	}
@@ -415,6 +418,10 @@ func (c *compiler) codeQuery(q *query, yield, dest int) error {
 
 	var ok bool
 	if q.isAgg {
+		q.nRow = min(q.nRow, 66)
+		if q.group == nil {
+			q.nRow = 0
+		}
 		ok = c.aggregate(q, o, nColUsed, distinctGroup)
 	} else {
 		ok = c.plainSelect(q, o, nColUsed, q.limit, dterms)
@@ -423,10 +430,9 @@ func (c *compiler) codeQuery(q *query, yield, dest int) error {
 		return c.err
 	}
 	if o.sort != nil {
-		c.generateSortTail(o.sort, o.obCol, o.base, yield, o.iLimit, o.iOffset)
+		c.generateSortTail(o.sort, o)
 	}
 	c.resolveLabel(iEnd)
-	c.selBase = o.base
 	return c.err
 }
 
@@ -455,6 +461,7 @@ func (c *compiler) plainSelect(q *query, o *selOut, nColUsed int, limit *parse.E
 		return false
 	}
 	pl := c.plan(w, planReq{orderBy: q.terms, limit: limit, nCols: len(q.cols), distinct: dterms})
+	q.nRow = min(q.nRow, pl.nRowOut)
 	if o.dist != nil {
 		o.dist.kind = pl.distinct
 	}
@@ -479,19 +486,43 @@ func (c *compiler) plainSelect(q *query, o *selOut, nColUsed int, limit *parse.E
 }
 
 // selOut is where the rows of a SELECT go: through DISTINCT, ORDER BY and
-// LIMIT to a ResultRow, or to the co-routine whose return address is in
-// register yield (SRT_Coroutine).
+// LIMIT to dest.
 type selOut struct {
 	cols            []parse.ResultColumn
 	sort            *sortCtx     // nil without an ORDER BY, or with one the loop satisfies
 	dist            *distinctCtx // nil without a DISTINCT
-	yield           int
-	dest            int // the result registers asked for, or 0
+	dest            *selDest
 	iLimit, iOffset int
-	// base is the first result register, and obCol the ORDER BY term (from
-	// 1) that holds each result column in the sorter, or 0.
-	base  int
+	// obCol is the ORDER BY term (from 1) that holds each result column in
+	// the sorter, or 0.
 	obCol []int
+}
+
+// selDest is SelectDest: where the rows of a SELECT go.
+type selDest struct {
+	kind destKind
+	// parm is iSDParm: the register with the return address of the
+	// co-routine.
+	parm int
+	// base is iSdst: the first register of a row, allocated if 0.
+	base int
+}
+
+type destKind int
+
+const (
+	destOutput    destKind = iota // SRT_Output: a ResultRow
+	destCoroutine                 // SRT_Coroutine
+)
+
+// codeRow hands on the row of n columns in d.base.
+func (c *compiler) codeRow(d *selDest, n int) {
+	switch d.kind {
+	case destOutput:
+		c.emit(vdbe.Op{Opcode: vdbe.OpResultRow, P1: d.base, P2: n})
+	case destCoroutine:
+		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: d.parm})
+	}
 }
 
 // innerLoop is selectInnerLoop: the code for one row of the result, which
@@ -501,7 +532,7 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	if sort == nil && dist == nil {
 		c.codeOffset(o.iOffset, cont)
 	}
-	base := o.dest
+	base := o.dest.base
 	nPrefixReg := 0
 	if base == 0 {
 		if sort != nil {
@@ -514,7 +545,7 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 		base = c.nMem + 1
 		c.nMem += len(cols)
 	}
-	o.base = base
+	o.dest.base = base
 	// With a sort and no DISTINCT, a result column that an ORDER BY term in
 	// the sorter key copies is not loaded (SQLITE_ECEL_OMITREF): the key
 	// holds it.
@@ -570,10 +601,8 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	switch {
 	case sort != nil:
 		c.pushOntoSorter(sort, base, regOrig, nData, nPrefixReg, o.iLimit, o.iOffset)
-	case o.yield != 0:
-		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: o.yield})
 	default:
-		c.emit(vdbe.Op{Opcode: vdbe.OpResultRow, P1: base, P2: len(cols)})
+		c.codeRow(o.dest, len(cols))
 	}
 	if sort == nil && o.iLimit != 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: o.iLimit, P2: brk})

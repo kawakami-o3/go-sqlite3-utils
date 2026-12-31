@@ -13,7 +13,7 @@ func CreateIndex(ci *parse.CreateIndex, sch *schema.Schema) (*vdbe.Program, erro
 	if err != nil {
 		return nil, err
 	}
-	c := &compiler{tab: t}
+	c := &compiler{scope: scope{tab: t}}
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 	if ix == nil {
 		return c.objectExists(initAddr, sch), nil

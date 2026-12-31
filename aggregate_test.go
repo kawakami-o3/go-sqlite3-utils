@@ -82,6 +82,9 @@ func TestAggregates(t *testing.T) {
 		"SELECT count(*) FROM v WHERE 1",
 		"SELECT count(*) FROM v WHERE 0",
 		"SELECT count(*) FROM v HAVING 1",
+		// A rowid or NOT NULL column of an aggregate query may be NULL.
+		"SELECT sum(nn IN (1, 2, 3, 4)), sum(id IN (1, 2, 3, 4)), sum(nn IN (1, i)) FROM v",
+		"SELECT nn IN (1, 2, 3, 4), id IN (1, i), count(*) FROM v",
 		"SELECT count(*)",
 		"SELECT count(*) WHERE 0",
 		"SELECT count(*), max(3), sum(NULL), total(1), group_concat('a', 'b'), count(DISTINCT 3)",

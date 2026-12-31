@@ -18,8 +18,8 @@ import (
 // of the outer query. Without joins that plan is a scan whatever it costs.
 
 // coroutine is a subquery coded as one: the register with its return address,
-// its first instruction, and the first register of a row.
-type coroutine struct{ yield, start, base int }
+// its first instruction, the first register of a row, and the estimated rows.
+type coroutine struct{ yield, start, base, nRow int }
 
 // outerCol is added to the ColIdx of a column of an outer query. Such a column
 // comes in a term pushed down, with a constant for its value (Fixed).
@@ -65,15 +65,17 @@ func (c *compiler) codeSub(q *query) error {
 	q.disableUnused()
 	co := &coroutine{yield: c.newReg(), start: c.addr() + 1}
 	c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: co.yield, P3: co.start})
-	if err := c.codeQuery(q.sub, co.yield, 0); err != nil {
+	d := &selDest{kind: destCoroutine, parm: co.yield}
+	if err := c.codeQuery(q.sub, d); err != nil {
 		if strings.HasPrefix(err.Error(), "unsupported:") {
 			return err
 		}
 		c.fail(err)
 	}
-	co.base = c.selBase
+	co.base = d.base
 	c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: co.yield})
 	c.jumpHere(co.start - 1)
+	co.nRow = q.sub.nRow
 	q.co = co
 	c.enter(q)
 	return nil

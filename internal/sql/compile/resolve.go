@@ -237,41 +237,52 @@ func (r *resolver) walk(e *parse.Expr) error {
 	return nil
 }
 
-// lookup is lookupName for one table.
-func (r *resolver) lookup(e *parse.Expr) error {
-	c := r.c
+// column finds the column of the table that e names, -1 for the rowid.
+func (s *scope) column(e *parse.Expr) (int, bool) {
 	// A subquery in FROM (a table without a name) is in no schema.
-	schemaOK := e.Schema == "" || parse.EqualName(e.Schema, "main") && c.tab != nil && c.tab.Name != ""
-	if c.tab != nil && !r.noTable && schemaOK && (e.Table == "" || parse.EqualName(e.Table, c.tabName)) {
-		for i, col := range c.tab.Columns {
-			if parse.EqualName(col.Name, e.Column) {
-				c.bindColumn(e, i)
-				return nil
-			}
-		}
-		// VisibleRowid: a view has no rowid to read.
-		if isRowidName(e.Column) && !c.tab.IsView {
-			c.bindColumn(e, -1)
-			return nil
+	if s.tab == nil || e.Schema != "" && (!parse.EqualName(e.Schema, "main") || s.tab.Name == "") ||
+		e.Table != "" && !parse.EqualName(e.Table, s.tabName) {
+		return 0, false
+	}
+	for i, col := range s.tab.Columns {
+		if parse.EqualName(col.Name, e.Column) {
+			return i, true
 		}
 	}
-	if e.Table == "" {
-		if r.results != nil {
-			for _, rc := range r.results {
-				if rc.Alias != "" && parse.EqualName(rc.Alias, e.Column) {
-					if !r.allowAgg && hasAgg(rc.Expr) {
-						return fmt.Errorf("misuse of aliased aggregate %s", rc.Alias)
-					}
-					if vectorSize(rc.Expr) > 1 {
-						return errRowValue
-					}
-					pos, end := e.Pos, e.End
-					*e = *rc.Expr.Copy()
-					e.Pos, e.End = pos, end
-					return nil
-				}
-			}
+	// VisibleRowid: a view has no rowid to read.
+	return -1, isRowidName(e.Column) && !s.tab.IsView
+}
+
+// findAlias finds the result column that the unqualified name e is an alias of.
+func findAlias(results []parse.ResultColumn, e *parse.Expr) *parse.ResultColumn {
+	for i := range results {
+		if rc := &results[i]; e.Table == "" && rc.Alias != "" && parse.EqualName(rc.Alias, e.Column) {
+			return rc
 		}
+	}
+	return nil
+}
+
+// lookup is lookupName.
+func (r *resolver) lookup(e *parse.Expr) error {
+	c := r.c
+	if i, ok := c.column(e); ok && !r.noTable {
+		c.bindColumn(e, i)
+		return nil
+	}
+	if rc := findAlias(r.results, e); rc != nil {
+		if !r.allowAgg && hasAgg(rc.Expr) {
+			return fmt.Errorf("misuse of aliased aggregate %s", rc.Alias)
+		}
+		if vectorSize(rc.Expr) > 1 {
+			return errRowValue
+		}
+		pos, end := e.Pos, e.End
+		*e = *rc.Expr.Copy()
+		e.Pos, e.End = pos, end
+		return nil
+	}
+	if e.Table == "" {
 		if e.Flags&parse.FlagQuoted == 0 {
 			switch parse.FoldName(e.Column) {
 			case "true":

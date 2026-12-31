@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -145,6 +146,7 @@ func (l *wloop) constraint() bool {
 // wherePlan is what sqlite3WhereBegin decides before it codes the loop.
 type wherePlan struct {
 	loop     *wloop // nil without a table
+	nRowOut  int    // estimated rows, times those of the loops around
 	nOBSat   int    // ORDER BY terms the loop delivers in order
 	rev      bool   // revMask: the loop runs backwards
 	distinct int    // WHERE_DISTINCT_*, for a DISTINCT
@@ -223,6 +225,8 @@ type planner struct {
 	orSub    bool            // WHERE_OR_SUBCLAUSE
 	onePass  bool            // WHERE_ONEPASS_DESIRED
 	query    *query          // pSelect, or nil
+	rows     int             // nRowLogEst of the table
+	nRow     int             // how often the plan runs, up to maxOuterRows
 }
 
 // plan is the planning part of sqlite3WhereBegin for w over c.tab.
@@ -243,7 +247,7 @@ func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 
 // planWith is plan with the given indexes.
 func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) *wherePlan {
-	pl := &wherePlan{}
+	pl := &wherePlan{nRowOut: min(c.queryLoop, maxOuterRows)}
 	orderBy := r.orderBy
 	want := r.distinct != nil
 	if len(orderBy) >= bms {
@@ -256,6 +260,7 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 	if c.tab == nil {
 		pl.nOBSat = len(orderBy)
 		if want {
+			pl.nRowOut -= 30
 			// No FROM: the one row is distinct. Without an ORDER BY the
 			// result columns are passed as one (WHERE_DISTINCTBY), and
 			// the plan without loops is ordered (isOrdered = nOrderBy),
@@ -268,7 +273,10 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 		return pl
 	}
 	p := &planner{c: c, w: w, orderBy: orderBy, mode: r.mode, want: want, nCols: r.nCols,
-		indexes: indexes, orSub: r.orSub, onePass: r.desire != onePassOff}
+		indexes: indexes, orSub: r.orSub, onePass: r.desire != onePassOff, nRow: pl.nRowOut, rows: rowLogEst}
+	if c.co != nil {
+		p.rows = c.co.nRow
+	}
 	if !r.orSub {
 		p.query = c.query
 	}
@@ -280,15 +288,9 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 			p.orderBy, p.mode = r.distinct, distinctByMode
 		}
 	}
-	if r.limit != nil {
-		// computeLimitRegisters: a LIMIT that is a positive integer sets
-		// SF_FixedLimit, and nSelectRow to its LogEst.
-		if n, ok := exprIsInteger(r.limit.Left); ok && n > 0 && 320 > logEst(uint64(n)) {
-			p.useLimit, p.iLimit = true, logEst(uint64(n))
-		}
-	}
+	p.iLimit, p.useLimit = fixedLimit(r.limit)
 	if l := p.shortCut(); l != nil {
-		pl.loop = l
+		pl.loop, pl.nRowOut = l, l.nOut
 		pl.nOBSat = len(orderBy)
 		if want {
 			pl.distinct = distinctUnique
@@ -324,11 +326,7 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 				}
 			}
 		}
-		nRowEst := best.nOut + 1
-		if best.nOut < 0 {
-			nRowEst = 1
-		}
-		best, isOrdered, rev = p.solve(nRowEst)
+		best, isOrdered, rev = p.solve(max(best.nOut+p.nRow, 0) + 1)
 		if p.want && p.mode&distinctByMode == 0 && pl.distinct == distinctUnordered {
 			if n, _ := p.orderedBy(best, r.distinct, distinctByMode); n == len(r.distinct) {
 				pl.distinct = distinctOrdered
@@ -354,8 +352,34 @@ func (c *compiler) planWith(w *whereClause, r planReq, indexes []*schema.Index) 
 			}
 		}
 	}
+	pl.nRowOut += best.nOut
+	// The statistics of a table are not known here.
+	if best.kind == loopAuto || p.nRow >= 3 && c.analyzed && slices.ContainsFunc(p.loops, func(l *wloop) bool { return l.kind == loopAuto }) {
+		c.setUnsupported(errors.New("unsupported: a subquery with an automatic index"))
+		best = &wloop{kind: loopScan} // for the errors yet to be found
+	}
 	pl.loop = best
+	if want {
+		pl.nRowOut -= 30
+	}
 	return pl
+}
+
+// maxOuterRows is the most that the loops around a query count in its plan:
+// 28 rows.
+const maxOuterRows = 48
+
+// fixedLimit is the part of computeLimitRegisters for a LIMIT that is a
+// positive integer: SF_FixedLimit, and nSelectRow is its LogEst.
+func fixedLimit(limit *parse.Expr) (int, bool) {
+	if limit == nil {
+		return 0, false
+	}
+	n, ok := exprIsInteger(limit.Left)
+	if !ok || n <= 0 || logEst(uint64(n)) >= 320 {
+		return 0, false
+	}
+	return logEst(uint64(n)), true
 }
 
 // setUnsupported keeps the first refusal.
@@ -641,10 +665,10 @@ func (p *planner) addBtree(wc *whereClause) {
 		p.addAutoIndexes(wc)
 	}
 	sortIdx := p.sortIdx(0, nil)
-	l := &wloop{kind: loopScan, sortIdx: sortIdx, rRun: rowLogEst + 16, nOut: rowLogEst}
+	l := &wloop{kind: loopScan, sortIdx: sortIdx, rRun: p.rows + 16, nOut: p.rows}
 	p.outputAdjust(wc, l)
 	p.insert(l)
-	p.addSearches(wc, nil, wloop{sortIdx: sortIdx, nOut: rowLogEst}, 0)
+	p.addSearches(wc, nil, wloop{sortIdx: sortIdx, nOut: p.rows}, 0)
 	for i, ix := range p.indexes {
 		sortIdx := p.sortIdx(i+1, ix)
 		base := wloop{kind: loopIndex, ix: ix, nOut: rowLogEst}
@@ -667,12 +691,16 @@ func (p *planner) addBtree(wc *whereClause) {
 	}
 }
 
-// addAutoIndexes adds the loops on an automatic index. One is never chosen
-// for a single table, but it takes a place in the list of loops that a
-// later one may take over.
+// addAutoIndexes adds the loops on an automatic index. One can only be chosen
+// for a query that runs more than once, but it takes a place in the list of
+// loops that a later one may take over.
 func (p *planner) addAutoIndexes(wc *whereClause) {
 	t := p.c.tab
-	rLogSize := estLog(rowLogEst)
+	rLogSize := estLog(p.rows)
+	setup := 28
+	if p.c.co != nil {
+		setup = -25
+	}
 	for i := range wc.terms {
 		// termCanDriveIndex and columnIsGoodIndexCandidate.
 		wt := &wc.terms[i]
@@ -683,7 +711,7 @@ func (p *planner) addAutoIndexes(wc *whereClause) {
 		}
 		const nOut = 43 // 20 rows
 		p.insert(&wloop{kind: loopAuto, terms: []lterm{{wt, i}}, nEq: 1,
-			rSetup: rLogSize + rowLogEst + 28, rRun: logEstAdd(rLogSize, nOut), nOut: nOut})
+			rSetup: max(rLogSize+p.rows+setup, 0), rRun: logEstAdd(rLogSize, nOut), nOut: nOut})
 	}
 }
 
@@ -1024,8 +1052,8 @@ func (p *planner) outputAdjust(wc *whereClause, l *wloop) {
 			}
 		}
 	}
-	if l.nOut > rowLogEst-iReduce {
-		l.nOut = rowLogEst - iReduce
+	if l.nOut > p.rows-iReduce {
+		l.nOut = p.rows - iReduce
 	}
 }
 
@@ -1125,10 +1153,17 @@ func (p *planner) solve(nRowEst int) (*wloop, int, bool) {
 	bOrdered, bRev := 0, false
 	var bCost, bRow, bUnsort int
 	for _, l := range p.loops {
-		if l.disabled || l.kind == loopAuto {
+		if l.disabled {
 			continue
 		}
-		rUnsort := logEstAdd(l.rRun, 0)
+		if l.kind == loopAuto && p.nRow < 3 {
+			continue
+		}
+		rUnsort := l.rRun + p.nRow
+		if l.rSetup != 0 {
+			rUnsort = logEstAdd(l.rSetup, rUnsort)
+		}
+		rUnsort = logEstAdd(rUnsort, 0)
 		nOut := l.nOut
 		isOrdered, rev := 0, false
 		if nOrderBy > 0 {
@@ -1213,7 +1248,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, b
 		sat[i] = true
 	}
 	orderDistinct, rev := true, false
-	if l.kind == loopOr {
+	if l.kind == loopOr || l.kind == loopAuto {
 		return 0, false
 	}
 	if l.flags&flagOneRow == 0 {

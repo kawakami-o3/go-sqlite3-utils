@@ -150,7 +150,7 @@ func (v *viewInfo) parse() *parse.Select {
 // compiler returns a compiler for s, the view's SELECT, with the view it
 // reads, if any, as its FROM table.
 func (v *viewInfo) compiler(s *parse.Select) *compiler {
-	c := &compiler{okConstFactor: true, inView: true}
+	c := &compiler{okConstFactor: true, scope: scope{inView: true}}
 	if v.from != nil {
 		c.tab, c.tabName = v.from.tab, v.from.tab.Name
 		if s.From.Alias != "" {
@@ -238,7 +238,7 @@ func (c *compiler) materializeView(t *schema.Table, where *parse.Expr, sch *sche
 	// The unknown collations of the SELECT, before coding rewrites it.
 	names := map[string]bool{}
 	unknownCollations(reflect.ValueOf(sel), names)
-	vc := &compiler{okConstFactor: true, tab: t, tabName: t.Name}
+	vc := &compiler{okConstFactor: true, scope: scope{tab: t, tabName: t.Name}}
 	if where != nil {
 		// sqlite3SelectPrep resolves all names before anything is coded.
 		err = (&resolver{c: vc, inWhere: true}).resolve(where.Copy())

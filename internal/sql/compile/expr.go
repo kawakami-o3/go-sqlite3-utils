@@ -153,7 +153,8 @@ func canBeNull(e *parse.Expr, tab *schema.Table) bool {
 	case parse.OpInteger, parse.OpString, parse.OpFloat, parse.OpBlob:
 		return false
 	case parse.OpColumn:
-		return e.ColIdx >= outerCol || e.ColIdx >= 0 && !tab.Columns[e.ColIdx].NotNull
+		// A column of an aggregate query (TK_AGG_COLUMN) always can.
+		return e.Agg > 0 || e.ColIdx >= outerCol || e.ColIdx >= 0 && !tab.Columns[e.ColIdx].NotNull
 	}
 	return true
 }

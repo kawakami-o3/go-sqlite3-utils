@@ -504,10 +504,10 @@ func (c *compiler) pushOntoSorter(s *sortCtx, regData, regOrigData, nData, nPref
 	}
 }
 
-// generateSortTail is generateSortTail for a ResultRow or a co-routine:
-// the loop over the sorted records that loads the result columns into
-// regRow and hands them on.
-func (c *compiler) generateSortTail(s *sortCtx, obCol []int, regRow, yield, iLimit, iOffset int) {
+// generateSortTail is generateSortTail: the loop over the sorted records that
+// loads the result columns and hands them on.
+func (c *compiler) generateSortTail(s *sortCtx, o *selOut) {
+	obCol, regRow, iLimit, iOffset := o.obCol, o.dest.base, o.iLimit, o.iOffset
 	nColumn := len(obCol)
 	nKey := len(s.terms) - s.nOBSat
 	cont := c.newLabel()
@@ -554,11 +554,7 @@ func (c *compiler) generateSortTail(s *sortCtx, obCol []int, regRow, yield, iLim
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iSortTab, P2: iRead, P3: regRow + i})
 	}
-	if yield != 0 {
-		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
-	} else {
-		c.emit(vdbe.Op{Opcode: vdbe.OpResultRow, P1: regRow, P2: nColumn})
-	}
+	c.codeRow(o.dest, nColumn)
 	c.resolveLabel(cont)
 	if s.useSorter {
 		c.emit(vdbe.Op{Opcode: vdbe.OpSorterNext, P1: s.cursor, P2: addr})
