@@ -108,10 +108,10 @@ type Expr struct {
 	// Set by name resolution for OpColumn: the FROM item and column index
 	// (-1 for the rowid).
 	Cursor, ColIdx int
-	// Affinity and Coll of an OpColumn, from the schema, filled in by the
-	// resolver (as single-letter sqlite3 affinity codes).
-	Aff  byte
-	Coll string
+	// Tab is the table of an OpColumn (y.pTab), a *schema.Table.
+	Tab any
+	// Aff is the affinity the compiler gave an OpInteger, or 0.
+	Aff byte
 	// Fixed is the constant an OpColumn was replaced with by WHERE constant
 	// propagation (sqlite3's EP_FixedCol), or nil.
 	Fixed *Expr

@@ -75,7 +75,7 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 		}
 		for i, x := range e.List {
 			r2 := c.codeTemp(x)
-			if regCkNull != 0 && canBeNull(x, c.tab) {
+			if regCkNull != 0 && canBeNull(x) {
 				c.emit(vdbe.Op{Opcode: vdbe.OpBitAnd, P1: regCkNull, P2: r2, P3: regCkNull})
 			}
 			if i < len(e.List)-1 || destIfNull != destIfFalse {
@@ -109,7 +109,7 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 		destStep6 = c.newLabel()
 		destStep2 = destStep6
 	}
-	if canBeNull(left, c.tab) {
+	if canBeNull(left) {
 		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: rLhs, P2: destStep2})
 	}
 	// Step 3: the search.

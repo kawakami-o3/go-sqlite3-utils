@@ -35,7 +35,7 @@ func (c *compiler) flatten(q *query) error {
 		// recomputeColumnsUsed.
 		q.colsRead = map[int]bool{}
 		q.eachExpr(func(e *parse.Expr) {
-			eachColumn(e, func(col int) { q.colsRead[col] = true })
+			eachColumn(e, q.cur, true, func(col int) { q.colsRead[col] = true })
 		})
 	}
 	c.enter(q)
@@ -78,15 +78,7 @@ func canFlatten(q, sub *query) bool {
 // flattenSubquery is the rest of flattenSubquery: sub, in the FROM of q, becomes
 // part of q.
 func (c *compiler) flattenSubquery(q, sub *query) {
-	for i := range q.cols {
-		q.cols[i].Expr = c.subst(q.cols[i].Expr, sub.cols)
-	}
-	for _, t := range slices.Concat(q.group, q.terms) {
-		// The terms are shared with the slices of q.
-		*t.e = *c.subst(t.e, sub.cols)
-	}
-	q.having = c.subst(q.having, sub.cols)
-	q.where = c.subst(q.where, sub.cols)
+	c.substQuery(q, q.cur, sub.cols)
 	if sub.where != nil {
 		if q.where == nil {
 			q.where = sub.where
@@ -103,25 +95,43 @@ func (c *compiler) flattenSubquery(q, sub *query) {
 	if sub.limit != nil {
 		q.limit = sub.limit
 	}
-	q.tab, q.tabName, q.inView, q.sub = sub.tab, sub.tabName, sub.inView, sub.sub
+	q.tab, q.tabName, q.cur, q.inView, q.sub = sub.tab, sub.tabName, sub.cur, sub.inView, sub.sub
+	q.subCorrelated = sub.subCorrelated
 }
 
-// subst is substExpr: e with each column replaced by the expression of cols
-// it stands for.
-func (c *compiler) subst(e *parse.Expr, cols []parse.ResultColumn) *parse.Expr {
+// substQuery is substSelect, without the subquery in FROM: subst for each
+// expression of q.
+func (c *compiler) substQuery(q *query, cur int, cols []parse.ResultColumn) {
+	for i := range q.cols {
+		q.cols[i].Expr = c.subst(q.cols[i].Expr, cur, cols)
+	}
+	for _, t := range slices.Concat(q.group, q.terms) {
+		// The terms are shared with the slices of q.
+		*t.e = *c.subst(t.e, cur, cols)
+	}
+	q.having = c.subst(q.having, cur, cols)
+	q.where = c.subst(q.where, cur, cols)
+}
+
+// subst is substExpr: e with each column of the table of cursor cur replaced by
+// the expression of cols it stands for, in its subqueries too.
+func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn) *parse.Expr {
 	if e == nil {
 		return nil
 	}
 	if e.Op != parse.OpColumn {
-		e.Left, e.Right = c.subst(e.Left, cols), c.subst(e.Right, cols)
+		e.Left, e.Right = c.subst(e.Left, cur, cols), c.subst(e.Right, cur, cols)
 		for i, x := range e.List {
-			e.List[i] = c.subst(x, cols)
+			e.List[i] = c.subst(x, cur, cols)
+		}
+		if q, ok := e.Query.(*query); ok {
+			for ; q != nil; q = q.sub {
+				c.substQuery(q, cur, cols)
+			}
 		}
 		return e
 	}
-	if e.Fixed != nil {
-		// Still a column of the outer query.
-		e.ColIdx += outerCol
+	if e.Fixed != nil || e.Cursor != cur {
 		return e
 	}
 	n := cols[e.ColIdx].Expr.Copy()

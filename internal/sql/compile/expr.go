@@ -6,7 +6,6 @@ import (
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
-	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
@@ -141,28 +140,49 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 	return true
 }
 
-// usesTable is sqlite3WhereExprUsage for the single table: whether e reads
-// a column (a fixed column reads only its constant).
-func usesTable(e *parse.Expr) bool {
+// eachNode calls f with e and each expression in it, those of its subqueries
+// too if nested is set, until f returns false. It reports whether f never did.
+func eachNode(e *parse.Expr, nested bool, f func(e *parse.Expr) bool) bool {
 	if e == nil {
-		return false
-	}
-	if e.Op == parse.OpColumn {
-		return e.Fixed == nil
-	}
-	if usesTable(e.Left) || usesTable(e.Right) {
 		return true
 	}
+	if !f(e) || !eachNode(e.Left, nested, f) || !eachNode(e.Right, nested, f) {
+		return false
+	}
 	for _, x := range e.List {
-		if usesTable(x) {
-			return true
+		if !eachNode(x, nested, f) {
+			return false
 		}
 	}
-	return false
+	more := true
+	if q, ok := e.Query.(*query); ok && nested {
+		for ; q != nil; q = q.sub {
+			q.eachExpr(func(e *parse.Expr) { more = more && eachNode(e, nested, f) })
+		}
+	}
+	return more
 }
 
+// readsCursor reports whether e, or a subquery in it, reads the table of
+// cursor cur.
+func readsCursor(e *parse.Expr, cur int) bool {
+	return !eachNode(e, true, func(e *parse.Expr) bool {
+		return e.Op != parse.OpColumn || e.Cursor != cur || e.Fixed != nil
+	})
+}
+
+// isColumn reports whether e is column col (-1 for the rowid) of the table of
+// cursor cur.
+func isColumn(e *parse.Expr, cur, col int) bool {
+	return e.Op == parse.OpColumn && e.Cursor == cur && e.ColIdx == col
+}
+
+// usesTable is sqlite3WhereExprUsage for the single table: whether e reads
+// a column (a fixed column reads only its constant).
+func (c *compiler) usesTable(e *parse.Expr) bool { return c.tab != nil && readsCursor(e, c.cur) }
+
 // canBeNull is sqlite3ExprCanBeNull.
-func canBeNull(e *parse.Expr, tab *schema.Table) bool {
+func canBeNull(e *parse.Expr) bool {
 	for e.Op == parse.OpUPlus || e.Op == parse.OpUMinus || e.Op == opRegister {
 		e = e.Left
 	}
@@ -171,7 +191,7 @@ func canBeNull(e *parse.Expr, tab *schema.Table) bool {
 		return false
 	case parse.OpColumn:
 		// A column of an aggregate query (TK_AGG_COLUMN) always can.
-		return e.Agg > 0 || e.ColIdx >= outerCol || e.ColIdx >= 0 && !tab.Columns[e.ColIdx].NotNull
+		return e.Agg > 0 || e.ColIdx >= 0 && !columnOf(e).NotNull
 	}
 	return true
 }
@@ -181,7 +201,10 @@ func affinity(e *parse.Expr) byte {
 	for {
 		switch e.Op {
 		case parse.OpColumn:
-			return e.Aff
+			if col := columnOf(e); col != nil {
+				return colAffinity(col.Affinity)
+			}
+			return byte(vdbe.AffInteger)
 		case parse.OpCast:
 			return affinityType(e.Text)
 		case parse.OpCollate, opRegister:
@@ -235,13 +258,14 @@ func (c *compiler) collSeq(e *parse.Expr) collation {
 			p = p.List[0]
 			continue
 		case parse.OpColumn:
-			if p.ColIdx >= 0 {
-				if p.Coll == "" {
-					return collation{"BINARY"}
-				}
-				return collation{p.Coll}
+			switch col := columnOf(p); {
+			case col == nil:
+				return collation{}
+			case col.Collate == "":
+				return collation{"BINARY"}
+			default:
+				return collation{col.Collate}
 			}
-			return collation{}
 		case parse.OpCollate:
 			if _, err := lookupCollation(p.Text); err != nil {
 				c.fail(err)
@@ -339,7 +363,7 @@ func exprEqual(a, b *parse.Expr) bool {
 			return false
 		}
 	case parse.OpColumn:
-		if a.ColIdx != b.ColIdx || !exprEqual(a.Fixed, b.Fixed) {
+		if a.Cursor != b.Cursor || a.ColIdx != b.ColIdx || !exprEqual(a.Fixed, b.Fixed) {
 			return false
 		}
 	case parse.OpInteger:

@@ -141,6 +141,9 @@ type query struct {
 	scope
 	sub  *query // the SELECT of a FROM view or subquery, or nil
 	nRow int    // nSelectRow: estimated rows, once coded
+	// correlated is SF_Correlated: the query reads one around it. subCorrelated
+	// is fg.isCorrelated: sub does.
+	correlated, subCorrelated bool
 	// complex is SF_ComplexResult: a result column calls a function or has a
 	// subquery.
 	complex bool
@@ -180,7 +183,7 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, e
 	if err := c.resolveNames(q); err != nil {
 		return nil, err
 	}
-	c.lookupTypes(q)
+	c.addTypes(q)
 	return q, c.err
 }
 
@@ -205,6 +208,8 @@ func (c *compiler) expand(s *parse.Select) (*query, error) {
 		// sqlite3SrcListAssignCursors.
 		q.cur = c.nTab
 		c.nTab++
+	} else {
+		q.cur = -1
 	}
 	c.enter(q)
 	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool {
@@ -301,11 +306,12 @@ func (c *compiler) resolveNames(q *query) error {
 		return err
 	}
 	if q.sub != nil {
+		nRef := c.outer.refs()
 		if err := c.resolveNames(q.sub); err != nil {
 			return err
 		}
+		q.subCorrelated = c.outer.refs() > nRef
 		c.enter(q)
-		c.setColumnTypes(q)
 	}
 	// sqlite3ResolveExprNames and sqlite3ResolveExprListNames check each
 	// expression's height first (it matters for a CAST, whose height the
@@ -446,6 +452,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 
 	var ok bool
 	if q.isAgg {
+		c.refuseOuterAgg(q)
 		q.nRow = min(q.nRow, 66)
 		if q.group == nil {
 			q.nRow = 0
@@ -656,7 +663,7 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 func colUsed(q *query) int {
 	n := 0
 	q.eachExpr(func(e *parse.Expr) {
-		eachColumn(e, func(col int) { n = max(n, col+1) })
+		eachColumn(e, q.cur, true, func(col int) { n = max(n, col+1) })
 	})
 	return n
 }
@@ -683,26 +690,22 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 	var walk func(e *parse.Expr, inWhere bool)
 	whereCols := map[string]bool{}
 	walk = func(e *parse.Expr, inWhere bool) {
-		if e == nil {
-			return
-		}
-		if e.Op == parse.OpColumn && e.ColIdx >= 0 && e.ColIdx < outerCol {
-			n := parse.FoldName(c.tab.Columns[e.ColIdx].Name)
-			used[n] = true
-			if inWhere {
-				whereCols[n] = true
+		eachNode(e, true, func(e *parse.Expr) bool {
+			switch {
+			case e.Op != parse.OpColumn || e.Cursor != q.cur:
+			case e.ColIdx >= 0:
+				n := parse.FoldName(c.tab.Columns[e.ColIdx].Name)
+				used[n] = true
+				if inWhere {
+					whereCols[n] = true
+				}
+			case inWhere && c.tab.RowidAlias >= 0:
+				// The rowid is the INTEGER PRIMARY KEY column, which an index
+				// may name.
+				whereCols[parse.FoldName(c.tab.Columns[c.tab.RowidAlias].Name)] = true
 			}
-		}
-		if e.Op == parse.OpColumn && e.ColIdx < 0 && inWhere && c.tab.RowidAlias >= 0 {
-			// The rowid is the INTEGER PRIMARY KEY column, which an index
-			// may name.
-			whereCols[parse.FoldName(c.tab.Columns[c.tab.RowidAlias].Name)] = true
-		}
-		walk(e.Left, inWhere)
-		walk(e.Right, inWhere)
-		for _, x := range e.List {
-			walk(x, inWhere)
-		}
+			return true
+		})
 	}
 	for _, rc := range q.cols {
 		walk(rc.Expr, false)
@@ -714,7 +717,7 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 	// any index may let sqlite3 scan that index in order.
 	orderCols := map[string]bool{}
 	ordered := func(e *parse.Expr) {
-		if x := skipCollate(e); x.Op == parse.OpColumn && x.ColIdx >= 0 {
+		if x := skipCollate(e); x.Op == parse.OpColumn && x.Cursor == q.cur && x.ColIdx >= 0 {
 			orderCols[parse.FoldName(c.tab.Columns[x.ColIdx].Name)] = true
 		}
 	}

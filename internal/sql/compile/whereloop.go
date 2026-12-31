@@ -236,14 +236,15 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 			}
 		}
 		// The other terms: first those that need only the index, before the
-		// row of the table is sought.
-		for pass := 1; pass <= 2; pass++ {
+		// row of the table is sought, and last those with a correlated
+		// subquery.
+		for pass := 1; pass <= 3; pass++ {
 			if pass == 1 && (l.ix == nil || covering) {
 				continue
 			}
 			for i := range w.terms {
 				t := &w.terms[i]
-				if t.virtual || t.coded || pass == 1 && !coveredBy(t.e, l.ix) {
+				if t.virtual || t.coded || pass == 1 && !c.coveredBy(t.e, l.ix) || pass < 3 && t.varSelect {
 					continue
 				}
 				skip := -1
@@ -317,7 +318,7 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 	iLoopBody := c.newLabel()
 	for k := range orWc.terms {
 		ot := &orWc.terms[k]
-		if !ot.ownCol() && ot.andWc == nil {
+		if !ot.ownCol(cur) && ot.andWc == nil {
 			continue
 		}
 		e := ot.e.Copy()
@@ -398,9 +399,9 @@ func (c *compiler) openLoopIndex(l *whereLoop, pl *wherePlan, covCur int) {
 }
 
 // coveredBy is sqlite3ExprCoveredByIndex: e reads no column that is not in ix.
-func coveredBy(e *parse.Expr, ix *schema.Index) bool {
+func (c *compiler) coveredBy(e *parse.Expr, ix *schema.Index) bool {
 	covered := true
-	eachColumn(e, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
+	eachColumn(e, c.cur, false, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
 	return covered
 }
 
@@ -562,7 +563,7 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 		}
 		switch e := lp.terms[j].t.e; e.Op {
 		case parse.OpEq, parse.OpIs:
-			if e.Op == parse.OpEq && canBeNull(e.Right, c.tab) {
+			if e.Op == parse.OpEq && canBeNull(e.Right) {
 				c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: base + j, P2: l.stop})
 			}
 			if keepsAffinity(e.Right, aff[j]) {
@@ -587,7 +588,7 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 			op := &c.ops[len(c.ops)-1]
 			op.P3, op.P5 = l.likeReg, uint16(l.likeBlob)
 		}
-		if !x.t.vnull && canBeNull(right, c.tab) {
+		if !x.t.vnull && canBeNull(right) {
 			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: base + nEq, P2: l.nxt})
 		}
 		a := slices.Clone(aff[nEq : nEq+n])

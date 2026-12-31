@@ -60,6 +60,9 @@ func (r *resolver) function(e *parse.Expr) error {
 		}
 	}
 	r.allowAgg = allowed
+	if r.unsup == nil && agg && r.c.aggOfOuter(e) {
+		r.unsup = errOuterAgg
+	}
 	if r.unsup != nil {
 		return r.unsup
 	}

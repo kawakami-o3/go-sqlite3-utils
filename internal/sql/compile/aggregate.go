@@ -60,7 +60,7 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr) {
 	}
 	switch {
 	case e.Op == parse.OpColumn:
-		if e.ColIdx < outerCol {
+		if e.Cursor == c.cur {
 			a.column(e)
 		}
 		return
@@ -101,7 +101,7 @@ func (a *aggInfo) column(e *parse.Expr) {
 	}
 	col := aggCol{e: e, sorterCol: -1}
 	for j, t := range a.group {
-		if t.e.Op == parse.OpColumn && t.e.ColIdx == e.ColIdx {
+		if isColumn(t.e, e.Cursor, e.ColIdx) {
 			col.sorterCol = j
 			break
 		}
@@ -122,11 +122,11 @@ func (c *compiler) codeAggColumn(e *parse.Expr, target int) int {
 		return a.colReg(e.Agg - 1)
 	case a.sorted:
 		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: a.sortTab, P2: a.cols[e.Agg-1].sorterCol, P3: target})
-		if e.ColIdx >= 0 && e.Aff == byte(vdbe.AffReal) {
+		if e.ColIdx >= 0 && affinity(e) == byte(vdbe.AffReal) {
 			c.emit(vdbe.Op{Opcode: vdbe.OpRealAffinity, P1: target})
 		}
 	default:
-		c.codeColumn(e.ColIdx, target)
+		c.codeColumnOf(e, target)
 	}
 	return target
 }
@@ -380,7 +380,7 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 		if t.col > 0 {
 			// The result column the term is a copy of reads the key.
 			x := q.cols[t.col-1].Expr
-			if b := skipCollate(x); b.Op != parse.OpColumn && b.Op != opRegister {
+			if b := skipCollate(x); b.Agg == 0 && b.Op != opRegister {
 				toRegister(x, aMem+j)
 			}
 		}
@@ -439,7 +439,7 @@ func (c *compiler) minMaxOrder(f *parse.Expr) []orderTerm {
 	t := orderTerm{e: f.List[0].Copy()}
 	switch parse.FoldName(f.Text) {
 	case "min":
-		if canBeNull(t.e, c.tab) {
+		if canBeNull(t.e) {
 			t.flags = vdbe.OrderBigNull
 		}
 	case "max":

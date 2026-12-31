@@ -109,6 +109,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 		return nil, nil
 	}
 	v.tab = viewTable(t.Name, names)
+	c.setColumnTypes(v.tab, q.cols)
 	views[t] = v
 	return v, nil
 }
@@ -117,7 +118,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 func viewTable(name string, names []string) *schema.Table {
 	t := &schema.Table{Name: name, RowidAlias: -1, IsView: true}
 	for _, n := range names {
-		t.Columns = append(t.Columns, schema.Column{Name: n})
+		t.Columns = append(t.Columns, schema.Column{Name: n, Affinity: schema.NoAffinity})
 	}
 	return t
 }
