@@ -19,7 +19,6 @@ type CreateTable struct {
 	// AutoIndexes is the number of indexes sqlite3 makes for the
 	// constraints (sqlite_autoindex_NAME_1 and on), or -1 when a constraint
 	// was not read; PKIndex is the number of that of the PRIMARY KEY, or 0.
-	// They are set when reading the schema.
 	AutoIndexes, PKIndex int
 	// Indexes are those indexes, in the order they were made, and IndexOrder
 	// their order in sqlite3's list (Table.pIndex).
@@ -100,12 +99,8 @@ type ctState struct {
 	hasPK   bool
 	cols    map[string]bool // lower-cased column names
 	colType []bool          // per column: the type is exactly INTEGER (COLTYPE_INTEGER)
-	// deferred is a refusal reported at the end of the statement, for a
-	// construct whose own actions report no error: sqlite3 may still
-	// report one further on.
-	deferred error
 
-	// What reading the schema keeps for its checks: the column of the
+	// What the checks of the constraints need: the column of the
 	// rowid (-1 for none) and its ON CONFLICT, the indexes of the
 	// constraints (indexUnknown when one was not read), and the CHECK
 	// expressions; gen has the expression of each generated column.
@@ -172,7 +167,10 @@ func (p *parser) createTable() (*CreateTable, error) {
 	ct.Name = nameTok.Text
 	st := &ctState{ct: ct, live: !p.exists, cols: map[string]bool{}, iPKey: -1, gen: map[int]*Expr{}, pkCol: map[int]bool{}}
 	if err := p.startTable(st, temp, schemaTok, nameTok); err != nil {
-		return nil, err
+		if !Reportable(err) {
+			return nil, err
+		}
+		p.fail(err)
 	}
 	if p.peek().Keyword("AS") {
 		if st.live && p.loading {
@@ -230,18 +228,14 @@ func (p *parser) createTable() (*CreateTable, error) {
 				}
 				n := p.next()
 				if !EqualName(p.sql[n.Pos:n.End], "rowid") {
-					if err := p.fail(fmt.Errorf("unknown table option: %s", p.sql[n.Pos:n.End])); err != nil {
-						return nil, err
-					}
+					p.fail(fmt.Errorf("unknown table option: %s", p.sql[n.Pos:n.End]))
 				}
 				ct.WithoutRowid = true
 				last = n
 			} else if p.isNm(p.pos) {
 				n := p.next()
 				if !EqualName(p.sql[n.Pos:n.End], "strict") {
-					if err := p.fail(fmt.Errorf("unknown table option: %s", p.sql[n.Pos:n.End])); err != nil {
-						return nil, err
-					}
+					p.fail(fmt.Errorf("unknown table option: %s", p.sql[n.Pos:n.End]))
 				}
 				ct.Strict = true
 				last = n
@@ -255,18 +249,25 @@ func (p *parser) createTable() (*CreateTable, error) {
 		}
 	}
 	// sqlite3EndTable.
-	if st.live && p.loading {
-		if err := p.fail(p.endStoredTable(st)); err != nil {
-			return nil, err
-		}
-	} else if st.live {
-		if st.deferred != nil {
-			return nil, st.deferred
-		}
-		if ct.Strict {
+	if st.live {
+		p.fail(p.endTable(st))
+	}
+	if err := p.storedEnd(); err != nil {
+		return nil, err
+	}
+	if st.live && !p.loading {
+		switch {
+		case p.conflict:
+			return nil, unsupportedf("ON CONFLICT clauses")
+		case ct.HasCheck:
+			return nil, unsupportedf("CHECK constraints")
+		case len(st.gen) > 0:
+			return nil, unsupportedf("generated columns")
+		case ct.Autoincrement:
+			return nil, unsupportedf("AUTOINCREMENT")
+		case ct.Strict:
 			return nil, unsupportedf("STRICT tables")
-		}
-		if ct.WithoutRowid {
+		case ct.WithoutRowid:
 			return nil, unsupportedf("WITHOUT ROWID tables")
 		}
 	}
@@ -346,14 +347,10 @@ func (p *parser) columnDef(st *ctState) error {
 	ct := st.ct
 	if st.live {
 		if len(ct.Columns)+1 > maxColumns {
-			if err := p.fail(fmt.Errorf("too many columns on %s", ct.Name)); err != nil {
-				return err
-			}
+			p.fail(fmt.Errorf("too many columns on %s", ct.Name))
 		}
 		if st.cols[FoldName(col.Name)] {
-			if err := p.fail(fmt.Errorf("duplicate column name: %s", col.Name)); err != nil {
-				return err
-			}
+			p.fail(fmt.Errorf("duplicate column name: %s", col.Name))
 		}
 	}
 	st.cols[FoldName(col.Name)] = true
@@ -388,7 +385,7 @@ func (p *parser) typeToken() (typ string, std bool, err error) {
 			if t := p.peek(); t.Is("+") || t.Is("-") {
 				p.pos++
 			}
-			if t := p.peek(); !t.IsNumber() {
+			if t := p.peek(); t.Kind != Integer && t.Kind != Float {
 				return "", false, p.syntaxError()
 			}
 			p.pos++
@@ -473,14 +470,14 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 		// ccons ::= NULL onconf has no action: the clause changes nothing.
 		p.pos++
 		saw := p.conflict
-		err := p.onconf(st)
+		_, err := p.onconfSyntax()
 		p.conflict = saw
 		return false, err
 	case t.Keyword("NOT"):
 		p.pos++
 		if p.peek().Keyword("NULL") {
 			p.pos++
-			if err := p.onconf(st); err != nil {
+			if _, err := p.onconfSyntax(); err != nil {
 				return false, err
 			}
 			col.NotNull = true
@@ -516,7 +513,7 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 		}
 		autoinc := p.acceptKeyword("AUTOINCREMENT")
 		col.PrimaryKey, col.PKDesc = true, desc
-		return false, p.fail(p.addPrimaryKey(st, nil, conflict, autoinc, desc))
+		p.fail(p.addPrimaryKey(st, nil, conflict, autoinc, desc))
 	case t.Keyword("UNIQUE"):
 		p.pos++
 		conflict, err := p.onconfSyntax()
@@ -524,11 +521,8 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 			return false, err
 		}
 		col.Unique = true
-		if st.live && p.loading {
-			return false, p.fail(p.addAutoIndex(st, nil, conflict, false, false))
-		}
 		if st.live {
-			return false, unsupportedf("UNIQUE constraints")
+			p.fail(p.addAutoIndex(st, nil, conflict, false, false))
 		}
 	case t.Keyword("CHECK"):
 		p.pos++
@@ -538,9 +532,6 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 		}
 		ct.HasCheck = true
 		st.checks = append(st.checks, x)
-		if st.live && !p.loading {
-			return false, unsupportedf("CHECK constraints")
-		}
 	case t.Keyword("REFERENCES"):
 		p.pos++
 		to, toCols, err := p.references()
@@ -548,7 +539,7 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 			return false, err
 		}
 		if st.live && toCols > 1 {
-			return false, p.fail(fmt.Errorf("foreign key on %s should reference only one column of table %s", col.Name, to))
+			p.fail(fmt.Errorf("foreign key on %s should reference only one column of table %s", col.Name, to))
 		}
 	case t.Keyword("DEFERRABLE"):
 		p.pos++
@@ -560,7 +551,8 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 		}
 		n := p.next()
 		if st.live && !p.loading && !knownCollation(n.Text) {
-			return false, fmt.Errorf("no such collation sequence: %s", n.Text)
+			p.fail(fmt.Errorf("no such collation sequence: %s", n.Text))
+			return false, nil
 		}
 		col.Collate = n.Text
 		// sqlite3AddCollateType corrects the indexes already made.
@@ -591,20 +583,19 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 			typ := p.sql[n.Pos:n.End]
 			badType = !EqualName(typ, "stored") && !EqualName(typ, "virtual")
 		}
-		if st.live && p.loading {
+		if st.live {
 			// sqlite3AddGenerated.
 			if st.hasDefault || badType {
-				return false, p.fail(fmt.Errorf("error in generated column \"%s\"", col.Name))
+				p.fail(fmt.Errorf("error in generated column \"%s\"", col.Name))
+				return false, nil
 			}
 			if st.pkCol[len(ct.Columns)-1] {
-				return false, p.fail(errGeneratedKey)
+				p.fail(errGeneratedKey)
+				return false, nil
 			}
 			st.gen[len(ct.Columns)-1], st.hasDefault = x, true
 		}
 		col.Generated = true
-		if st.live && !p.loading {
-			return false, unsupportedf("generated columns")
-		}
 	default:
 		return false, p.syntaxError()
 	}
@@ -671,10 +662,12 @@ func (p *parser) defaultValue(st *ctState, col *ColumnDef) error {
 		return p.syntaxError()
 	}
 	if st.live && !constantOrFunction(e) {
-		return p.fail(fmt.Errorf("default value of column [%s] is not constant", col.Name))
+		p.fail(fmt.Errorf("default value of column [%s] is not constant", col.Name))
+		return nil
 	}
-	if st.live && p.loading && col.Generated {
-		return p.fail(errors.New("cannot use DEFAULT on a generated column"))
+	if st.live && col.Generated {
+		p.fail(errors.New("cannot use DEFAULT on a generated column"))
+		return nil
 	}
 	st.hasDefault = true
 	col.Default = e
@@ -777,18 +770,6 @@ func (p *parser) onconfSyntax() (string, error) {
 		}
 	}
 	return "", p.syntaxError()
-}
-
-// onconf parses an optional conflict clause, which is not supported.
-func (p *parser) onconf(st *ctState) error {
-	conflict, err := p.onconfSyntax()
-	if err != nil {
-		return err
-	}
-	if conflict != "" && st.live && !p.loading {
-		return unsupportedf("ON CONFLICT clauses")
-	}
-	return nil
 }
 
 // initiallyOpt parses init_deferred_pred_opt.
@@ -929,7 +910,7 @@ func (p *parser) tcons(st *ctState) error {
 			return err
 		}
 		ct.PrimaryKey = cols.names
-		return p.fail(p.addPrimaryKey(st, &cols, conflict, cols.autoinc, false))
+		p.fail(p.addPrimaryKey(st, &cols, conflict, cols.autoinc, false))
 	case t.Keyword("UNIQUE"):
 		if !p.peek().Is("(") {
 			return p.syntaxError()
@@ -943,11 +924,8 @@ func (p *parser) tcons(st *ctState) error {
 			return err
 		}
 		ct.Unique = append(ct.Unique, cols.names)
-		if st.live && p.loading {
-			return p.fail(p.addAutoIndex(st, &cols, conflict, false, false))
-		}
 		if st.live {
-			return unsupportedf("UNIQUE constraints")
+			p.fail(p.addAutoIndex(st, &cols, conflict, false, false))
 		}
 	case t.Keyword("CHECK"):
 		x, err := p.parenExpr()
@@ -959,9 +937,6 @@ func (p *parser) tcons(st *ctState) error {
 		}
 		ct.HasCheck = true
 		st.checks = append(st.checks, x)
-		if st.live && !p.loading {
-			return unsupportedf("CHECK constraints")
-		}
 	case t.Keyword("FOREIGN"):
 		if !p.peek().Keyword("KEY") {
 			return p.syntaxError()
@@ -997,11 +972,13 @@ func (p *parser) tcons(st *ctState) error {
 		}
 		if st.live {
 			if toCols > 0 && toCols != len(from) {
-				return p.fail(errors.New("number of columns in foreign key does not match the number of columns in the referenced table"))
+				p.fail(errors.New("number of columns in foreign key does not match the number of columns in the referenced table"))
+				return nil
 			}
 			for _, f := range from {
 				if !st.cols[FoldName(f)] {
-					return p.fail(fmt.Errorf("unknown column \"%s\" in foreign key definition", f))
+					p.fail(fmt.Errorf("unknown column \"%s\" in foreign key definition", f))
+					return nil
 				}
 			}
 		}
@@ -1083,60 +1060,4 @@ func (p *parser) sortlist(pk bool) (sortCols, error) {
 		}
 		return sc, nil
 	}
-}
-
-// addPrimaryKey makes the checks of sqlite3AddPrimaryKey. key is nil for
-// a column constraint (the last column).
-func (p *parser) addPrimaryKey(st *ctState, key *sortCols, conflict string, autoinc, desc bool) error {
-	ct := st.ct
-	var cols []string
-	if key != nil {
-		cols = key.names
-	}
-	if st.live && st.hasPK {
-		return fmt.Errorf("table \"%s\" has more than one primary key", ct.Name)
-	}
-	st.hasPK = true
-	if autoinc {
-		ct.Autoincrement = true
-	}
-	if !st.live {
-		return nil
-	}
-	if p.loading {
-		return p.addStoredKey(st, key, conflict, autoinc, desc)
-	}
-	if conflict != "" {
-		return unsupportedf("ON CONFLICT clauses")
-	}
-	iCol := -1
-	if cols == nil {
-		iCol = len(ct.Columns) - 1
-	} else if len(cols) == 1 {
-		for i, c := range ct.Columns {
-			if EqualName(c.Name, cols[0]) {
-				iCol = i
-			}
-		}
-	}
-	if iCol >= 0 && st.colType[iCol] && !desc {
-		if autoinc {
-			return unsupportedf("AUTOINCREMENT")
-		}
-		return nil
-	}
-	if autoinc {
-		return errors.New("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
-	}
-	// sqlite3CreateIndex makes the index of the key; it fails on a column
-	// that does not exist, so the refusal waits only when all of them do.
-	for _, name := range cols {
-		if !st.cols[FoldName(name)] {
-			return unsupportedf("PRIMARY KEY that is not an INTEGER PRIMARY KEY")
-		}
-	}
-	if st.deferred == nil {
-		st.deferred = unsupportedf("PRIMARY KEY that is not an INTEGER PRIMARY KEY")
-	}
-	return nil
 }

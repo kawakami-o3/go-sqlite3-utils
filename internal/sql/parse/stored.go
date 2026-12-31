@@ -21,18 +21,13 @@ func Reportable(err error) bool {
 	return !strings.HasPrefix(m, "unsupported:") && m != "Recursion limit"
 }
 
-// fail records err, an error of a semantic action, while reading the schema,
-// and lets the parser go on; sqlite3 runs the action at the token after the
-// phrase, and reports a syntax error at that token instead (see withHeight).
-// Otherwise it returns err.
-func (p *parser) fail(err error) error {
-	if err == nil || !p.loading {
-		return err
-	}
-	if p.heightErr == nil {
+// fail records err, an error of a semantic action or nil, and lets the parser
+// go on: sqlite3 runs the action at the token after the phrase, and reports a
+// syntax error at that token instead (see withHeight).
+func (p *parser) fail(err error) {
+	if err != nil && p.heightErr == nil {
 		p.heightErr, p.heightPos = err, p.pos
 	}
-	return nil
 }
 
 // storedEnd checks that the statement ends here. The text after its ";" is
@@ -436,9 +431,19 @@ func (st *ctState) columnIndex(name string) int {
 	return slices.IndexFunc(st.ct.Columns, func(c ColumnDef) bool { return EqualName(c.Name, name) })
 }
 
-// addStoredKey is the part of sqlite3AddPrimaryKey after the check for a
-// second key.
-func (p *parser) addStoredKey(st *ctState, key *sortCols, onError string, autoinc, desc bool) error {
+// addPrimaryKey is sqlite3AddPrimaryKey. key is nil for a constraint of the
+// last column, which desc is for.
+func (p *parser) addPrimaryKey(st *ctState, key *sortCols, onError string, autoinc, desc bool) error {
+	if !st.live {
+		return nil
+	}
+	if st.hasPK {
+		return fmt.Errorf("table \"%s\" has more than one primary key", st.ct.Name)
+	}
+	st.hasPK = true
+	if autoinc {
+		st.ct.Autoincrement = true
+	}
 	iCol, nTerm := len(st.ct.Columns)-1, 1
 	if key != nil {
 		iCol, nTerm = -1, len(key.names)
@@ -504,7 +509,10 @@ func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk, de
 		if err := key.checkNulls(); err != nil {
 			return err
 		}
-		r := &selfResolver{table: st.ct.Name, hasColumn: st.hasColumn, in: inIndex}
+		if len(key.exprs) > maxColumns {
+			return errors.New("too many columns in index")
+		}
+		r := &selfResolver{table: st.ct.Name, hasColumn: st.hasColumn, in: inIndex, create: !p.loading, explain: p.toks[0].Keyword("EXPLAIN")}
 		for i, x := range key.exprs {
 			if x == nil {
 				st.indexUnknown = true
@@ -524,6 +532,9 @@ func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk, de
 			coll := ""
 			if x.Op == OpCollate {
 				coll = x.Text
+			}
+			if coll != "" && !p.loading && !knownCollation(coll) {
+				return fmt.Errorf("no such collation sequence: %s", coll)
 			}
 			add(c, coll, key.desc[i])
 		}
@@ -557,9 +568,9 @@ func (p *parser) addAutoIndex(st *ctState, key *sortCols, onError string, pk, de
 	return nil
 }
 
-// endStoredTable makes the checks of sqlite3EndTable. Some of them go on
+// endTable makes the checks of sqlite3EndTable. Some of them go on
 // after an error, and the last error is the one reported.
-func (p *parser) endStoredTable(st *ctState) error {
+func (p *parser) endTable(st *ctState) error {
 	ct := st.ct
 	if ct.Strict {
 		for _, c := range ct.Columns {
@@ -577,7 +588,7 @@ func (p *parser) endStoredTable(st *ctState) error {
 			}
 		}
 	}
-	r := &selfResolver{table: ct.Name, hasColumn: st.hasColumn, rowid: !ct.WithoutRowid, in: inCheck}
+	r := &selfResolver{table: ct.Name, hasColumn: st.hasColumn, rowid: !ct.WithoutRowid, in: inCheck, create: !p.loading, explain: p.toks[0].Keyword("EXPLAIN")}
 	if ct.WithoutRowid {
 		if ct.Autoincrement {
 			return errors.New("AUTOINCREMENT not allowed on WITHOUT ROWID tables")
@@ -604,7 +615,7 @@ func (p *parser) endStoredTable(st *ctState) error {
 			continue
 		}
 		x := st.gen[i]
-		if x != nil && x.Op == OpID {
+		if x != nil && x.Op == OpID && x.Table == "" {
 			// A column alone is wrapped in a unary +.
 			x = &Expr{Op: OpUPlus, Left: x}
 		}
@@ -650,6 +661,8 @@ type selfResolver struct {
 	hasColumn func(string) bool
 	rowid     bool   // the names of the rowid are known
 	in        string // one of the constants above
+	create    bool   // for a statement, not for the schema: fewer names are let through
+	explain   bool   // for EXPLAIN, where the sqlite3 CLI lets unknown functions through
 	err       error  // the last error found
 }
 
@@ -706,6 +719,10 @@ func (r *selfResolver) walkList(list []*Expr) (stop, sure bool) {
 func (r *selfResolver) name(x *Expr) (bad bool) {
 	known := r.hasColumn(x.Column) || r.rowid && isRowidName(x.Column)
 	if x.Table == "" {
+		if !known && r.create && x.Flags&FlagDblQuoted != 0 {
+			r.err = fmt.Errorf("no such column: \"%s\" - should this be a string literal in single-quotes?", x.Column)
+			return true
+		}
 		if known || x.Flags&FlagDblQuoted != 0 ||
 			x.Flags&FlagQuoted == 0 && (EqualName(x.Column, "true") || EqualName(x.Column, "false")) {
 			return false
@@ -728,7 +745,7 @@ func (r *selfResolver) name(x *Expr) (bad bool) {
 }
 
 // function resolves a call. It reports whether the errors of the call are
-// known. A function that does not exist is no error here.
+// known. A function that does not exist is no error in the schema.
 func (r *selfResolver) function(x *Expr) (sure bool) {
 	n := len(x.List)
 	def, ok, exists := function.Find(x.Text, n)
@@ -745,6 +762,10 @@ func (r *selfResolver) function(x *Expr) (sure bool) {
 		r.err = fmt.Errorf("non-deterministic functions prohibited in %s", r.in)
 	case !ok && exists:
 		r.err = fmt.Errorf("wrong number of arguments to function %s()", x.Text)
+	case !ok && r.explain:
+		r.err = unsupportedf("EXPLAIN with an unknown function")
+	case !ok && r.create:
+		r.err = fmt.Errorf("no such function: %s", x.Text)
 	}
 	// An error in the arguments does not end the walk.
 	_, sure = r.walkList(x.List)
