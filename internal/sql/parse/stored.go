@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
@@ -28,6 +29,15 @@ func (p *parser) fail(err error) {
 	if err != nil && p.heightErr == nil {
 		p.heightErr, p.heightPos = err, p.pos
 	}
+}
+
+// failOver is fail for an error that takes the place of one found at the same
+// token, as those of sqlite3 do where nothing checks for an earlier one.
+func (p *parser) failOver(err error) {
+	if p.heightPos == p.pos {
+		p.heightErr = nil
+	}
+	p.fail(err)
 }
 
 // storedEnd checks that the statement ends here. The text after its ";" is
@@ -64,6 +74,7 @@ type ObjectHead struct {
 	NameToken string
 	name      Token
 	schema    Token // the schema before the name
+	temp      bool  // CREATE TEMP
 	// Qualified is set for a name with a schema, which the statements of
 	// sqlite_schema never have.
 	Qualified   bool
@@ -104,6 +115,7 @@ func (p *parser) objectHead() (*ObjectHead, error) {
 	}
 	h := &ObjectHead{}
 	temp := p.acceptKeyword("TEMP") || p.acceptKeyword("TEMPORARY")
+	h.temp = temp
 	t := p.peek()
 	switch {
 	case t.Keyword("TABLE"), t.Keyword("VIEW"), t.Keyword("TRIGGER"), t.Keyword("INDEX") && !temp:
@@ -399,38 +411,114 @@ func ParseCreateView(sql string) (names []string, sel *Select, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	names, sel, err = p.createView()
+	p.loading = true
+	_, names, sel, err = p.createView()
 	if err = p.withHeight(err); err != nil {
 		return nil, nil, err
 	}
 	return names, sel, nil
 }
 
-func (p *parser) createView() (names []string, sel *Select, err error) {
-	if _, err := p.objectHead(); err != nil {
-		return nil, nil, err
+// createView parses a CREATE VIEW to its end, and makes the check that comes
+// first there.
+func (p *parser) createView() (h *ObjectHead, names []string, sel *Select, err error) {
+	if h, err = p.objectHead(); err != nil {
+		return nil, nil, nil, err
 	}
+	p.vars = &variables{names: map[string]bool{}}
 	if p.peek().Is("(") {
-		// COLLATE, ASC and DESC are errors in CREATE VIEW, and let
-		// through in a stored one.
 		if names, err = p.eidlist(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if err := p.expectKeyword("AS"); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	switch t := p.peek(); {
 	case t.Keyword("VALUES"), t.Keyword("WITH"):
-		return nil, nil, unsupportedf("a view that is not a simple SELECT")
+		return nil, nil, nil, unsupportedf("a view that is not a simple SELECT")
 	case !t.Keyword("SELECT"):
-		return nil, nil, p.syntaxError()
+		return nil, nil, nil, p.syntaxError()
 	}
 	s, err := p.selectStmt()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return names, s.(*Select), p.storedEnd()
+	if p.vars.n > 0 {
+		p.failOver(errors.New("parameters are not allowed in views"))
+	}
+	return h, names, s.(*Select), p.storedEnd()
+}
+
+// createViewStmt is sqlite3CreateView, all of whose checks come at the end of
+// the statement. It does not look at what the SELECT names.
+func (p *parser) createViewStmt() (Stmt, error) {
+	stk := p.stk
+	p.stk += 8 // createkw temp VIEW ifnotexists nm dbnm eidlist_opt AS
+	h, _, sel, err := p.createView()
+	p.stk = stk
+	if err != nil {
+		return nil, err
+	}
+	st := &ctState{ct: &CreateTable{View: true, Name: h.Name, IfNotExists: h.IfNotExists}, live: true}
+	if err := p.startTable(st, h.temp, h.schema, h.name); err != nil {
+		if !Reportable(err) {
+			return nil, err
+		}
+		if p.vars.n == 0 {
+			p.failOver(err)
+		}
+	}
+	if st.live {
+		p.fail(h.FixSelect(sel))
+	}
+	// Up to the ";", or with the comments at the end. sqlite3EndTable takes a
+	// ";" that ends a comment for that of the statement.
+	sql := strings.TrimRight(p.sql[h.name.Pos:p.peek().Pos], " \t\n\v\f\r")
+	st.ct.SQL = "CREATE VIEW " + strings.TrimSuffix(sql, ";")
+	return st.ct, nil
+}
+
+// FixSelect is sqlite3FixSelect for the view h with the SELECT sel: it may
+// read the main database only.
+func (h *ObjectHead) FixSelect(sel *Select) error {
+	from := sel.From
+	for from != nil && from.Sub != nil {
+		from = from.Sub.From
+	}
+	if from != nil && from.Schema != "" && !EqualName(from.Schema, "main") {
+		return fmt.Errorf("view %s cannot reference objects in database %s", h.NameToken, from.Schema)
+	}
+	return nil
+}
+
+// variables is what sqlite3ExprAssignVarNumber keeps of the bound parameters
+// of a statement.
+type variables struct {
+	n     int // Parse.nVar
+	names map[string]bool
+}
+
+// assign gives a number to the parameter v.
+func (vs *variables) assign(v string) error {
+	const limit = 32766 // SQLITE_MAX_VARIABLE_NUMBER
+	switch {
+	case v == "?":
+		vs.n++
+	case v[0] == '?':
+		i, err := strconv.Atoi(v[1:])
+		if err != nil || i < 1 || i > limit {
+			return fmt.Errorf("variable number must be between ?1 and ?%d", limit)
+		}
+		vs.n = max(vs.n, i)
+	case !vs.names[v]:
+		vs.names[v] = true
+		vs.n++
+	}
+	if vs.n > limit {
+		return errors.New("too many SQL variables")
+	}
+	return nil
 }
 
 // AutoIndex is an index made for a PRIMARY KEY or UNIQUE constraint.

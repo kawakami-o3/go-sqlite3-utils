@@ -84,6 +84,9 @@ type parser struct {
 	// exists is set while reading the schema for a CREATE TABLE IF NOT
 	// EXISTS that does nothing.
 	exists bool
+	// vars counts the bound parameters of a CREATE VIEW, the only statement
+	// where they are read.
+	vars *variables
 }
 
 func (p *parser) peek() Token { return p.toks[p.pos] }
@@ -264,6 +267,9 @@ func (p *parser) statement() (Stmt, error) {
 	case t.Keyword("CREATE"):
 		if n := p.toks[p.pos+1]; n.Keyword("INDEX") || n.Keyword("UNIQUE") {
 			return p.createIndex()
+		}
+		if n := p.toks[p.pos+1]; n.Keyword("VIEW") || (n.Keyword("TEMP") || n.Keyword("TEMPORARY")) && p.toks[p.pos+2].Keyword("VIEW") {
+			return p.createViewStmt()
 		}
 		return p.createTable()
 	case t.Keyword("INSERT") || t.Keyword("REPLACE"):

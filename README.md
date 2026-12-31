@@ -6,10 +6,11 @@ compatibility with the reference `sqlite3`.
 
 Work in progress: today it can run `SELECT` with expressions and `WHERE` on
 ordinary rowid tables, and write with `CREATE TABLE`, `CREATE INDEX`,
-`INSERT`, `UPDATE` and `DELETE`, which keep the indexes of a table in step. A `WHERE` searches the
-index that `sqlite3` would choose, and `ORDER BY`, `GROUP BY`, `DISTINCT`,
-`min()` and `max()` take the order of an index where it would. `Open` creates
-the file if it does not exist, and opens a file it cannot write read-only.
+`CREATE VIEW`, `INSERT`, `UPDATE` and `DELETE`, which keep the indexes of a
+table in step. A `WHERE` searches the index that `sqlite3` would choose, and
+`ORDER BY`, `GROUP BY`, `DISTINCT`, `min()` and `max()` take the order of an
+index where it would. `Open` creates the file if it does not exist, and opens
+a file it cannot write read-only.
 Views and subqueries in `FROM` can be read, merged with the query around them
 or run as co-routines as `sqlite3` would. What is not implemented yet (joins,
 subqueries in expressions, compound `SELECT`s, indexes on expressions, row

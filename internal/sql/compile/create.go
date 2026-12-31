@@ -16,9 +16,10 @@ const (
 	metaTextEncoding  = 5
 )
 
-// CreateTable compiles a CREATE TABLE the parser has checked: the first
-// half is sqlite3StartTable, the second sqlite3EndTable with its nested
-// UPDATE of sqlite_schema, coded as the default build of 3.54.1 codes it.
+// CreateTable compiles a CREATE TABLE or CREATE VIEW the parser has checked:
+// the first half is sqlite3StartTable, the second sqlite3EndTable with its
+// nested UPDATE of sqlite_schema, coded as the default build of 3.54.1 codes
+// it.
 func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, error) {
 	c := &compiler{}
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
@@ -33,7 +34,13 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	c.emit(vdbe.Op{Opcode: vdbe.OpSetCookie, P2: metaFileFormat, P3: 4})
 	c.emit(vdbe.Op{Opcode: vdbe.OpSetCookie, P2: metaTextEncoding, P3: 1})
 	c.jumpHere(ifAddr)
-	c.emit(vdbe.Op{Opcode: vdbe.OpCreateBtree, P2: regRoot, P3: 1})
+	kind := "table"
+	if ct.View {
+		kind = "view"
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P2: regRoot})
+	} else {
+		c.emit(vdbe.Op{Opcode: vdbe.OpCreateBtree, P2: regRoot, P3: 1})
+	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P2: 1, P4: 5})
 	c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P2: regRowid})
 	c.emit(vdbe.Op{Opcode: vdbe.OpBlob, P1: 6, P2: reg3, P4: []byte{6, 0, 0, 0, 0, 0}})
@@ -46,7 +53,7 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 		c.createIndexTree(cur, fmt.Sprintf("sqlite_autoindex_%s_%d", ct.Name, i+1), ct.Name, "")
 		cur++
 	}
-	// sqlite3EndTable: UPDATE sqlite_schema SET type='table', name=...,
+	// sqlite3EndTable: UPDATE sqlite_schema SET type=kind, name=...,
 	// tbl_name=..., rootpage=#root, sql=... WHERE rowid=#rowid.
 	c.emit(vdbe.Op{Opcode: vdbe.OpClose})
 	regRec, regKey := c.newReg(), c.newReg()
@@ -59,7 +66,7 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	isNull := c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regKey})
 	base := c.nMem + 1
 	c.nMem += 5
-	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base, P4: "table"})
+	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base, P4: kind})
 	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 1, P4: ct.Name})
 	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 2, P4: ct.Name})
 	c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: regRoot, P2: base + 3})
