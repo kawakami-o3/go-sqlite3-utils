@@ -86,6 +86,12 @@ func TestCreateTableKeys(t *testing.T) {
 		// The errors of what is refused come before the refusal.
 		"CREATE TABLE n(a UNIQUE ON CONFLICT FAIL, a)", "CREATE TABLE n(a INTEGER PRIMARY KEY AUTOINCREMENT, a)", "CREATE TABLE n(a NOT NULL ON CONFLICT FAIL, a)", "CREATE TABLE n(a, b) WITHOUT ROWID", "CREATE TABLE n(a foo UNIQUE) STRICT", "CREATE TABLE n(a INTEGER PRIMARY KEY AUTOINCREMENT) WITHOUT ROWID",
 	}
+	// Where the parser's stack ends.
+	for n := 2487; n < 2493; n++ {
+		x := strings.Repeat("(", n) + "a" + strings.Repeat(")", n)
+		mistakes = append(mistakes, "CREATE TABLE n(a, UNIQUE("+x+", zz))", "CREATE TABLE n(a, UNIQUE(zz, "+x+"))", "CREATE TABLE n(a, UNIQUE(zz, a, "+x+"))", "CREATE TABLE n(a, PRIMARY KEY("+x+", zz))",
+			"CREATE TABLE n(a, CHECK ("+x+"), CHECK (zz))", "CREATE TABLE n(a, b AS ("+x+"), CHECK (zz))")
+	}
 	// Until the rows of sqlite_schema fill a page and more.
 	for i := range 6 {
 		stmts = append(stmts, fmt.Sprintf("CREATE TABLE m%d(a UNIQUE, b UNIQUE, UNIQUE(a, b), PRIMARY KEY(b, a))", i), fmt.Sprintf("INSERT INTO m%d VALUES(%d, 1)", i, i))

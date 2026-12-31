@@ -204,6 +204,9 @@ type Schema struct {
 	objects map[string]string
 	// Cookie is the schema cookie (header offset 40).
 	Cookie uint32
+	// format4 is set for schema format 4, below which sqlite3CreateIndex
+	// ignores DESC.
+	format4 bool
 }
 
 // ObjectType returns the type of the schema object called name, or "".
@@ -274,8 +277,8 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 	var bad error
 	mxPage := p.PageCount()
 	ix := indexSet{byName: map[string]*indexRow{}, ofTable: map[string][]*indexRow{}}
-	// sqlite3CreateIndex ignores DESC below schema format 4.
 	format4 := binary.BigEndian.Uint32(h[44:]) >= 4
+	s.format4 = format4
 	// The triggers made so far, by folded name.
 	triggerNames := map[string]bool{}
 	for err = c.First(); err == nil && !c.Eof(); err = c.Next() {

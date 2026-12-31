@@ -62,6 +62,8 @@ type ObjectHead struct {
 	Name string
 	// NameToken is the name as written, with its quotes.
 	NameToken string
+	name      Token
+	schema    Token // the schema before the name
 	// Qualified is set for a name with a schema, which the statements of
 	// sqlite_schema never have.
 	Qualified   bool
@@ -136,12 +138,12 @@ func (p *parser) objectHead() (*ObjectHead, error) {
 		return nil, err
 	}
 	if p.acceptPunct(".") {
-		h.Qualified = true
+		h.Qualified, h.schema = true, n
 		if n, err = p.nm(); err != nil {
 			return nil, err
 		}
 	}
-	h.Name, h.NameToken = n.Text, p.sql[n.Pos:n.End]
+	h.Name, h.NameToken, h.name = n.Text, p.sql[n.Pos:n.End], n
 	return h, nil
 }
 
@@ -169,7 +171,8 @@ func ParseCreateIndex(sql string) (*CreateIndex, error) {
 }
 
 func (p *parser) createIndex() (*CreateIndex, error) {
-	if _, err := p.objectHead(); err != nil {
+	h, err := p.objectHead()
+	if err != nil {
 		return nil, err
 	}
 	if err := p.expectKeyword("ON"); err != nil {
@@ -179,25 +182,32 @@ func (p *parser) createIndex() (*CreateIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	ci := &CreateIndex{Table: n.Text}
+	ci := &CreateIndex{Name: h.Name, Schema: h.schema.Text, SchemaToken: p.sql[h.schema.Pos:h.schema.End],
+		Unique: h.Unique, IfNotExists: h.IfNotExists, Table: n.Text}
 	if !p.peek().Is("(") {
 		return nil, p.syntaxError()
 	}
-	if ci.terms, err = p.sortlist(false); err != nil {
+	if ci.terms, err = p.sortlist(false, 10); err != nil {
 		return nil, err
 	}
 	ci.Columns = ci.terms.names
 	if p.acceptKeyword("WHERE") {
 		ci.Opaque = true
-		ci.where, err = p.expr(precOr)
+		ci.where, err = p.sub(13, func() (*Expr, error) { return p.expr(precOr) })
 		if err != nil {
-			if Reportable(err) {
+			if !p.loading || Reportable(err) {
 				return nil, err
 			}
 			ci.where = nil
 			return ci, nil
 		}
 	}
+	// Up to the ";", or with the spaces and comments at the end.
+	ci.SQL = "CREATE INDEX "
+	if ci.Unique {
+		ci.SQL = "CREATE UNIQUE INDEX "
+	}
+	ci.SQL += p.sql[h.name.Pos:p.peek().Pos]
 	return ci, p.storedEnd()
 }
 
@@ -217,7 +227,20 @@ func (sc *sortCols) checkNulls() error {
 // opaque an index with a term that is no column. rowid is set for a table
 // with a rowid.
 func (ci *CreateIndex) Check(table string, hasColumn func(string) bool, rowid bool) error {
-	r := &selfResolver{table: table, hasColumn: hasColumn, rowid: rowid, in: inWhere}
+	return ci.check(&selfResolver{table: table, hasColumn: hasColumn, rowid: rowid}, nil)
+}
+
+// CheckNew is Check for a statement that makes the index. It also checks the
+// collations, collate telling the one a column is declared with.
+func (ci *CreateIndex) CheckNew(table string, hasColumn func(string) bool, collate func(string) string, rowid bool) error {
+	if len(ci.terms.exprs) > maxColumns {
+		return errors.New("too many columns in index")
+	}
+	return ci.check(&selfResolver{table: table, hasColumn: hasColumn, rowid: rowid, create: true}, collate)
+}
+
+func (ci *CreateIndex) check(r *selfResolver, collate func(string) string) error {
+	r.in = inWhere
 	r.resolve(ci.where)
 	r.rowid, r.in = false, inIndex
 	for i, x := range ci.terms.exprs {
@@ -225,8 +248,18 @@ func (ci *CreateIndex) Check(table string, hasColumn func(string) bool, rowid bo
 		if r.err != nil {
 			return r.err
 		}
-		if n := ci.Columns[i]; n == "" || !hasColumn(n) {
+		if n := ci.Columns[i]; n == "" || !r.hasColumn(n) {
 			ci.Opaque = true
+		}
+		if collate == nil {
+			continue
+		}
+		coll, _ := ci.Term(i)
+		if coll == "" {
+			coll = collate(ci.Columns[i])
+		}
+		if coll != "" && !knownCollation(coll) {
+			return fmt.Errorf("no such collation sequence: %s", coll)
 		}
 	}
 	return nil

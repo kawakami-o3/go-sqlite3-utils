@@ -24,8 +24,10 @@ const (
 	ErrConstraintUnique  = 2067
 )
 
-// Flags of OpenRead / OpenWrite P5 (OPFLAG_SEEKEQ, OPFLAG_P2ISREG).
+// Flags of OpenRead / OpenWrite P5 (OPFLAG_BULKCSR, OPFLAG_SEEKEQ,
+// OPFLAG_P2ISREG).
 const (
+	FlagBulk   = 0x01 // entries are only appended, in order
 	FlagSeekEq = 0x02 // each seek is for equal entries only
 	P2IsReg    = 0x10
 )
@@ -88,6 +90,7 @@ func (vm *VM) openCursor(op *Op) error {
 	if ki, ok := op.P4.(*KeyInfo); ok {
 		vm.cursors[op.P1] = &cursor{bt: btree.OpenIndex(vm.pager, uint32(root), vm.db.Peers, entryCompare(ki)),
 			root: root, ki: ki, seekEq: op.P5&FlagSeekEq != 0}
+		vm.cursors[op.P1].bt.Bulk = op.P5&FlagBulk != 0
 	} else {
 		vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.db.Peers), root: root}
 	}
@@ -268,7 +271,9 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// row until it moves.
 		orig := vm.cursors[op.P2]
 		vm.setCursor(op.P1, &cursor{index: &index{indexData: orig.index.indexData}, nullRow: true})
-	case OpNoop:
+	case OpNoop, OpExpire:
+		// Expire: the schema cookie has changed, so the other statements
+		// are compiled again when they next start.
 	default:
 		return false, nil
 	}

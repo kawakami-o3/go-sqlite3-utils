@@ -158,22 +158,26 @@ func (c *compiler) prepareIndexes(t *schema.Table, cur int, regs []int, regRowid
 			c.emit(vdbe.Op{Opcode: vdbe.OpIdxRowid, P1: cur + 1 + i, P2: r})
 			c.emit(vdbe.Op{Opcode: vdbe.OpEq, P1: r, P2: ok, P3: regOld, P5: cmpNotNull})
 		}
-		// sqlite3UniqueConstraint.
-		var names []string
-		for _, col := range ix.Cols {
-			names = append(names, t.Name+"."+t.Columns[col].Name)
-		}
-		code := vdbe.ErrConstraintUnique
-		if ix.PrimaryKey {
-			code = vdbe.ErrConstraintPK
-		}
-		c.emit(vdbe.Op{Opcode: vdbe.OpHalt, P1: code, P2: 2, P4: strings.Join(names, ", "), P5: vdbe.ConstraintUnique})
+		c.uniqueConstraint(t, ix)
 		c.resolveLabel(ok)
 	}
 	if done {
 		return ""
 	}
 	return aff
+}
+
+// uniqueConstraint is sqlite3UniqueConstraint.
+func (c *compiler) uniqueConstraint(t *schema.Table, ix *schema.Index) {
+	var names []string
+	for _, col := range ix.Cols {
+		names = append(names, t.Name+"."+t.Columns[col].Name)
+	}
+	code := vdbe.ErrConstraintUnique
+	if ix.PrimaryKey {
+		code = vdbe.ErrConstraintPK
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpHalt, P1: code, P2: 2, P4: strings.Join(names, ", "), P5: vdbe.ConstraintUnique})
 }
 
 // insertIndexes is the indexes' part of sqlite3CompleteInsertion.

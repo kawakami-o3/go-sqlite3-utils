@@ -105,9 +105,12 @@ type Cursor struct {
 	// compare returns the comparison with a whole entry of the index.
 	compare func(entry []byte) KeyCompare
 	peers   Peers
-	bt      *bt // for reading (btree)
-	stack   []frame
-	eof     bool
+	// Bulk is BTREE_BULKLOAD: rows are only appended, and balance leaves the
+	// pages before the last one full.
+	Bulk  bool
+	bt    *bt // for reading (btree)
+	stack []frame
+	eof   bool
 	// positioned is set once the cursor has moved to a row or to EOF, from
 	// when it holds at least its root.
 	positioned bool

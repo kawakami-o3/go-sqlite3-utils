@@ -37,11 +37,16 @@ type OrderTerm struct {
 	BigNull bool
 }
 
-// CreateIndex is the part of `CREATE INDEX` needed to tell which queries
-// could use the index.
+// CreateIndex is a CREATE INDEX statement.
 type CreateIndex struct {
-	Table   string
-	Columns []string // indexed columns, in order ("" for an expression)
+	Name string
+	// Schema is the schema written before the name, or "", and SchemaToken
+	// the same with its quotes.
+	Schema, SchemaToken string
+	Unique, IfNotExists bool
+	SQL                 string // the text for sqlite_schema
+	Table               string
+	Columns             []string // indexed columns, in order ("" for an expression)
 	// Opaque is set for an index sqlite3 may use in ways not described by
 	// Columns: one on expressions or a partial index.
 	Opaque bool
@@ -50,8 +55,9 @@ type CreateIndex struct {
 	where *Expr
 }
 
-func (*Explain) stmt() {}
-func (*Select) stmt()  {}
+func (*Explain) stmt()     {}
+func (*Select) stmt()      {}
+func (*CreateIndex) stmt() {}
 
 type parser struct {
 	sql string
@@ -252,6 +258,9 @@ func (p *parser) statement() (Stmt, error) {
 	case t.Keyword("SELECT"):
 		return p.selectStmt()
 	case t.Keyword("CREATE"):
+		if n := p.toks[p.pos+1]; n.Keyword("INDEX") || n.Keyword("UNIQUE") {
+			return p.createIndex()
+		}
 		return p.createTable()
 	case t.Keyword("INSERT") || t.Keyword("REPLACE"):
 		return p.insertStmt()
