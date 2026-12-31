@@ -853,7 +853,12 @@ func (p *parser) primary() (*Expr, error) {
 	case BlobLit:
 		return p.leaf(&Expr{Op: OpBlob, Text: t.Text, Pos: t.Pos, End: t.End})
 	case Variable:
-		return nil, fmt.Errorf("unsupported: bound parameters")
+		if p.vars == nil {
+			return nil, fmt.Errorf("unsupported: bound parameters")
+		}
+		x, err := p.leaf(&Expr{Op: OpNull, Pos: t.Pos, End: t.End})
+		p.fail(p.vars.assign(p.sql[t.Pos:t.End]))
+		return x, err
 	case Punct:
 		if t.Text != "(" {
 			return nil, p.syntaxError()

@@ -6,8 +6,10 @@ import (
 	"strings"
 )
 
-// CreateTable is a parsed CREATE TABLE statement.
+// CreateTable is a parsed CREATE TABLE or CREATE VIEW statement. That of a
+// view has only its first fields and SQL.
 type CreateTable struct {
+	View bool   // CREATE VIEW
 	Name string // the table name, unqualified and dequoted
 	// IfNotExists is set for IF NOT EXISTS; Exists, when the parser was
 	// given a Catalog, records that the name is taken, so the statement
@@ -134,8 +136,8 @@ func (p *parser) createTable() (*CreateTable, error) {
 	}
 	if !p.peek().Keyword("TABLE") {
 		t := p.peek()
-		if t.Keyword("VIEW") || t.Keyword("TRIGGER") {
-			return nil, unsupportedf("CREATE %s", strings.ToUpper(t.Text))
+		if t.Keyword("TRIGGER") {
+			return nil, unsupportedf("CREATE TRIGGER")
 		}
 		return nil, p.syntaxError()
 	}
@@ -298,12 +300,12 @@ func (p *parser) startTable(st *ctState, temp bool, schemaTok, nameTok Token) er
 			return fmt.Errorf("unknown database %s", p.sql[schemaTok.Pos:schemaTok.End])
 		}
 	}
-	if temp {
-		return unsupportedf("TEMP tables")
-	}
 	name := nameTok.Text
 	if InternalName(name) {
 		return fmt.Errorf("object name reserved for internal use: %s", name)
+	}
+	if temp {
+		return unsupportedf("TEMP tables and views")
 	}
 	if p.cat == nil {
 		return nil
@@ -851,7 +853,8 @@ func (p *parser) eidlist() ([]string, error) {
 		if !p.isNm(p.pos) {
 			return nil, p.syntaxError()
 		}
-		names = append(names, p.next().Text)
+		n, end := p.next(), p.pos
+		names = append(names, n.Text)
 		if p.acceptKeyword("COLLATE") {
 			if !p.isIds(p.pos) {
 				return nil, p.syntaxError()
@@ -860,6 +863,9 @@ func (p *parser) eidlist() ([]string, error) {
 		}
 		if !p.acceptKeyword("ASC") {
 			p.acceptKeyword("DESC")
+		}
+		if p.pos > end && !p.loading { // parserAddExprIdListTerm
+			p.fail(fmt.Errorf("syntax error after column name \"%s\"", p.sql[n.Pos:n.End]))
 		}
 		if p.acceptPunct(")") {
 			return names, nil

@@ -377,7 +377,7 @@ func TestWriteUnsupported(t *testing.T) {
 		"CREATE TEMP TABLE w(a)",
 		"CREATE TABLE w AS SELECT 1",
 		"CREATE INDEX i ON u(x + 1)",
-		"CREATE VIEW v2 AS SELECT 1",
+		"CREATE TEMP VIEW v2 AS SELECT 1",
 	} {
 		err := goExec(db, s)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {

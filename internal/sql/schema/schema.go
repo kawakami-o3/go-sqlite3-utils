@@ -393,17 +393,11 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 					ix.addAutomatic(t)
 				}
 			} else if !exists {
-				// sqlite3FixSelect.
-				var from *parse.TableRef
 				if view != nil {
-					from = view.From
-				}
-				for from != nil && from.Sub != nil {
-					from = from.Sub.From
-				}
-				if from != nil && from.Schema != "" && !parse.EqualName(from.Schema, "main") {
-					fail("view " + head.NameToken + " cannot reference objects in database " + from.Schema)
-					continue
+					if err := head.FixSelect(view); err != nil {
+						fail(err.Error())
+						continue
+					}
 				}
 				if root != 0 {
 					fail("")
