@@ -20,7 +20,7 @@ func (c *compiler) flatten(q *query) error {
 			break
 		}
 		// An ORDER BY under another does nothing (tag-select-0230).
-		if q.terms != nil && sub.limit == nil && !q.needsOrder() {
+		if q.terms != nil && sub.limit == nil && !q.needsOrder {
 			sub.terms = nil
 		}
 		if sub.terms != nil && q.complex || !canFlatten(q, sub) {
@@ -40,22 +40,6 @@ func (c *compiler) flatten(q *query) error {
 	}
 	c.enter(q)
 	return nil
-}
-
-// needsOrder is SF_OrderByReqd: the result has an aggregate that may depend on
-// the order of the rows.
-func (q *query) needsOrder() bool {
-	needs := false
-	for _, rc := range q.cols {
-		eachAgg(rc.Expr, func(f *parse.Expr) {
-			switch parse.FoldName(f.Text) {
-			case "count", "min", "max":
-			default:
-				needs = true
-			}
-		})
-	}
-	return needs
 }
 
 // canFlatten is the restrictions of flattenSubquery on a query and a
@@ -78,7 +62,7 @@ func canFlatten(q, sub *query) bool {
 // flattenSubquery is the rest of flattenSubquery: sub, in the FROM of q, becomes
 // part of q.
 func (c *compiler) flattenSubquery(q, sub *query) {
-	c.substQuery(q, q.cur, sub.cols)
+	c.substQuery(q, q.cur, sub.cols, 0)
 	if sub.where != nil {
 		if q.where == nil {
 			q.where = sub.where
@@ -100,33 +84,41 @@ func (c *compiler) flattenSubquery(q, sub *query) {
 }
 
 // substQuery is substSelect, without the subquery in FROM: subst for each
-// expression of q.
-func (c *compiler) substQuery(q *query, cur int, cols []parse.ResultColumn) {
+// expression of q. depth counts the SELECTs entered (nSelDepth).
+func (c *compiler) substQuery(q *query, cur int, cols []parse.ResultColumn, depth int) {
+	depth++
 	for i := range q.cols {
-		q.cols[i].Expr = c.subst(q.cols[i].Expr, cur, cols)
+		q.cols[i].Expr = c.subst(q.cols[i].Expr, cur, cols, depth)
 	}
 	for _, t := range slices.Concat(q.group, q.terms) {
 		// The terms are shared with the slices of q.
-		*t.e = *c.subst(t.e, cur, cols)
+		*t.e = *c.subst(t.e, cur, cols, depth)
 	}
-	q.having = c.subst(q.having, cur, cols)
-	q.where = c.subst(q.where, cur, cols)
+	q.having = c.subst(q.having, cur, cols, depth)
+	q.where = c.subst(q.where, cur, cols, depth)
 }
 
 // subst is substExpr: e with each column of the table of cursor cur replaced by
 // the expression of cols it stands for, in its subqueries too.
-func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn) *parse.Expr {
+func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn, depth int) *parse.Expr {
 	if e == nil {
 		return nil
 	}
 	if e.Op != parse.OpColumn {
-		e.Left, e.Right = c.subst(e.Left, cur, cols), c.subst(e.Right, cur, cols)
+		if e.Has(parse.FlagAgg) && e.AggDepth >= depth {
+			// An aggregate of a query further out. It is in the table of that
+			// one by now, unless it is misused, as in a WHERE: then sqlite3
+			// may take it for one of this query.
+			e.AggDepth--
+		}
+		e.Left, e.Right = c.subst(e.Left, cur, cols, depth), c.subst(e.Right, cur, cols, depth)
 		for i, x := range e.List {
-			e.List[i] = c.subst(x, cur, cols)
+			e.List[i] = c.subst(x, cur, cols, depth)
 		}
 		if q, ok := e.Query.(*query); ok {
-			for ; q != nil; q = q.sub {
-				c.substQuery(q, cur, cols)
+			for d := depth; q != nil; q = q.sub {
+				c.substQuery(q, cur, cols, d)
+				d++
 			}
 		}
 		return e

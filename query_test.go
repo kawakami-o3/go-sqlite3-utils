@@ -1004,6 +1004,8 @@ func TestAnalyzedTables(t *testing.T) {
 		// OR loop against a scan differently.
 		"SELECT b FROM u WHERE a IN (1, 2)",
 		"SELECT b FROM u WHERE a = 1 OR a = 2",
+		// An aggregate in a subquery that belongs to the query around it.
+		"SELECT (SELECT max(r.a) + r.b) FROM r",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.Contains(err.Error(), "unsupported") {

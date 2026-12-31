@@ -91,16 +91,18 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		break
 	}
 	switch e.Op {
-	case parse.OpColumn:
+	case opAggColumn, parse.OpColumn:
+		if e.Op == opAggColumn {
+			if reg := c.codeAggColumn(e, target); reg != 0 {
+				return reg
+			}
+		}
 		if e.Fixed != nil {
 			reg := c.codeTarget(e.Fixed, target)
 			if aff := affinity(e); aff > byte(vdbe.AffBlob) {
 				c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: reg, P2: 1, P4: string([]byte{aff})})
 			}
 			return reg
-		}
-		if e.Agg > 0 {
-			return c.codeAggColumn(e, target)
 		}
 		c.codeColumnOf(e, target)
 	case parse.OpInteger:
@@ -182,11 +184,12 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 	case parse.OpFunction:
 		if e.Flags&parse.FlagAgg != 0 {
 			// TK_AGG_FUNCTION.
-			if e.Agg == 0 {
+			a, ok := e.AggInfo.(*aggInfo)
+			if !ok {
 				c.fail(fmt.Errorf("misuse of aggregate: %s()", e.Text))
 				break
 			}
-			return c.agg.funcReg(e.Agg - 1)
+			return a.funcReg(e.Agg)
 		}
 		if c.okConstFactor && exprConst(e, true) {
 			return c.runJustOnce(e, -1)

@@ -52,19 +52,20 @@ func (a *aggInfo) colReg(i int) int  { return a.firstReg + i }
 func (a *aggInfo) funcReg(i int) int { return a.firstReg + len(a.cols) + i }
 
 // analyzeAgg is sqlite3ExprAnalyzeAggregates: it enters the columns and the
-// aggregates of e in the table, and marks them in e. The arguments of the
-// aggregates are entered later.
-func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr) {
+// aggregates of e in the table, and marks them in e, those in the subqueries of
+// e too, where depth counts the SELECTs entered. The arguments of the aggregates
+// are entered later (inArgs), and the aggregates in those not at all.
+func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool) {
 	if e == nil {
 		return
 	}
 	switch {
-	case e.Op == parse.OpColumn:
+	case e.Op == parse.OpColumn || e.Op == opAggColumn:
 		if e.Cursor == c.cur {
 			a.column(e)
 		}
 		return
-	case e.Op == parse.OpFunction && e.Flags&parse.FlagAgg != 0:
+	case e.Has(parse.FlagAgg) && !inArgs && e.AggDepth == depth && e.AggInfo == nil:
 		i := 0
 		for i < len(a.funcs) && exprCompare(a.funcs[i].e, e) != 0 {
 			i++
@@ -80,22 +81,29 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr) {
 			}
 			a.funcs = append(a.funcs, f)
 		}
-		e.Agg = i + 1
+		e.AggInfo, e.Agg = a, i
 		return
 	}
-	c.analyzeAgg(a, e.Left)
-	c.analyzeAgg(a, e.Right)
+	c.analyzeAgg(a, e.Left, depth, inArgs)
+	c.analyzeAgg(a, e.Right, depth, inArgs)
 	for _, x := range e.List {
-		c.analyzeAgg(a, x)
+		c.analyzeAgg(a, x, depth, inArgs)
+	}
+	if q, ok := e.Query.(*query); ok {
+		for ; q != nil; q = q.sub {
+			depth++
+			q.eachExpr(func(e *parse.Expr) { c.analyzeAgg(a, e, depth, inArgs) })
+		}
 	}
 }
 
 // column is findOrCreateAggInfoColumn. (The limit on the number of terms
 // is not reached: a table has no more columns.)
 func (a *aggInfo) column(e *parse.Expr) {
+	e.Op, e.AggInfo = opAggColumn, a
 	for i, col := range a.cols {
 		if col.e.ColIdx == e.ColIdx {
-			e.Agg = i + 1
+			e.Agg = i
 			return
 		}
 	}
@@ -110,25 +118,25 @@ func (a *aggInfo) column(e *parse.Expr) {
 		col.sorterCol = a.nSorting
 		a.nSorting++
 	}
-	a.cols = append(a.cols, col)
 	e.Agg = len(a.cols)
+	a.cols = append(a.cols, col)
 }
 
-// codeAggColumn is TK_AGG_COLUMN in sqlite3ExprCodeTarget.
+// codeAggColumn is TK_AGG_COLUMN in sqlite3ExprCodeTarget. It returns 0 for a
+// column that is read from the table.
 func (c *compiler) codeAggColumn(e *parse.Expr, target int) int {
-	a := c.agg
+	a := e.AggInfo.(*aggInfo)
 	switch {
 	case !a.direct:
-		return a.colReg(e.Agg - 1)
+		return a.colReg(e.Agg)
 	case a.sorted:
-		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: a.sortTab, P2: a.cols[e.Agg-1].sorterCol, P3: target})
+		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: a.sortTab, P2: a.cols[e.Agg].sorterCol, P3: target})
 		if e.ColIdx >= 0 && affinity(e) == byte(vdbe.AffReal) {
 			c.emit(vdbe.Op{Opcode: vdbe.OpRealAffinity, P1: target})
 		}
-	default:
-		c.codeColumnOf(e, target)
+		return target
 	}
-	return target
+	return 0
 }
 
 // aggregate codes a query with aggregates or a GROUP BY into o, up to the
@@ -149,18 +157,17 @@ func (c *compiler) aggregate(q *query, o *selOut, nColUsed int, distinctGroup bo
 	addrEnd := c.newLabel()
 
 	a := &aggInfo{group: q.group, nSorting: len(q.group)}
-	c.agg = a
 	for _, rc := range q.cols {
-		c.analyzeAgg(a, rc.Expr)
+		c.analyzeAgg(a, rc.Expr, 0, false)
 	}
 	for _, t := range q.terms {
-		c.analyzeAgg(a, t.e)
+		c.analyzeAgg(a, t.e, 0, false)
 	}
 	if q.having != nil {
 		if q.group != nil {
 			c.havingToWhere(q, q.having)
 		}
-		c.analyzeAgg(a, q.having)
+		c.analyzeAgg(a, q.having, 0, false)
 	}
 	a.nAccumulator = len(a.cols)
 	req := planReq{nCols: len(q.cols)}
@@ -172,7 +179,7 @@ func (c *compiler) aggregate(q *query, o *selOut, nColUsed int, distinctGroup bo
 	}
 	for _, f := range a.funcs {
 		for _, x := range f.e.List {
-			c.analyzeAgg(a, x)
+			c.analyzeAgg(a, x, 0, true)
 		}
 	}
 
@@ -219,7 +226,7 @@ func (c *compiler) simpleCount(q *query, a *aggInfo) bool {
 		return false
 	}
 	e := q.cols[0].Expr
-	return e.Op == parse.OpFunction && e.Flags&parse.FlagAgg != 0 && e.Flags&parse.FlagDistinct == 0 &&
+	return e.Has(parse.FlagAgg) && e.AggInfo == a && !e.Has(parse.FlagDistinct) &&
 		parse.EqualName(e.Text, "count") && len(e.List) == 0
 }
 
@@ -252,7 +259,7 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 		}
 	} else if len(a.funcs) == 1 && a.funcs[0].dist != nil {
 		for _, x := range a.funcs[0].e.List {
-			req.distinct = append(req.distinct, orderTerm{e: x, agg: true})
+			req.distinct = append(req.distinct, orderTerm{e: x})
 		}
 	}
 	c.assignAggRegs(a)
@@ -293,7 +300,7 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd, nColUsed int, distinctGroup bool) bool {
 	n := len(q.group)
 	if len(a.funcs) == 1 && a.funcs[0].dist != nil && len(a.funcs[0].e.List) > 0 {
-		req.distinct = append(append(req.distinct, q.group...), orderTerm{e: a.funcs[0].e.List[0], agg: true})
+		req.distinct = append(append(req.distinct, q.group...), orderTerm{e: a.funcs[0].e.List[0]})
 	}
 	sorter := c.nTab
 	c.nTab++
@@ -380,7 +387,7 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 		if t.col > 0 {
 			// The result column the term is a copy of reads the key.
 			x := q.cols[t.col-1].Expr
-			if b := skipCollate(x); b.Agg == 0 && b.Op != opRegister {
+			if b := skipCollate(x); b.Op != opAggColumn && b.Op != opRegister {
 				toRegister(x, aMem+j)
 			}
 		}
@@ -458,7 +465,8 @@ func (c *compiler) havingToWhere(q *query, e *parse.Expr) {
 		c.havingToWhere(q, e.Right)
 		return
 	}
-	if !c.constOrGroupBy(e, q.group) || e.AlwaysFalse() {
+	// A column or an aggregate of an outer query stays.
+	if !c.constOrGroupBy(e, q.group) || e.AlwaysFalse() || e.AggInfo != nil {
 		return
 	}
 	moved := *e
@@ -491,7 +499,7 @@ func (c *compiler) constOrGroupBy(e *parse.Expr, group []orderTerm) bool {
 	switch e.Op {
 	case parse.OpSelect, parse.OpExists:
 		return false
-	case parse.OpColumn:
+	case parse.OpColumn, opAggColumn:
 		return e.Fixed != nil
 	case parse.OpFunction:
 		if !function.Constant(e.Text, len(e.List)) {

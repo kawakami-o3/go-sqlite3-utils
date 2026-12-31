@@ -24,10 +24,6 @@ type orderTerm struct {
 	// col is iOrderByCol: the result column (from 1) the term is a copy
 	// of, or 0.
 	col int
-	// agg is set for the argument of an aggregate, whose columns are
-	// TK_AGG_COLUMN: sqlite3WhereExprUsage does not see that it reads the
-	// table.
-	agg bool
 }
 
 // resolveLimit resolves LIMIT and OFFSET, which may name nothing
@@ -59,7 +55,7 @@ func (c *compiler) resolveGroupBy(exprs []*parse.Expr, cols []parse.ResultColumn
 		return nil, err
 	}
 	for _, t := range terms {
-		if hasAgg(t.e) {
+		if t.e.Has(parse.FlagHasAgg) {
 			return nil, fmt.Errorf("aggregate functions are not allowed in the GROUP BY clause")
 		}
 	}
@@ -204,7 +200,7 @@ func exprCompare(a, b *parse.Expr) int {
 		}
 	case parse.OpNull:
 		return 0
-	case parse.OpColumn:
+	case parse.OpColumn, opAggColumn:
 	case parse.OpTrueFalse:
 		// The token as written (TRUE, true, ...), or "false" for an
 		// IS NULL that WHERE analysis made false.
@@ -237,7 +233,7 @@ func exprCompare(a, b *parse.Expr) int {
 		if a.ColIdx != b.ColIdx || (a.Op == parse.OpTruth && a.Not != b.Not) {
 			return 2
 		}
-		if a.Op == parse.OpColumn && a.Cursor != b.Cursor {
+		if (a.Op == parse.OpColumn || a.Op == opAggColumn) && a.Cursor != b.Cursor {
 			return 2
 		}
 	}

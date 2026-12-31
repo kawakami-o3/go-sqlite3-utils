@@ -63,8 +63,6 @@ type compiler struct {
 	fnRefusal error
 	// views are the views resolved so far, see newViewInfo.
 	views map[*schema.Table]*viewInfo
-	// agg is the table of aggregates of the query being coded, or nil.
-	agg *aggInfo
 }
 
 // scope is the FROM table of a SELECT.
@@ -155,8 +153,12 @@ type query struct {
 	terms    []orderTerm // ORDER BY, or nil
 	group    []orderTerm // GROUP BY, or nil
 	having   *parse.Expr
+	resolved bool // SF_Resolved
 	// isAgg is SF_Aggregate: a GROUP BY, or an aggregate in the result.
 	isAgg bool
+	// needsOrder is SF_OrderByReqd: the result has an aggregate that may
+	// depend on the order of the rows.
+	needsOrder bool
 }
 
 // eachExpr calls f for each expression of the query.
@@ -165,8 +167,11 @@ func (q *query) eachExpr(f func(e *parse.Expr)) {
 		f(rc.Expr)
 	}
 	f(q.where)
+	for _, t := range q.group {
+		f(t.e)
+	}
 	f(q.having)
-	for _, t := range slices.Concat(q.terms, q.group) {
+	for _, t := range q.terms {
 		f(t.e)
 	}
 }
@@ -301,14 +306,21 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
 // result columns, HAVING and WHERE, which may refer to their aliases, then
 // ORDER BY and GROUP BY.
 func (c *compiler) resolveNames(q *query) error {
+	q.resolved = true
 	c.enter(q)
 	if err := c.resolveLimit(q.limit); err != nil {
 		return err
 	}
 	if q.sub != nil {
 		nRef := c.outer.refs()
+		if c.outer != nil {
+			c.outer.nested++
+		}
 		if err := c.resolveNames(q.sub); err != nil {
 			return err
+		}
+		if c.outer != nil {
+			c.outer.nested--
 		}
 		q.subCorrelated = c.outer.refs() > nRef
 		c.enter(q)
@@ -322,7 +334,8 @@ func (c *compiler) resolveNames(q *query) error {
 			return err
 		}
 	}
-	q.isAgg = q.sel.GroupBy != nil || slices.ContainsFunc(q.cols, func(rc parse.ResultColumn) bool { return hasAgg(rc.Expr) })
+	q.isAgg = q.sel.GroupBy != nil || res.hasAgg
+	q.needsOrder = res.orderAgg
 	if q.having != nil && !q.isAgg {
 		return fmt.Errorf("HAVING clause on a non-aggregate query")
 	}
@@ -452,7 +465,6 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 
 	var ok bool
 	if q.isAgg {
-		c.refuseOuterAgg(q)
 		q.nRow = min(q.nRow, 66)
 		if q.group == nil {
 			q.nRow = 0
@@ -726,18 +738,16 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 		ordered(t.e)
 	}
 	// So may the argument of min(), max() and a DISTINCT aggregate.
-	args := func(f *parse.Expr) {
-		for _, a := range f.List {
-			ordered(a)
-		}
-	}
-	eachAgg(q.having, args)
-	for _, rc := range q.cols {
-		eachAgg(rc.Expr, args)
-	}
-	for _, t := range q.terms {
-		eachAgg(t.e, args)
-	}
+	q.eachExpr(func(e *parse.Expr) {
+		eachNode(e, true, func(e *parse.Expr) bool {
+			if e.Has(parse.FlagAgg) {
+				for _, a := range e.List {
+					ordered(a)
+				}
+			}
+			return true
+		})
+	})
 	// With DISTINCT, the result columns too: a UNIQUE index over them makes
 	// the DISTINCT redundant (isDistinctRedundant), and an index on one may
 	// be scanned in order for it (WHERE_DISTINCTBY).

@@ -58,9 +58,9 @@ func (c *compiler) codeSubquery(e *parse.Expr) int {
 	}
 	c.limitToOne(q)
 
-	saved, query, agg := c.scope, c.query, c.agg
+	saved, query := c.scope, c.query
 	err := c.codeQuery(q, d)
-	c.scope, c.query, c.agg = saved, query, agg
+	c.scope, c.query = saved, query
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "unsupported:") {
 			c.unsupported = err
@@ -105,21 +105,6 @@ func (c *compiler) refuseExistsJoin(where *parse.Expr) {
 			c.unsupported = errors.New("unsupported: EXISTS as a term of WHERE")
 		}
 	}
-}
-
-// refuseOuterAgg refuses q, which has aggregates, if a subquery
-// outside of its WHERE reads it.
-func (c *compiler) refuseOuterAgg(q *query) {
-	where := q.where
-	q.where = nil
-	q.eachExpr(func(e *parse.Expr) {
-		e.EachSubquery(func(e *parse.Expr) {
-			if readsCursor(e, q.cur) {
-				c.unsupported = errOuterAgg
-			}
-		})
-	})
-	q.where = where
 }
 
 // CopyQuery implements parse.Query.

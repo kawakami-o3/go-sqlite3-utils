@@ -87,7 +87,7 @@ func (c *compiler) pushDown(q *query, where *parse.Expr) {
 	if !tableConst(where, q.cur) {
 		return
 	}
-	e := c.subst(where.Copy(), q.cur, sub.cols)
+	e := c.subst(where.Copy(), q.cur, sub.cols, 0)
 	if sub.isAgg {
 		sub.having = c.and(sub.having, e)
 	} else {
@@ -101,7 +101,7 @@ func (c *compiler) pushDown(q *query, where *parse.Expr) {
 func tableConst(e *parse.Expr, cur int) bool {
 	return eachNode(e, false, func(e *parse.Expr) bool {
 		switch e.Op {
-		case parse.OpColumn:
+		case parse.OpColumn, opAggColumn:
 			return e.Fixed != nil || e.Cursor == cur
 		case parse.OpFunction:
 			return function.Constant(e.Text, len(e.List))
@@ -149,7 +149,7 @@ func (p *planner) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) {
 		}
 		// A co-routine cannot run backwards.
 		t := terms[i]
-		if !isColumn(t.e, p.c.cur, s.col-1) || mode&groupByMode == 0 && t.flags != s.flags {
+		if !isTableColumn(t.e, p.c.cur, s.col-1) || mode&groupByMode == 0 && t.flags != s.flags {
 			return
 		}
 		sat[i] = true
