@@ -72,6 +72,11 @@ func (w *whereClause) woAll(i int) bool {
 	return t.single || t.orWc != nil || (t.leftCol && t.equiv)
 }
 
+// ownCol reports whether the column on the left of t is one of the table's.
+func (t *term) ownCol() bool {
+	return t.leftCol && comparedColumn(t.e.Left, t.e.Op).ColIdx < outerCol
+}
+
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
 // findConstInWhere and propagateConstantExprRewrite).
 func (c *compiler) propagateConstants(where *parse.Expr) {
@@ -397,14 +402,13 @@ func (w *whereClause) orTerm(i int) error {
 			subterms[k] = andWc.terms
 			b := false
 			for _, at := range andWc.terms {
-				b = b || at.allowed && at.leftCol
+				b = b || at.allowed && at.ownCol()
 			}
 			indexable = b
 		case ot.copied:
 		default:
-			if !ot.eq {
-				chngToIN = false
-			}
+			indexable = ot.ownCol()
+			chngToIN = chngToIN && ot.eq && indexable
 		}
 	}
 	// Case 2 for a two-way OR: whereCombineDisjuncts on each pair of
@@ -485,7 +489,9 @@ func (w *whereClause) orToIN(orWc *whereClause) *parse.Expr {
 	var coll collation
 	var list []*parse.Expr
 	for _, ot := range orWc.terms {
-		if ot.virtual {
+		// A constant that is a column of an outer query on the left leaves
+		// the comparison to its commuted copy.
+		if ot.virtual && orWc.terms[ot.parent].ownCol() || !ot.ownCol() {
 			continue
 		}
 		e := ot.e

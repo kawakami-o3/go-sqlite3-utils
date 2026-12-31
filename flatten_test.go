@@ -12,8 +12,8 @@ import (
 )
 
 // flattenSetup has views on tables whose columns differ in affinity and
-// collation, on a view, and those that cannot be read (bad) or not flattened
-// (agg).
+// collation, on a view, and those that cannot be read (bad) or not
+// flattened (agg).
 const flattenSetup = `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE nocase, c);
 	CREATE INDEX tb ON t(b);
 	CREATE INDEX tc ON t(c, b);
@@ -27,6 +27,7 @@ const flattenSetup = `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE nocas
 	CREATE VIEW v2(p, q) AS SELECT c, a + 1 FROM w ORDER BY c;
 	CREATE VIEW v3 AS SELECT q AS a, p COLLATE nocase AS m FROM v2 WHERE p IS NOT NULL;
 	CREATE VIEW agg AS SELECT c, count(*) AS n FROM t GROUP BY c;
+	CREATE VIEW one AS SELECT 1 AS x;
 	CREATE VIEW few(p) AS SELECT a, b FROM t;
 	CREATE VIEW bad AS SELECT zz FROM t;
 	CREATE VIEW viabad AS SELECT * FROM (SELECT * FROM bad);
@@ -34,32 +35,6 @@ const flattenSetup = `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE nocas
 	CREATE VIEW nested AS SELECT x + 1 AS y FROM (SELECT a AS x FROM t WHERE b > 'a') WHERE x < 5;
 	CREATE VIEW c1 AS SELECT * FROM (SELECT * FROM c2);
 	CREATE VIEW c2 AS SELECT * FROM c1;`
-
-// compareFlattened is comparePlans, but a statement may be refused if sqlite3
-// runs a subquery of it as a co-routine. It returns how many were not.
-func compareFlattened(t *testing.T, setup string, stmts []string) (n int) {
-	t.Helper()
-	db := sqlitecli.NewDB(t, setup)
-	var same, refused []string
-	for _, s := range stmts {
-		_, err := goExplain(db, s)
-		if err != nil && (strings.HasPrefix(err.Error(), "unsupported: view ") || strings.Contains(err.Error(), "does not flatten")) {
-			refused = append(refused, s)
-		} else {
-			same = append(same, s)
-		}
-	}
-	for _, s := range refused {
-		if strings.HasPrefix(s, "INSERT") {
-			s = s[strings.Index(s, "SELECT"):] // INSERT ... SELECT has a co-routine of its own
-		}
-		if ops, msg := cliExplain(t, db, s); msg == "" && !slices.Contains(ops, "InitCoroutine") {
-			t.Errorf("%s: refused, but sqlite3 flattens it: %v", s, ops)
-		}
-	}
-	comparePlans(t, setup, same)
-	return len(same)
-}
 
 // TestFlatten compares SELECTs of views and subqueries that sqlite3 merges
 // with the query around them.
@@ -94,9 +69,7 @@ func TestFlatten(t *testing.T) {
 		"SELECT * FROM (SELECT * FROM (SELECT DISTINCT a FROM t))",
 		"INSERT INTO e SELECT * FROM v1", "INSERT INTO e SELECT y, y FROM nested", "INSERT INTO e(y) SELECT a FROM (SELECT a FROM t ORDER BY b)", "INSERT INTO e(x) SELECT count(*) FROM v3",
 	}
-	if n := compareFlattened(t, flattenSetup, stmts); n != len(stmts)-17 {
-		t.Errorf("%d statements of %d were not refused", n, len(stmts))
-	}
+	comparePlans(t, flattenSetup, stmts)
 	db := sqlitecli.NewDB(t, flattenSetup)
 	// The names of the columns.
 	diffQueries(t, db, []string{
@@ -170,9 +143,7 @@ func TestFlattenRandom(t *testing.T) {
 				s, _ := g.query(g.Intn(4), true)
 				stmts = append(stmts, s)
 			}
-			if n := compareFlattened(t, flattenSetup, stmts); n < 40 {
-				t.Errorf("only %d statements were compared", n)
-			}
+			comparePlans(t, flattenSetup, stmts)
 		})
 	}
 }
@@ -209,7 +180,10 @@ func (g flattenGen) expr(cols []string, depth int) string {
 
 func (g flattenGen) cond(cols []string) string {
 	x := func() string { return g.expr(cols, g.Intn(3)) }
-	switch g.Intn(10) {
+	switch g.Intn(12) {
+	case 10, 11:
+		// A constant that may take the place of the column elsewhere.
+		return g.pick(cols...) + g.pick(" = 1", " = 'B'", " = 2.5", " = 2") + " AND " + g.cond(cols)
 	case 0:
 		return g.cond(cols) + " AND " + g.cond(cols)
 	case 1:
@@ -225,12 +199,14 @@ func (g flattenGen) cond(cols []string) string {
 }
 
 // query makes a SELECT with depth subqueries inside, and the names of its
-// columns. Only the outermost has aggregates and DISTINCT.
+// columns.
 func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 	var from string
 	var cols []string
-	if depth == 0 {
-		src := [][]string{{"t", "a", "b", "c"}, {"u", "a", "b"}, {"w", "a", "c"}, {"v1", "a", "b"}, {"v2", "p", "q"}, {"v3", "a", "m"}, {"nested", "y"}}[g.Intn(7)]
+	if depth == 0 && !top && g.Intn(8) == 0 {
+		from, cols = "(SELECT 1 AS a, 'B' AS b)", []string{"a", "b"}
+	} else if depth == 0 {
+		src := [][]string{{"t", "a", "b", "c"}, {"u", "a", "b"}, {"w", "a", "c"}, {"v1", "a", "b"}, {"v2", "p", "q"}, {"v3", "a", "m"}, {"nested", "y"}, {"agg", "c", "n"}}[g.Intn(8)]
 		from, cols = src[0], src[1:]
 	} else {
 		from, cols = g.query(depth-1, false)
@@ -241,7 +217,7 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 		}
 	}
 	oneIn := func(n int) bool { return g.Intn(n) == 0 }
-	agg := top && oneIn(4)
+	agg := oneIn(5)
 	group := agg && oneIn(2)
 	var out []string
 	switch {
@@ -249,6 +225,10 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 		out = append(out, strings.ReplaceAll(g.pick("count(*)", "max(%)", "min(%)", "sum(%)", "count(DISTINCT %)"), "%", g.pick(cols...)))
 		if oneIn(2) {
 			out = append(out, g.pick(cols...))
+		}
+		for i := range out {
+			names = append(names, fmt.Sprint("g", i))
+			out[i] += " AS " + names[i]
 		}
 	case oneIn(7):
 		out = []string{"*"}
@@ -260,7 +240,7 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 		}
 	}
 	sql = "SELECT "
-	if top && !agg && oneIn(6) {
+	if !agg && oneIn(6) {
 		sql += "DISTINCT "
 	}
 	sql += strings.Join(out, ", ") + " FROM " + from
@@ -276,7 +256,7 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 	if (top && (!agg || group) || oneIn(4)) && oneIn(3) {
 		sql += " ORDER BY " + g.pick(cols...) + g.pick("", " DESC", " NULLS LAST", " COLLATE nocase", " + 1")
 	}
-	if oneIn(4) && (top || oneIn(4)) {
+	if oneIn(5) {
 		sql += fmt.Sprintf(" LIMIT %d", g.Intn(4))
 	}
 	return sql, names

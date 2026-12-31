@@ -422,15 +422,13 @@ func TestSelectErrors(t *testing.T) {
 		CREATE TABLE def(a); INSERT INTO def VALUES (1);
 		ALTER TABLE def ADD COLUMN b DEFAULT 5;
 		CREATE TABLE gv(a, b AS (a * 2)); INSERT INTO gv(a) VALUES (1);
-		CREATE TABLE gs(a, b GENERATED ALWAYS AS (a + 1) STORED); INSERT INTO gs(a) VALUES (1);
-		CREATE VIEW v AS SELECT DISTINCT a FROM t;`)
+		CREATE TABLE gs(a, b GENERATED ALWAYS AS (a + 1) STORED); INSERT INTO gs(a) VALUES (1);`)
 	cases := []struct{ sql, want string }{
 		{"SELECT * FROM nope", "no such table: nope"},
 		{"SELECT * FROM nr", "unsupported: WITHOUT ROWID table nr"},
 		{"SELECT * FROM def", "unsupported: DEFAULT value of column b"},
 		{"SELECT * FROM gv", "unsupported: generated column b in table gv"},
 		{"SELECT * FROM gs", "unsupported: generated column b in table gs"},
-		{"SELECT * FROM v", "unsupported: view v"},
 	}
 	for _, c := range cases {
 		_, _, err := query(t, db, c.sql)

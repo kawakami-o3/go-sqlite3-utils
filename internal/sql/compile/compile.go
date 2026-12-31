@@ -31,8 +31,13 @@ type compiler struct {
 	colsRead map[int]bool
 	query    *query
 	tabName  string // the name that qualifies its columns (alias or name)
-	analyzed bool   // the database has ANALYZE statistics
-	writes   bool   // the statement writes the database (writeMask)
+	// cur is the cursor of tab, and co the co-routine that makes its rows, or
+	// nil for a table that is read.
+	cur      int
+	co       *coroutine
+	readsDB  bool // the statement reads a table or view
+	analyzed bool // the database has ANALYZE statistics
+	writes   bool // the statement writes the database (writeMask)
 
 	ops           []vdbe.Op
 	nMem          int
@@ -84,7 +89,7 @@ func (c *compiler) selectStmt(s *parse.Select, sch *schema.Schema) (*vdbe.Progra
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
 	c.ops[initAddr].P2 = c.addr()
-	if c.tab != nil {
+	if c.readsDB {
 		c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P3: int(sch.Cookie), P4: 0, P5: 1})
 	}
 	if err := c.finishCoding(initAddr); err != nil {
@@ -124,7 +129,10 @@ type query struct {
 	tabName string        // the name that qualifies its columns
 	sub     *query        // the SELECT of a FROM view or subquery, or nil
 	inView  bool          // the SELECT is part of a view (EP_FromDDL)
-	refusal error         // the refusal of a FROM view or subquery that is not flattened
+	cur     int           // the cursor of tab
+	co      *coroutine    // makes the rows of sub, once codeSub has coded it
+	// colsRead is colUsed of tab, see compiler.
+	colsRead map[int]bool
 	// complex is SF_ComplexResult: a result column calls a function.
 	complex bool
 
@@ -162,32 +170,31 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, e
 	if err := c.resolveNames(q); err != nil {
 		return nil, err
 	}
-	// selectAddSubqueryTypeInfo looks up the collation of each column.
-	for sub := q.sub; sub != nil; sub = sub.sub {
-		for _, rc := range sub.cols {
-			c.collSeq(rc.Expr)
-		}
-	}
-	if c.tab != nil {
-		c.nTab = 1 // sqlite3SrcListAssignCursors
+	c.lookupTypes(q.sub)
+	// sqlite3SrcListAssignCursors.
+	c.nTab = 0
+	for s := q; s != nil && s.tab != nil; s = s.sub {
+		s.cur = c.nTab
+		c.nTab++
 	}
 	return q, c.err
 }
 
-// enter makes q the SELECT whose names are resolved.
-func (c *compiler) enter(q *query) { c.tab, c.tabName, c.inView = q.tab, q.tabName, q.inView }
+// enter makes q the SELECT that is resolved or coded.
+func (c *compiler) enter(q *query) {
+	c.tab, c.tabName, c.inView, c.colsRead, c.cur, c.co = q.tab, q.tabName, q.inView, q.colsRead, q.cur, q.co
+}
 
 // expand is selectExpander: it finds the FROM table, after expanding a view's
 // SELECT or a subquery, and replaces * in the result by the columns.
 func (c *compiler) expand(s *parse.Select, sch *schema.Schema, inView bool) (*query, error) {
-	q := &query{sel: s, tab: c.tab, tabName: c.tabName, inView: inView, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
+	q := &query{sel: s, tab: c.tab, tabName: c.tabName, inView: inView, colsRead: map[int]bool{}, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
 	if f := s.From; f != nil && q.tab == nil {
 		if err := c.fromTable(q, f, sch); err != nil {
 			return nil, err
 		}
 	}
 	c.enter(q)
-	c.colsRead = nil
 	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool { return hasFunc(rc.Expr) })
 	var err error
 	if q.cols, err = c.expandColumns(s.Columns); err != nil {
@@ -208,13 +215,12 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef, sch *schema.Schema) er
 		return err
 	}
 	if f.Sub != nil {
-		q.refusal = fmt.Errorf("unsupported: subqueries that sqlite3 does not flatten")
 		if err := expandSub(f.Sub, q.inView); err != nil {
 			return err
 		}
 		names := c.viewColumnNames(q.sub.cols)
 		if names == nil {
-			return q.refusal
+			return fmt.Errorf("unsupported: a subquery with several columns of the same name")
 		}
 		// The name of the table is no schema's.
 		q.tab, q.tabName = viewTable("", names), f.Alias
@@ -253,7 +259,6 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef, sch *schema.Schema) er
 		if v == nil {
 			return t.Unsupported
 		}
-		q.refusal = t.Unsupported
 		q.tab = v.tab
 		return expandSub(v.parse(), true)
 	}
@@ -274,6 +279,7 @@ func (c *compiler) resolveNames(q *query) error {
 			return err
 		}
 		c.enter(q)
+		c.setColumnTypes(q)
 	}
 	// sqlite3ResolveExprNames and sqlite3ResolveExprListNames check each
 	// expression's height first (it matters for a CAST, whose height the
@@ -331,20 +337,34 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 	for _, rc := range q.cols {
 		names = append(names, c.columnName(rc))
 	}
-	if err := c.flatten(q); err != nil {
+	if err := c.codeQuery(q, yield, dest); err != nil {
 		return nil, err
 	}
-	if q.sub != nil {
-		return nil, q.refusal
+	return names, c.err
+}
+
+// codeQuery is the rest of sqlite3Select, for a SELECT whose names are
+// resolved.
+func (c *compiler) codeQuery(q *query, yield, dest int) error {
+	if err := c.flatten(q); err != nil {
+		return err
+	}
+	if q.tab != nil && q.tab.Name != "" {
+		c.readsDB = true
 	}
 	if err := c.checkIndexes(q, q.distinct); err != nil {
-		return nil, err
+		return err
 	}
 	nColUsed := colUsed(q)
-	c.query = q
 	if q.where != nil && q.where.Op == parse.OpAnd {
 		c.propagateConstants(q.where)
 	}
+	if q.sub != nil {
+		if err := c.codeSub(q); err != nil {
+			return err
+		}
+	}
+	c.query = q
 
 	o := &selOut{cols: q.cols, yield: yield, dest: dest}
 	// A DISTINCT whose result columns are the ORDER BY terms becomes a
@@ -400,14 +420,14 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, yield, dest i
 		ok = c.plainSelect(q, o, nColUsed, q.limit, dterms)
 	}
 	if !ok {
-		return nil, c.err
+		return c.err
 	}
 	if o.sort != nil {
 		c.generateSortTail(o.sort, o.obCol, o.base, yield, o.iLimit, o.iOffset)
 	}
 	c.resolveLabel(iEnd)
 	c.selBase = o.base
-	return names, c.err
+	return c.err
 }
 
 // beginWhere is the first part of sqlite3WhereBegin: the clause split and
@@ -565,28 +585,9 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 // not counting.
 func colUsed(q *query) int {
 	n := 0
-	var walk func(e *parse.Expr)
-	walk = func(e *parse.Expr) {
-		if e == nil {
-			return
-		}
-		if e.Op == parse.OpColumn && e.ColIdx+1 > n {
-			n = e.ColIdx + 1
-		}
-		walk(e.Left)
-		walk(e.Right)
-		for _, x := range e.List {
-			walk(x)
-		}
-	}
-	for _, rc := range q.cols {
-		walk(rc.Expr)
-	}
-	walk(q.where)
-	walk(q.having)
-	for _, t := range slices.Concat(q.terms, q.group) {
-		walk(t.e)
-	}
+	q.eachExpr(func(e *parse.Expr) {
+		eachColumn(e, func(col int) { n = max(n, col+1) })
+	})
 	return n
 }
 
@@ -615,7 +616,7 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 		if e == nil {
 			return
 		}
-		if e.Op == parse.OpColumn && e.ColIdx >= 0 {
+		if e.Op == parse.OpColumn && e.ColIdx >= 0 && e.ColIdx < outerCol {
 			n := parse.FoldName(c.tab.Columns[e.ColIdx].Name)
 			used[n] = true
 			if inWhere {

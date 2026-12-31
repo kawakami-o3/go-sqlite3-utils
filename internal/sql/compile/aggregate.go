@@ -60,7 +60,9 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr) {
 	}
 	switch {
 	case e.Op == parse.OpColumn:
-		a.column(e)
+		if e.ColIdx < outerCol {
+			a.column(e)
+		}
 		return
 	case e.Op == parse.OpFunction && e.Flags&parse.FlagAgg != 0:
 		i := 0
@@ -461,18 +463,18 @@ func (c *compiler) havingToWhere(q *query, e *parse.Expr) {
 	}
 	moved := *e
 	*e = parse.Expr{Op: parse.OpInteger, Text: "1", Flags: parse.FlagIsTrue, Pos: moved.Pos, End: moved.End, Height: 1}
-	switch w := q.where; {
-	case w == nil:
-		q.where = &moved
-	case (w.AlwaysFalse() || moved.AlwaysFalse()) && !hasFunc(w) && !hasFunc(&moved):
-		// sqlite3ExprAnd.
-		q.where = &parse.Expr{Op: parse.OpInteger, Text: "0", Flags: parse.FlagIsFalse, Height: 1}
-	default:
-		q.where = &parse.Expr{Op: parse.OpAnd, Left: w, Right: &moved, Height: max(w.Height, moved.Height) + 1}
-		if q.where.Height > maxExprDepth {
-			c.fail(errTooDeep)
-		}
+	q.where = c.and(q.where, &moved)
+}
+
+// and is sqlite3ExprAnd.
+func (c *compiler) and(l, r *parse.Expr) *parse.Expr {
+	switch {
+	case l == nil:
+		return r
+	case (l.AlwaysFalse() || r.AlwaysFalse()) && !hasFunc(l) && !hasFunc(r):
+		return &parse.Expr{Op: parse.OpInteger, Text: "0", Flags: parse.FlagIsFalse, Height: 1}
 	}
+	return c.newNode(parse.Expr{Op: parse.OpAnd, Left: l, Right: r})
 }
 
 // constOrGroupBy is sqlite3ExprIsConstantOrGroupBy: e is made of constants
@@ -488,7 +490,7 @@ func (c *compiler) constOrGroupBy(e *parse.Expr, group []orderTerm) bool {
 	}
 	switch e.Op {
 	case parse.OpColumn:
-		return false
+		return e.Fixed != nil
 	case parse.OpFunction:
 		if !function.Constant(e.Text, len(e.List)) {
 			return false

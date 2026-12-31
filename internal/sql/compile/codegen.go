@@ -236,11 +236,11 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 // codeColumn is sqlite3ExprCodeGetColumnOfTable.
 func (c *compiler) codeColumn(i, target int) {
 	if i < 0 {
-		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: 0, P2: target})
+		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: c.cur, P2: target})
 		return
 	}
 	col := c.tab.Columns[i]
-	op := vdbe.Op{Opcode: vdbe.OpColumn, P1: 0, P2: i, P3: target, Comment: col.Name}
+	op := vdbe.Op{Opcode: vdbe.OpColumn, P1: c.cur, P2: i, P3: target, Comment: col.Name}
 	if col.HasDefault {
 		// sqlite3 puts the default value in P4, for rows that predate the
 		// column. Evaluating defaults is not implemented yet, so such rows

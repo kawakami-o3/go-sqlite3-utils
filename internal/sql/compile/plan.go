@@ -594,7 +594,7 @@ func eachColumn(e *parse.Expr, f func(col int)) {
 	if e == nil {
 		return
 	}
-	if e.Op == parse.OpColumn && e.ColIdx >= 0 {
+	if e.Op == parse.OpColumn && e.ColIdx >= 0 && e.ColIdx < outerCol {
 		f(e.ColIdx)
 	}
 	eachColumn(e.Left, f)
@@ -677,7 +677,7 @@ func (p *planner) addAutoIndexes(wc *whereClause) {
 		// termCanDriveIndex and columnIsGoodIndexCandidate.
 		wt := &wc.terms[i]
 		col, op := woOf(wt)
-		if op&(woEq|woIs) == 0 || col < 0 || !p.c.indexAffinityOK(wt.e, colAffinity(t.Columns[col].Affinity)) ||
+		if op&(woEq|woIs) == 0 || col < 0 || col >= outerCol || !p.c.indexAffinityOK(wt.e, colAffinity(t.Columns[col].Affinity)) ||
 			slices.ContainsFunc(p.indexes, func(ix *schema.Index) bool { return ix.Cols[0] == col }) {
 			continue
 		}
@@ -1085,7 +1085,7 @@ func (p *planner) addOr(wc *whereClause) {
 			switch {
 			case ot.andWc != nil:
 				sub = ot.andWc
-			case ot.leftCol:
+			case ot.ownCol():
 				sub = &whereClause{c: wc.c, terms: t.orWc.terms[k : k+1 : k+1], outer: wc}
 			default:
 				continue
@@ -1254,6 +1254,10 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 	if ix != nil {
 		nKey = len(ix.Cols)
 		orderDistinct = ix.Unique
+	}
+	if p.c.co != nil {
+		p.matchSubOrder(terms, mode, sat)
+		return false, false
 	}
 	revSet := false
 	for j := 0; j <= nKey; j++ {

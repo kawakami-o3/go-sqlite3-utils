@@ -240,7 +240,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 
 	// What this package does not support yet, past the errors sqlite3
 	// reports first.
-	if ins.Select != nil && c.tab != nil && parse.EqualName(c.tab.Name, t.Name) {
+	if ins.Select != nil && c.readsTable(t) {
 		return nil, fmt.Errorf("unsupported: INSERT ... SELECT reading the table it inserts into")
 	}
 	if unionAll {
