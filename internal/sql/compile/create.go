@@ -46,15 +46,37 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	c.emit(vdbe.Op{Opcode: vdbe.OpBlob, P1: 6, P2: reg3, P4: []byte{6, 0, 0, 0, 0, 0}})
 	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P2: reg3, P3: regRowid, P5: 8})
 	c.emit(vdbe.Op{Opcode: vdbe.OpClose})
+	// sqlite3CreateIndex for each constraint that takes an index: its tree, and
+	// INSERT INTO sqlite_schema VALUES('index', ..., NULL).
+	cur := 1
+	for i := range ct.Indexes {
+		root := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpNoop})
+		c.emit(vdbe.Op{Opcode: vdbe.OpCreateBtree, P2: root, P3: 2})
+		c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: 1, P4: 5})
+		rowid := c.newReg()
+		base := c.nMem + 1
+		c.nMem += 5
+		c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base, P4: "index"})
+		c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 1, P4: fmt.Sprintf("sqlite_autoindex_%s_%d", ct.Name, i+1)})
+		c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 2, P4: ct.Name})
+		c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: root, P2: base + 3})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + 4})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: rowid})
+		rec := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: base, P2: 5, P3: rec, P4: "BBBDB"})
+		c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: rec, P3: rowid, P5: vdbe.FlagAppend | vdbe.FlagUseSeek})
+		cur++
+	}
 	// sqlite3EndTable: UPDATE sqlite_schema SET type='table', name=...,
 	// tbl_name=..., rootpage=#root, sql=... WHERE rowid=#rowid.
 	c.emit(vdbe.Op{Opcode: vdbe.OpClose})
 	regRec, regKey := c.newReg(), c.newReg()
 	c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: regRec, P3: regKey})
-	c.emit(vdbe.Op{Opcode: vdbe.OpNoop, P1: 2, P3: regRec})
-	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: 1, P2: 1, P4: 5})
-	seek := c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: 1, P3: regRowid})
-	c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: 1, P2: regKey})
+	c.emit(vdbe.Op{Opcode: vdbe.OpNoop, P1: cur + 1, P3: regRec})
+	c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: 1, P4: 5})
+	seek := c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P3: regRowid})
+	c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: regKey})
 	c.jumpHere(seek)
 	isNull := c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regKey})
 	base := c.nMem + 1
@@ -65,7 +87,7 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: regRoot, P2: base + 3})
 	c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 4, P4: ct.SQL})
 	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: base, P2: 5, P3: regRec, P4: "BBBDB"})
-	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: 1, P2: regRec, P3: regKey})
+	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regKey})
 	c.jumpHere(isNull)
 	c.emit(vdbe.Op{Opcode: vdbe.OpSetCookie, P2: metaSchemaVersion, P3: int(sch.Cookie + 1)})
 	c.emit(vdbe.Op{Opcode: vdbe.OpParseSchema,
@@ -74,7 +96,7 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	c.ops[initAddr].P2 = c.addr()
 	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P2: 1, P3: int(sch.Cookie), P4: 0, P5: 1})
 	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
-	return c.program(2), nil
+	return c.program(cur + 1), nil
 }
 
 // program finishes the compiled program: labels resolved.

@@ -227,7 +227,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			vm.db.schemaChanged = true
 		}
 	case OpCreateBtree:
-		root, err := btree.CreateTable(vm.pager)
+		root, err := btree.CreateTree(vm.pager, op.P3 == 2)
 		if err != nil {
 			return true, err
 		}

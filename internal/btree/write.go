@@ -988,15 +988,19 @@ func (b *bt) fillInCell(pg *memPage, rowid int64, payload []byte) ([]byte, error
 	return cell, nil
 }
 
-// CreateTable makes a new, empty table B-tree and returns its root page
-// (sqlite3BtreeCreateTable without autovacuum, 82813).
-func CreateTable(p *pager.Pager) (uint32, error) {
+// CreateTree makes a new, empty B-tree, of an index or of a table, and
+// returns its root page (sqlite3BtreeCreateTable without autovacuum, 82813).
+func CreateTree(p *pager.Pager, index bool) (uint32, error) {
 	b := newBt(p)
 	pg, err := b.allocate(1)
 	if err != nil {
 		return 0, err
 	}
-	pg.zeroPage(ptfIntKey | ptfLeafData | ptfLeaf)
+	flags := byte(ptfIntKey | ptfLeafData | ptfLeaf)
+	if index {
+		flags = ptfZeroData | ptfLeaf
+	}
+	pg.zeroPage(flags)
 	b.release(pg.pgno)
 	return pg.pgno, nil
 }
