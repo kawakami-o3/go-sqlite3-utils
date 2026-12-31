@@ -61,6 +61,7 @@ type whereLoop struct {
 	// the first pass (regBignull), the label where a pass ends (addrBignull),
 	// and the address of the seek the second pass starts from.
 	nullReg, nullEnd, nullTop int
+	queryLoop                 int // that of the compiler outside of the loop
 }
 
 // inLoop is an InLoop: the values of an IN list. top is the address that
@@ -119,6 +120,8 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 	if c.err != nil {
 		return nil
 	}
+	l.queryLoop = c.queryLoop
+	c.queryLoop += pl.nRowOut
 
 	loopOp, loopStart := vdbe.Opcode(0), 0
 	var orIx *schema.Index
@@ -396,14 +399,9 @@ func (c *compiler) openLoopIndex(l *whereLoop, pl *wherePlan, covCur int) {
 
 // coveredBy is sqlite3ExprCoveredByIndex: e reads no column that is not in ix.
 func coveredBy(e *parse.Expr, ix *schema.Index) bool {
-	if e == nil {
-		return true
-	}
-	if e.Op == parse.OpColumn && e.ColIdx >= 0 && !slices.Contains(ix.Cols, e.ColIdx) {
-		return false
-	}
-	return coveredBy(e.Left, ix) && coveredBy(e.Right, ix) &&
-		!slices.ContainsFunc(e.List, func(x *parse.Expr) bool { return !coveredBy(x, ix) })
+	covered := true
+	eachColumn(e, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
+	return covered
 }
 
 // codeEqualityTerm is codeEqualityTerm for the term iEq of lp, whose value
@@ -442,7 +440,10 @@ func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target
 	}
 	iTab := c.nTab
 	c.nTab++
+	queryLoop := c.queryLoop
+	c.queryLoop = 0
 	c.codeRhsOfIN(e, iTab)
+	c.queryLoop = queryLoop
 	first, next := vdbe.OpRewind, vdbe.OpNext
 	if rev {
 		first, next = vdbe.OpLast, vdbe.OpPrev
@@ -737,6 +738,7 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 // second pass of a LIKE range. The body then reads the columns that an index
 // has from it.
 func (c *compiler) whereEnd(l *whereLoop) {
+	c.queryLoop = l.queryLoop
 	end := c.addr()
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {

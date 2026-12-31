@@ -200,15 +200,15 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		yield = c.newReg()
 		addrTop := c.addr() + 1
 		c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: yield, P3: addrTop})
-		dest := 0
+		dest := &selDest{kind: destCoroutine, parm: yield}
 		if inOrder {
-			dest = regData
+			dest.base = regData
 		}
-		names, err := c.selectBody(ins.Select, sch, yield, dest)
+		names, err := c.selectBody(ins.Select, sch, dest)
 		if err != nil {
 			return nil, err
 		}
-		regFromSelect = c.selBase
+		regFromSelect = dest.base
 		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: yield})
 		c.jumpHere(addrTop - 1)
 		nColumn = len(names)
