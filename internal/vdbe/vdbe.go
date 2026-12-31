@@ -121,6 +121,8 @@ const (
 	OpSeekLE
 	OpGosub
 	OpRowSetTest
+	OpRowSetAdd
+	OpRowSetRead
 	OpOpenDup
 	OpAggStep
 	OpAggFinal
@@ -252,6 +254,8 @@ var opNames = [...]string{
 	OpSeekLE:        "SeekLE",
 	OpGosub:         "Gosub",
 	OpRowSetTest:    "RowSetTest",
+	OpRowSetAdd:     "RowSetAdd",
+	OpRowSetRead:    "RowSetRead",
 	OpOpenDup:       "OpenDup",
 	OpAggStep:       "AggStep",
 	OpAggFinal:      "AggFinal",
@@ -414,7 +418,7 @@ type VM struct {
 	done    bool
 	waiting bool            // the last step found the file locked (Waiting)
 	once    map[int]bool    // addresses of OP_Once already passed
-	rowSets map[int]*rowSet // the RowSet objects of registers (OP_RowSetTest)
+	rowSets map[int]*rowSet // the RowSet objects of registers (OP_RowSetTest, OP_RowSetAdd)
 	aggs    map[int]any     // the aggregates' states of registers (OP_AggStep)
 	compare int             // iCompare: the result of the last comparison
 	// format4 is false once a cursor is opened for writing on a database
@@ -768,16 +772,7 @@ func (vm *VM) step() (bool, error) {
 			vm.regs[op.P1] = intVal(int64(vm.pc - 1))
 			vm.pc = op.P2
 		case OpRowSetTest:
-			// A register that holds no RowSet gets an empty one (the BLOB
-			// marks it, as MEM_Blob does in sqlite3).
-			if vm.regs[op.P1].Type != record.Blob || vm.rowSets[op.P1] == nil {
-				if vm.rowSets == nil {
-					vm.rowSets = map[int]*rowSet{}
-				}
-				vm.rowSets[op.P1] = &rowSet{set: map[int64]int{}}
-				vm.regs[op.P1] = record.BlobValue(nil)
-			}
-			rs := vm.rowSets[op.P1]
+			rs := vm.rowSet(op.P1)
 			iSet := op.P4.(int)
 			v := IntValue(vm.regs[op.P3])
 			if iSet != 0 && rs.test(iSet, v) {
@@ -787,6 +782,16 @@ func (vm *VM) step() (bool, error) {
 			if iSet >= 0 {
 				rs.insert(v)
 			}
+		case OpRowSetAdd:
+			vm.rowSet(op.P1).insert(IntValue(vm.regs[op.P2]))
+		case OpRowSetRead:
+			v, ok := vm.rowSet(op.P1).next()
+			if !ok {
+				vm.regs[op.P1] = record.Value{}
+				vm.pc = op.P2
+				break
+			}
+			vm.regs[op.P3] = record.IntValue(v)
 		case OpNullRow:
 			// The cursor is on no row: its columns read as NULL until it
 			// moves (OP_NullRow).

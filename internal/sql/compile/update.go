@@ -56,6 +56,8 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		c.tabName = u.Table.Alias
 	}
 	nCol := len(t.Columns)
+	// The table and its indexes; the cursors of subqueries follow.
+	c.nTab = 1 + len(t.Indexes)
 
 	// Each SET expression is resolved, then its column looked up. The
 	// name context is NC_UUpsert without NC_Where, as for the WHERE.
@@ -128,10 +130,9 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	// that does not), the record (also the RowSet), the old rowid, the new one
 	// when the rowid changes, then the new row.
 	const cur = 0
-	iEph := 1 + len(t.Indexes)
-	// The table and its indexes, then the rowset (allocated even for a
-	// one-pass loop); the cursors of IN lists follow.
-	c.nTab = iEph + 1
+	// The rowset, allocated even for a one-pass loop.
+	iEph := c.nTab
+	c.nTab++
 	regIdx := make([]int, len(t.Indexes))
 	for i, ix := range t.Indexes {
 		if chngRowid || slices.ContainsFunc(ix.Cols, func(col int) bool { return xref[col] >= 0 }) {
@@ -163,9 +164,10 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		return nil, c.err
 	}
 	// WHERE_ONEPASS_DESIRED, with WHERE_ONEPASS_MULTIROW unless the rowid
-	// changes.
+	// changes or the WHERE has a subquery, which may read the table (not one
+	// under a COLLATE: EP_Subquery stops there).
 	desire := onePassMulti
-	if chngRowid {
+	if chngRowid || where != nil && where.Has(parse.FlagSubquery) {
 		desire = onePassSingle
 	}
 	l := c.whereBegin(w, c.plan(w, planReq{desire: desire}), whereFlags{desire: desire}, colUsed(&query{where: where}), nCol)

@@ -227,6 +227,8 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 				return nil, err
 			}
 		}
+		// The table opens on the cursor after those of the subqueries.
+		cur = c.nTab
 	}
 	if ins.Columns == nil && nColumn > 0 {
 		ipkColumn = t.RowidAlias
@@ -305,7 +307,11 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 				c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: regFromSelect + k, P2: reg})
 			}
 		} else if y := c.codeTarget(list[k], reg); y != reg {
-			c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: y, P2: reg})
+			op := vdbe.OpSCopy
+			if list[k].Has(parse.FlagSubquery) {
+				op = vdbe.OpCopy
+			}
+			c.emit(vdbe.Op{Opcode: op, P1: y, P2: reg})
 		}
 	}
 
