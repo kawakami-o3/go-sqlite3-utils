@@ -162,6 +162,8 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		prog, err = compile.Select(x, c.schema)
 	case *parse.CreateTable:
 		prog, err = compile.CreateTable(x, c.schema)
+	case *parse.CreateIndex:
+		prog, err = compile.CreateIndex(x, c.schema)
 	case *parse.Insert:
 		prog, err = compile.Insert(x, c.schema)
 	case *parse.Delete:

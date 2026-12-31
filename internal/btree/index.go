@@ -185,6 +185,20 @@ func (c *Cursor) Entry(size uint64) ([]byte, error) {
 	return c.ReadPayload(0, size)
 }
 
+// SeekEnd moves to the last entry (OP_SeekEnd), after which InsertKey with a
+// seekResult of -1 appends one. A cursor on an entry stays there: it is the one
+// appended last.
+func (c *Cursor) SeekEnd() error {
+	if c.valid() {
+		return nil
+	}
+	if err := c.Last(); err != nil || !c.eof {
+		return err
+	}
+	// An empty index: the entry goes on its root.
+	return c.toRoot()
+}
+
 // InsertKey adds an entry to the index: the index branch of
 // sqlite3BtreeInsert. seekResult, when not 0, is what IndexMoveto returned
 // for the key, the cursor not having moved since; otherwise the place is

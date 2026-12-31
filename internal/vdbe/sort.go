@@ -292,6 +292,27 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		if s.idx++; s.idx < len(s.recs) {
 			vm.pc = op.P2
 		}
+	case OpSorterCompare:
+		// Jump unless the first P4 fields of the current record equal those
+		// of the record in P3. A NULL equals nothing.
+		s := vm.cursors[op.P1].sorter
+		prev, err := record.Decode(vm.regs[op.P3].Bytes)
+		if err != nil {
+			return true, err
+		}
+		n, vals := op.P4.(int), s.recs[s.idx].vals
+		jump := recordCompare(prev, vals, s.ki, n, 0) != 0
+		for _, v := range vals[:n] {
+			jump = jump || v.Type == record.Null
+		}
+		if jump {
+			vm.pc = op.P2
+		}
+	case OpSeekEnd:
+		c := vm.cursors[op.P1]
+		c.invalidate()
+		c.seekResult = -1
+		return true, c.bt.SeekEnd()
 	case OpOpenPseudo:
 		vm.setCursor(op.P1, &cursor{pseudo: op.P2})
 	case OpIdxInsert:

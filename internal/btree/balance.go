@@ -442,7 +442,10 @@ func memmove(d []byte, dst, src, n int) {
 // iParentIdx of pParent and up to two siblings are redistributed over as
 // many pages as they need (at most NB+2), with new dividers in the parent.
 func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error {
-	const bBulk = 0
+	bBulk := 0
+	if b.writer != nil && b.writer.Bulk {
+		bBulk = 1
+	}
 	var (
 		apOld  [nb]*memPage
 		apNew  [nb + 2]*memPage
@@ -706,7 +709,11 @@ func (b *bt) balanceNonroot(pParent *memPage, iParentIdx int, isRoot bool) error
 				return corruptf("page %d to reuse is in use", pNew.pgno)
 			}
 		} else {
-			pNew, err := b.allocate(pgno)
+			nearby := pgno
+			if bBulk != 0 {
+				nearby = 1
+			}
+			pNew, err := b.allocate(nearby)
 			if err != nil {
 				return err
 			}

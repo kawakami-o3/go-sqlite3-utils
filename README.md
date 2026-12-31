@@ -5,13 +5,13 @@ A hand-written, pure Go implementation of SQLite, aiming for on-disk
 compatibility with the reference `sqlite3`.
 
 Work in progress: today it can run `SELECT` with expressions and `WHERE` on
-ordinary rowid tables, and write with `CREATE TABLE`, `INSERT`, `UPDATE` and
-`DELETE`, which keep the indexes of a table in step. A `WHERE` searches the
+ordinary rowid tables, and write with `CREATE TABLE`, `CREATE INDEX`,
+`INSERT`, `UPDATE` and `DELETE`, which keep the indexes of a table in step. A `WHERE` searches the
 index that `sqlite3` would choose, and `ORDER BY`, `GROUP BY`, `DISTINCT`,
 `min()` and `max()` take the order of an index where it would. `Open` creates
 the file if it does not exist, and opens a file it cannot write read-only.
-What is not implemented yet (views, `CREATE INDEX`, row values in `IN`,
-`WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
+What is not implemented yet (views, indexes on expressions, row values in
+`IN`, `WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
 "unsupported:" and leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement

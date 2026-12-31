@@ -23,14 +23,7 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	c := &compiler{}
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 	if ct.Exists {
-		// IF NOT EXISTS and the name is taken: sqlite3CodeVerifySchema
-		// and sqlite3ForceNotReadOnly.
-		c.emit(vdbe.Op{Opcode: vdbe.OpJournalMode, P2: c.newReg(), P3: -1})
-		c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
-		c.ops[initAddr].P2 = c.addr()
-		c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P3: int(sch.Cookie), P4: 0, P5: 1})
-		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
-		return c.program(1), nil
+		return c.objectExists(initAddr, sch), nil
 	}
 	// sqlite3StartTable: sqlite3BeginWriteOperation(pParse, 1, iDb).
 	c.multiWrite = true
@@ -50,22 +43,7 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	// INSERT INTO sqlite_schema VALUES('index', ..., NULL).
 	cur := 1
 	for i := range ct.Indexes {
-		root := c.newReg()
-		c.emit(vdbe.Op{Opcode: vdbe.OpNoop})
-		c.emit(vdbe.Op{Opcode: vdbe.OpCreateBtree, P2: root, P3: 2})
-		c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: 1, P4: 5})
-		rowid := c.newReg()
-		base := c.nMem + 1
-		c.nMem += 5
-		c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base, P4: "index"})
-		c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 1, P4: fmt.Sprintf("sqlite_autoindex_%s_%d", ct.Name, i+1)})
-		c.emit(vdbe.Op{Opcode: vdbe.OpString8, P2: base + 2, P4: ct.Name})
-		c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: root, P2: base + 3})
-		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + 4})
-		c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: rowid})
-		rec := c.newReg()
-		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: base, P2: 5, P3: rec, P4: "BBBDB"})
-		c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: rec, P3: rowid, P5: vdbe.FlagAppend | vdbe.FlagUseSeek})
+		c.createIndexTree(cur, fmt.Sprintf("sqlite_autoindex_%s_%d", ct.Name, i+1), ct.Name, "")
 		cur++
 	}
 	// sqlite3EndTable: UPDATE sqlite_schema SET type='table', name=...,
@@ -89,15 +67,37 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: base, P2: 5, P3: regRec, P4: "BBBDB"})
 	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regKey})
 	c.jumpHere(isNull)
+	c.changeSchema(sch, "tbl_name="+quoteSQL(ct.Name)+" AND type!='trigger'")
+	c.endWrite(initAddr, sch)
+	return c.program(cur + 1), nil
+}
+
+// objectExists is the program of a CREATE ... IF NOT EXISTS whose name is
+// taken: sqlite3CodeVerifySchema and sqlite3ForceNotReadOnly.
+func (c *compiler) objectExists(initAddr int, sch *schema.Schema) *vdbe.Program {
+	c.emit(vdbe.Op{Opcode: vdbe.OpJournalMode, P2: c.newReg(), P3: -1})
+	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
+	c.ops[initAddr].P2 = c.addr()
+	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P3: int(sch.Cookie), P4: 0, P5: 1})
+	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
+	return c.program(1)
+}
+
+// changeSchema is sqlite3ChangeCookie and sqlite3VdbeAddParseSchemaOp.
+func (c *compiler) changeSchema(sch *schema.Schema, where string) {
 	c.emit(vdbe.Op{Opcode: vdbe.OpSetCookie, P2: metaSchemaVersion, P3: int(sch.Cookie + 1)})
-	c.emit(vdbe.Op{Opcode: vdbe.OpParseSchema,
-		P4: "tbl_name='" + strings.ReplaceAll(ct.Name, "'", "''") + "' AND type!='trigger'"})
+	c.emit(vdbe.Op{Opcode: vdbe.OpParseSchema, P4: where})
+}
+
+// endWrite ends a program that writes with the code sqlite3FinishCoding adds.
+func (c *compiler) endWrite(initAddr int, sch *schema.Schema) {
 	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
 	c.ops[initAddr].P2 = c.addr()
 	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P2: 1, P3: int(sch.Cookie), P4: 0, P5: 1})
 	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
-	return c.program(cur + 1), nil
 }
+
+func quoteSQL(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // program finishes the compiled program: labels resolved.
 func (c *compiler) program(nCursors int) *vdbe.Program {

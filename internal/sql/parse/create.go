@@ -133,7 +133,8 @@ func (p *parser) createTable() (*CreateTable, error) {
 		return nil, unsupportedf("virtual tables")
 	}
 	if !p.peek().Keyword("TABLE") {
-		if t := p.peek(); t.Keyword("INDEX") || t.Keyword("UNIQUE") || t.Keyword("VIEW") || t.Keyword("TRIGGER") {
+		t := p.peek()
+		if t.Keyword("VIEW") || t.Keyword("TRIGGER") {
 			return nil, unsupportedf("CREATE %s", strings.ToUpper(t.Text))
 		}
 		return nil, p.syntaxError()
@@ -301,7 +302,7 @@ func (p *parser) startTable(st *ctState, temp bool, schemaTok, nameTok Token) er
 		return unsupportedf("TEMP tables")
 	}
 	name := nameTok.Text
-	if len(name) >= 7 && EqualName(name[:7], "sqlite_") {
+	if InternalName(name) {
 		return fmt.Errorf("object name reserved for internal use: %s", name)
 	}
 	if p.cat == nil {
@@ -319,6 +320,9 @@ func (p *parser) startTable(st *ctState, temp bool, schemaTok, nameTok Token) er
 	}
 	return nil
 }
+
+// InternalName reports whether name is reserved for sqlite3.
+func InternalName(name string) bool { return len(name) >= 7 && EqualName(name[:7], "sqlite_") }
 
 // tconsStart reports whether the next token begins a table constraint.
 func (p *parser) tconsStart() bool {
@@ -573,7 +577,7 @@ func (p *parser) ccons(st *ctState) (done bool, err error) {
 			}
 			p.pos++
 		}
-		x, err := p.parenExpr()
+		x, err := p.sub(2, p.parenExpr)
 		if err != nil {
 			return false, err
 		}
@@ -721,7 +725,7 @@ func constantOrFunction(e *Expr) bool {
 // parenExprValue parses LP expr RP and returns the expression.
 func (p *parser) parenExprValue() (*Expr, error) {
 	p.pos++ // (
-	x, err := p.sub(8, func() (*Expr, error) { return p.expr(precOr) })
+	x, err := p.sub(7, func() (*Expr, error) { return p.expr(precOr) })
 	if err != nil {
 		return nil, err
 	}
@@ -901,7 +905,7 @@ func (p *parser) tcons(st *ctState) error {
 		if !p.peek().Is("(") {
 			return p.syntaxError()
 		}
-		cols, err := p.sortlist(true)
+		cols, err := p.sortlist(true, 8)
 		if err != nil {
 			return err
 		}
@@ -915,7 +919,7 @@ func (p *parser) tcons(st *ctState) error {
 		if !p.peek().Is("(") {
 			return p.syntaxError()
 		}
-		cols, err := p.sortlist(false)
+		cols, err := p.sortlist(false, 7)
 		if err != nil {
 			return err
 		}
@@ -998,13 +1002,14 @@ type sortCols struct {
 }
 
 // sortlist parses LP sortlist [autoinc] RP of a table-constraint PRIMARY
-// KEY or UNIQUE.
-func (p *parser) sortlist(pk bool) (sortCols, error) {
+// KEY or UNIQUE, or of a CREATE INDEX. stk is the number of stack entries below
+// the first term.
+func (p *parser) sortlist(pk bool, stk int) (sortCols, error) {
 	p.pos++ // (
 	var sc sortCols
 	for {
 		start := p.pos
-		x, err := p.sub(8, func() (*Expr, error) { return p.expr(precOr) })
+		x, err := p.sub(stk, func() (*Expr, error) { return p.expr(precOr) })
 		if err != nil {
 			if !p.loading || Reportable(err) {
 				return sc, err
@@ -1050,6 +1055,9 @@ func (p *parser) sortlist(pk bool) (sortCols, error) {
 			}
 		}
 		if p.acceptPunct(",") {
+			if len(sc.exprs) == 1 {
+				stk += 2 // sortlist COMMA
+			}
 			continue
 		}
 		if pk && p.acceptKeyword("AUTOINCREMENT") {
