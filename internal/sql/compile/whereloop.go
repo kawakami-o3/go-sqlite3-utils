@@ -100,7 +100,7 @@ type whereFlags struct {
 // it, in a branch of an OR loop); an error in the loop itself does not stop
 // the coding of its body.
 func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColRead, nColWrite int) *whereLoop {
-	const cur = 0
+	cur := c.cur
 	l := &whereLoop{cur: cur, atIx: -1, orSub: f.orSub}
 	desire := f.desire
 	brk, cont := c.newLabel(), c.newLabel()
@@ -133,7 +133,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 		}
 		covering := lp.flags&flagCovering != 0 && l.onePass == onePassOff && !f.orSub
 		switch {
-		case f.orSub || covering:
+		case f.orSub || covering || c.co != nil:
 		case l.onePass != onePassOff:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(c.tab.Root), P4: nColWrite, Comment: c.tab.Name})
 		default:
@@ -153,6 +153,12 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 			c.indexLoop(w, l, pl, covering)
 		case loopOr:
 			orIx = c.orLoop(w, lp.eq.i, f.dupOK, brk, l)
+		case loopScan:
+			if c.co != nil {
+				loopOp, loopStart = vdbe.OpGoto, c.resumeSub(brk)
+				break
+			}
+			fallthrough
 		default:
 			// A rowid range (wherecode.c Case 3) or a full scan (Case 6);
 			// backwards, the bounds swap.
@@ -273,7 +279,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 // The branches on an index share a cursor. If they all are on the same index,
 // orLoop returns it (pCoveringIdx): the body can read its columns from there.
 func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLoop) *schema.Index {
-	const cur = 0
+	cur := c.cur
 	orWc := w.terms[i].orWc
 	var cov *schema.Index
 	covCur := c.nTab // iCovCur
@@ -308,7 +314,7 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 	iLoopBody := c.newLabel()
 	for k := range orWc.terms {
 		ot := &orWc.terms[k]
-		if !ot.leftCol && ot.andWc == nil {
+		if !ot.ownCol() && ot.andWc == nil {
 			continue
 		}
 		e := ot.e.Copy()
@@ -762,6 +768,10 @@ func (c *compiler) whereEnd(l *whereLoop) {
 		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: l.likeReg, P2: l.likeTop})
 	}
 	c.resolveLabel(l.brk)
+	if c.co != nil {
+		c.columnsToCopies(l.body)
+		return
+	}
 	if l.ix == nil {
 		return
 	}

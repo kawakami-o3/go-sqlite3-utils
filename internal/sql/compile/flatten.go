@@ -33,9 +33,9 @@ func (c *compiler) flatten(q *query) error {
 	}
 	if merged {
 		// recomputeColumnsUsed.
-		c.colsRead = map[int]bool{}
+		q.colsRead = map[int]bool{}
 		q.eachExpr(func(e *parse.Expr) {
-			eachColumn(e, func(col int) { c.colsRead[col] = true })
+			eachColumn(e, func(col int) { q.colsRead[col] = true })
 		})
 	}
 	c.enter(q)
@@ -117,6 +117,11 @@ func (c *compiler) subst(e *parse.Expr, cols []parse.ResultColumn) *parse.Expr {
 		for i, x := range e.List {
 			e.List[i] = c.subst(x, cols)
 		}
+		return e
+	}
+	if e.Fixed != nil {
+		// Still a column of the outer query.
+		e.ColIdx += outerCol
 		return e
 	}
 	n := cols[e.ColIdx].Expr.Copy()

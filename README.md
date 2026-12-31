@@ -10,12 +10,11 @@ ordinary rowid tables, and write with `CREATE TABLE`, `CREATE INDEX`,
 index that `sqlite3` would choose, and `ORDER BY`, `GROUP BY`, `DISTINCT`,
 `min()` and `max()` take the order of an index where it would. `Open` creates
 the file if it does not exist, and opens a file it cannot write read-only.
-A view or a subquery in `FROM` can be read if `sqlite3` merges it with the
-query around it, which it does unless one of them has an aggregate, `DISTINCT`
-or `LIMIT` in the way. What is not implemented yet (joins, other subqueries,
-indexes on expressions, row values in `IN`, `WITHOUT ROWID` tables, WAL
-databases, ...) returns an error starting with "unsupported:" and leaves the
-file unchanged.
+Views and subqueries in `FROM` can be read, merged with the query around them
+or run as co-routines as `sqlite3` would. What is not implemented yet (joins,
+subqueries in expressions, compound `SELECT`s, indexes on expressions, row
+values in `IN`, `WITHOUT ROWID` tables, WAL databases, ...) returns an error
+starting with "unsupported:" and leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
 that fails in a transaction is undone alone, but for the errors that end the

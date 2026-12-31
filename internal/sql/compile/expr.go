@@ -153,7 +153,7 @@ func canBeNull(e *parse.Expr, tab *schema.Table) bool {
 	case parse.OpInteger, parse.OpString, parse.OpFloat, parse.OpBlob:
 		return false
 	case parse.OpColumn:
-		return e.ColIdx >= 0 && !tab.Columns[e.ColIdx].NotNull
+		return e.ColIdx >= outerCol || e.ColIdx >= 0 && !tab.Columns[e.ColIdx].NotNull
 	}
 	return true
 }

@@ -30,6 +30,9 @@ const (
 	Numeric
 	Integer
 	Real
+	// NoAffinity is that of a column of a view or subquery that is an
+	// expression without one (SQLITE_AFF_NONE).
+	NoAffinity
 )
 
 // Trigger is what a trigger fires on: the statement (DELETE, INSERT or
