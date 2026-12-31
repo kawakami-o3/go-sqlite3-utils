@@ -87,9 +87,11 @@ const (
 	OpParseSchema
 	OpJournalMode
 	OpNoop
+	OpExplain
 	OpDelete
 	OpClear
 	OpOpenEphemeral
+	OpOpenAutoindex
 	OpSorterOpen
 	OpSorterInsert
 	OpSorterSort
@@ -222,9 +224,11 @@ var opNames = [...]string{
 	OpParseSchema:   "ParseSchema",
 	OpJournalMode:   "JournalMode",
 	OpNoop:          "Noop",
+	OpExplain:       "Explain",
 	OpDelete:        "Delete",
 	OpClear:         "Clear",
 	OpOpenEphemeral: "OpenEphemeral",
+	OpOpenAutoindex: "OpenAutoindex",
 	OpSorterOpen:    "SorterOpen",
 	OpSorterInsert:  "SorterInsert",
 	OpSorterSort:    "SorterSort",
@@ -945,7 +949,7 @@ func (vm *VM) step() (bool, error) {
 			}
 		case OpSeekGE, OpSeekGT:
 			c := vm.cursors[op.P1]
-			if c.ki != nil {
+			if c.ki != nil || c.index != nil {
 				if err := vm.seekIndex(c, op); err != nil {
 					return false, err
 				}

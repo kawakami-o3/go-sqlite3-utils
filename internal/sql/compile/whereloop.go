@@ -45,6 +45,9 @@ type whereLoop struct {
 	idxCur, atIx int
 	// The code of whereBegin for the loop is from body to bodyEnd.
 	body, bodyEnd int
+	// filter is the register of the Bloom filter on the keys of ix (regFilter),
+	// or 0.
+	filter int
 	// earlyOut is WHERE_IN_EARLYOUT: an IN loop on a column that is not the
 	// first ends when no entry has the values of the columns before it.
 	earlyOut bool
@@ -142,8 +145,12 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 		default:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColRead, Comment: c.tab.Name})
 		}
-		if lp.kind == loopIndex {
+		switch lp.kind {
+		case loopIndex:
 			c.openLoopIndex(l, pl, f.covCur)
+		case loopAuto:
+			lp = c.autoIndex(w, l)
+			pl.loop, covering = lp, true
 		}
 		l.body = c.addr()
 		switch lp.kind {
@@ -649,6 +656,9 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 		op.Opcode = vdbe.OpSeekLT
 	default:
 		op.Opcode = vdbe.OpSeekGT
+	}
+	if l.filter != 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpFilter, P1: l.filter, P2: nxt, P3: base, P4: nEq})
 	}
 	c.emit(op)
 	if bigNull {

@@ -71,7 +71,7 @@ func TestWriteSubqueriesRandom(t *testing.T) {
 				stmts = append(stmts, g.putSubqueries(g.write(), 2))
 			}
 			compareWrites(t, flattenSetup+inSetup, stmts, func(s, err, want string) {
-				for _, known := range []string{"an automatic index", "EXISTS as a term of WHERE", "the table it inserts into", "a UNION ALL"} {
+				for _, known := range []string{"EXISTS as a term of WHERE", "the table it inserts into", "a UNION ALL"} {
 					if strings.HasSuffix(err, known) {
 						return
 					}
