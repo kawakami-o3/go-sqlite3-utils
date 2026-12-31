@@ -394,7 +394,7 @@ func (c *compiler) setUnsupported(err error) {
 // is fixed by the WHERE.
 func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 	for _, t := range dterms {
-		if x := skipCollate(t.e); x.Op == parse.OpColumn && x.ColIdx < 0 {
+		if isColumn(skipCollate(t.e), p.c.cur, -1) {
 			return true
 		}
 	}
@@ -409,8 +409,7 @@ func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 			}
 			// findIndexCol.
 			found := slices.ContainsFunc(dterms, func(t orderTerm) bool {
-				x := skipCollate(t.e)
-				return x.Op == parse.OpColumn && x.ColIdx == col && parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])
+				return isColumn(skipCollate(t.e), p.c.cur, col) && parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])
 			})
 			if !found || !p.notNull(ix, j) {
 				redundant = false
@@ -565,7 +564,7 @@ func cheaperProperSubset(x, y *wloop) bool {
 func (p *planner) sortIdx(i int, ix *schema.Index) int {
 	for _, t := range p.orderBy {
 		x := skipCollate(t.e)
-		if x.Op == parse.OpColumn && (x.ColIdx < 0 || ix != nil && slices.Contains(ix.Cols, x.ColIdx)) {
+		if x.Op == parse.OpColumn && x.Cursor == p.c.cur && (x.ColIdx < 0 || ix != nil && slices.Contains(ix.Cols, x.ColIdx)) {
 			return i + 1
 		}
 	}
@@ -613,19 +612,15 @@ func rowEst(ix *schema.Index) []int {
 	return est
 }
 
-// eachColumn calls f for each column of the table in e, the rowid aside.
-func eachColumn(e *parse.Expr, f func(col int)) {
-	if e == nil {
-		return
-	}
-	if e.Op == parse.OpColumn && e.ColIdx >= 0 && e.ColIdx < outerCol {
-		f(e.ColIdx)
-	}
-	eachColumn(e.Left, f)
-	eachColumn(e.Right, f)
-	for _, x := range e.List {
-		eachColumn(x, f)
-	}
+// eachColumn calls f for each column in e of the table of cursor cur, the rowid
+// aside, those in the subqueries of e too if nested is set.
+func eachColumn(e *parse.Expr, cur int, nested bool, f func(col int)) {
+	eachNode(e, nested, func(e *parse.Expr) bool {
+		if e.Op == parse.OpColumn && e.Cursor == cur && e.ColIdx >= 0 {
+			f(e.ColIdx)
+		}
+		return true
+	})
 }
 
 // covers reports whether ix has every column the statement reads
@@ -652,7 +647,7 @@ func (p *planner) covers(ix *schema.Index, shortCut bool) bool {
 	}
 	covered := true
 	p.query.eachExpr(func(e *parse.Expr) {
-		eachColumn(e, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
+		eachColumn(e, p.c.cur, true, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
 	})
 	return covered
 }
@@ -695,6 +690,9 @@ func (p *planner) addBtree(wc *whereClause) {
 // for a query that runs more than once, but it takes a place in the list of
 // loops that a later one may take over.
 func (p *planner) addAutoIndexes(wc *whereClause) {
+	if p.c.query != nil && p.c.query.subCorrelated {
+		return
+	}
 	t := p.c.tab
 	rLogSize := estLog(p.rows)
 	setup := 28
@@ -704,8 +702,8 @@ func (p *planner) addAutoIndexes(wc *whereClause) {
 	for i := range wc.terms {
 		// termCanDriveIndex and columnIsGoodIndexCandidate.
 		wt := &wc.terms[i]
-		col, op := woOf(wt)
-		if op&(woEq|woIs) == 0 || col < 0 || col >= outerCol || !p.c.indexAffinityOK(wt.e, colAffinity(t.Columns[col].Affinity)) ||
+		col, op := p.c.woOf(wt)
+		if op&(woEq|woIs) == 0 || col < 0 || !wt.ownCol(p.c.cur) || !p.c.indexAffinityOK(wt.e, colAffinity(t.Columns[col].Affinity)) ||
 			slices.ContainsFunc(p.indexes, func(ix *schema.Index) bool { return ix.Cols[0] == col }) {
 			continue
 		}
@@ -722,12 +720,12 @@ func (p *planner) lookups(ix *schema.Index) int {
 	for i := range p.w.terms {
 		t := &p.w.terms[i]
 		covered := true // sqlite3ExprCoveredByIndex
-		eachColumn(t.e, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
+		eachColumn(t.e, p.c.cur, false, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
 		if !covered {
 			break
 		}
 		n--
-		if _, op := woOf(t); op&(woEq|woIs) != 0 {
+		if _, op := p.c.woOf(t); op&(woEq|woIs) != 0 {
 			n -= 19
 		}
 	}
@@ -749,19 +747,19 @@ const (
 // woOf is the column on the left of a term and its WO_* class, 0 when a loop
 // cannot use it: not a comparison of the column (or only WO_EQUIV), or a
 // right side that reads the table (prereqRight).
-func woOf(t *term) (int, int) {
+func (c *compiler) woOf(t *term) (int, int) {
 	e := t.e
 	if !t.leftCol || !t.single {
 		return 0, 0
 	}
 	col := comparedColumn(e.Left, e.Op).ColIdx
 	if e.Op == parse.OpIn {
-		if listUsesTable(e.List) {
+		if c.listUsesTable(e.List) {
 			return col, 0
 		}
 		return col, woIn
 	}
-	if usesTable(e.Right) {
+	if c.usesTable(e.Right) {
 		return col, 0
 	}
 	switch e.Op {
@@ -833,27 +831,27 @@ func (c *compiler) indexAffinityOK(e *parse.Expr, aff byte) bool {
 // column already in the list), up to ten columns. fits, if any, is to accept
 // a term other than an IS NULL.
 func (w *whereClause) scan(col, mask int, fits func(e *parse.Expr) bool) []scanHit {
-	equiv := []int{col}
+	equiv := []tabCol{{w.c.cur, col}}
 	var hits []scanHit
 	for k := 0; k < len(equiv); k++ {
 		for x := w; x != nil; x = x.outer {
 			for i := range x.terms {
 				t := &x.terms[i]
-				if !t.leftCol || comparedColumn(t.e.Left, t.e.Op).ColIdx != equiv[k] {
+				if !t.leftCol || !isColumn(comparedColumn(t.e.Left, t.e.Op), equiv[k].cur, equiv[k].col) {
 					continue
 				}
 				if t.equiv && len(equiv) < 11 {
-					if r := skipCollate(t.e.Right); r.Op == parse.OpColumn && r.Fixed == nil && !slices.Contains(equiv, r.ColIdx) {
-						equiv = append(equiv, r.ColIdx)
+					if r := skipCollate(t.e.Right); r.Op == parse.OpColumn && r.Fixed == nil && !slices.Contains(equiv, tabCol{r.Cursor, r.ColIdx}) {
+						equiv = append(equiv, tabCol{r.Cursor, r.ColIdx})
 					}
 				}
-				_, op := woOf(t)
+				_, op := w.c.woOf(t)
 				if op&mask == 0 || fits != nil && op != woNull && !fits(t.e) {
 					continue
 				}
 				// An = or IS whose right side is the column itself, even one
 				// constant propagation fixed (rowid = rowid AND rowid = 1).
-				if op&(woEq|woIs) != 0 && t.e.Right.Op == parse.OpColumn && t.e.Right.ColIdx == col {
+				if op&(woEq|woIs) != 0 && isColumn(t.e.Right, w.c.cur, col) {
 					continue
 				}
 				hits = append(hits, scanHit{x, i, op, k > 0})
@@ -980,7 +978,7 @@ func (p *planner) rangeVectorLen(ix *schema.Index, nEq int, e *parse.Expr) int {
 		}
 		col, d, coll := column(nEq + i)
 		l, r := e.Left.List[i], e.Right.List[i]
-		if l.Op != parse.OpColumn || l.ColIdx != col || d != desc || compareAffinity(r, affinity(l)) != affinity(l) {
+		if !isColumn(l, p.c.cur, col) || d != desc || compareAffinity(r, affinity(l)) != affinity(l) {
 			return i
 		}
 		// A comparison of the rowid has no collation unless r has one.
@@ -1113,7 +1111,7 @@ func (p *planner) addOr(wc *whereClause) {
 			switch {
 			case ot.andWc != nil:
 				sub = ot.andWc
-			case ot.ownCol():
+			case ot.ownCol(wc.c.cur):
 				sub = &whereClause{c: wc.c, terms: t.orWc.terms[k : k+1 : k+1], outer: wc}
 			default:
 				continue
@@ -1229,7 +1227,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, b
 	// The terms a WHERE equality fixes.
 	for i, t := range terms {
 		x := skipCollate(t.e)
-		if x.Op != parse.OpColumn {
+		if x.Op != parse.OpColumn || x.Cursor != p.c.cur {
 			continue
 		}
 		wt := w.eqTerm(x.ColIdx, mode&minMaxMode != 0)
@@ -1257,7 +1255,7 @@ func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, b
 	if orderDistinct {
 		// The terms that read only the table or nothing.
 		for j, u := range terms {
-			if !sat[j] && (usesTable(u.e) && !u.agg || exprConst(u.e, false)) {
+			if !sat[j] && (p.c.usesTable(u.e) && !u.agg || exprConst(u.e, false)) {
 				sat[j] = true
 			}
 		}
@@ -1298,7 +1296,7 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 	for j := 0; j <= nKey; j++ {
 		once := true // bOnce: look for a term
 		if j < l.nEq {
-			switch _, op := woOf(l.terms[j].t); {
+			switch _, op := p.c.woOf(l.terms[j].t); {
 			case op&(woNull|woIs) != 0:
 				// The index may have several such rows.
 				orderDistinct = false
@@ -1325,7 +1323,7 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 			if sat[i] || !once {
 				continue
 			}
-			if x := skipCollate(t.e); x.Op == parse.OpColumn && x.ColIdx == col &&
+			if isColumn(skipCollate(t.e), p.c.cur, col) &&
 				(col < 0 || parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])) {
 				match = i
 				break

@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
@@ -278,7 +279,7 @@ func nnColl(k collation) string {
 // With withIN (WO_IN too), col IN (list) counts as IS NULL does: the first
 // of either is found.
 func (w *whereClause) eqTerm(col int, withIN bool) *term {
-	equiv := []int{col}
+	equiv := []tabCol{{w.c.cur, col}}
 	var other *term
 	for k := 0; k < len(equiv); k++ {
 		for i := range w.terms {
@@ -288,38 +289,34 @@ func (w *whereClause) eqTerm(col int, withIN bool) *term {
 				continue
 			}
 			left := skipCollate(e.Left)
-			if left.Op != parse.OpColumn || left.ColIdx != equiv[k] {
+			if !isColumn(left, equiv[k].cur, equiv[k].col) {
 				continue
 			}
 			if w.isEquivalence(i) {
 				right := skipCollate(e.Right)
-				seen := false
-				for _, x := range equiv {
-					seen = seen || x == right.ColIdx
-				}
-				if !seen && len(equiv) < 11 {
-					equiv = append(equiv, right.ColIdx)
+				if x := (tabCol{right.Cursor, right.ColIdx}); len(equiv) < 11 && !slices.Contains(equiv, x) {
+					equiv = append(equiv, x)
 				}
 			}
 			switch e.Op {
 			case parse.OpEq, parse.OpIs, parse.OpIsNull:
 			case parse.OpIn:
-				if withIN && other == nil && !listUsesTable(e.List) {
+				if withIN && other == nil && !w.c.listUsesTable(e.List) {
 					other = t
 				}
 				continue
 			default:
 				continue
 			}
-			if e.Op != parse.OpIsNull && usesTable(e.Left) && usesTable(e.Right) {
+			if e.Op != parse.OpIsNull && w.c.usesTable(e.Left) && w.c.usesTable(e.Right) {
 				continue // eOperator holds only WO_EQUIV
 			}
 			if e.Op != parse.OpIsNull {
-				if r := skipCollate(e.Right); r.Op == parse.OpColumn && r.ColIdx == col {
+				if r := skipCollate(e.Right); isColumn(r, w.c.cur, col) {
 					continue
 				}
 			}
-			if usesTable(e.Right) {
+			if w.c.usesTable(e.Right) {
 				continue
 			}
 			if e.Op != parse.OpIsNull {
@@ -332,6 +329,9 @@ func (w *whereClause) eqTerm(col int, withIN bool) *term {
 	}
 	return other
 }
+
+// tabCol is a column (-1 for the rowid) of the table of a cursor.
+type tabCol struct{ cur, col int }
 
 // isEquivalence reports WO_EQUIV on term i.
 func (w *whereClause) isEquivalence(i int) bool {

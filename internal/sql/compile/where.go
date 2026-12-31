@@ -23,13 +23,15 @@ type term struct {
 	coded   bool // TERM_CODED
 	slice   bool // TERM_SLICE: from an = or IS of two row values
 	usesTab bool // prereqAll != 0
+	// varSelect is TERM_VARSELECT: e has a correlated subquery.
+	varSelect bool
 	// equiv is WO_EQUIV: an = or IS between two columns that
 	// termIsEquivalence accepts, on the term and on its commuted copy.
 	equiv bool
 
 	// What exprAnalyze records for exprAnalyzeOrTerm, with the table being
 	// the only cursor:
-	leftCol bool // leftCursor is the table
+	leftCol bool // leftCursor is set: the left side is a column, of any table
 	allowed bool // allowedOp(op) held when the term was analyzed
 	single  bool // eOperator is one of WO_SINGLE
 	eq      bool // eOperator is WO_EQ
@@ -72,9 +74,10 @@ func (w *whereClause) woAll(i int) bool {
 	return t.single || t.orWc != nil || (t.leftCol && t.equiv)
 }
 
-// ownCol reports whether the column on the left of t is one of the table's.
-func (t *term) ownCol() bool {
-	return t.leftCol && comparedColumn(t.e.Left, t.e.Op).ColIdx < outerCol
+// ownCol reports whether the column on the left of t is one of the table of
+// cursor cur (leftCursor).
+func (t *term) ownCol(cur int) bool {
+	return t.leftCol && comparedColumn(t.e.Left, t.e.Op).Cursor == cur
 }
 
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
@@ -92,7 +95,7 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 				return
 			}
 			for _, p := range consts {
-				if p.col.ColIdx == col.ColIdx {
+				if isColumn(p.col, col.Cursor, col.ColIdx) {
 					return
 				}
 			}
@@ -132,7 +135,7 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 				return false
 			}
 			for _, p := range consts {
-				if p.col == e || p.col.ColIdx != e.ColIdx {
+				if p.col == e || !isColumn(p.col, e.Cursor, e.ColIdx) {
 					continue
 				}
 				if ignoreAffBlob && affinity(p.col) <= byte(vdbe.AffBlob) {
@@ -168,6 +171,11 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 			walk(e.Right)
 			for _, x := range e.List {
 				walk(x)
+			}
+			if q, ok := e.Query.(*query); ok {
+				for ; q != nil; q = q.sub {
+					q.eachExpr(walk)
+				}
 			}
 		}
 		walk(where)
@@ -245,9 +253,9 @@ func allowedOp(op parse.Op) bool {
 
 // listUsesTable is usesTable for each expression of list
 // (sqlite3WhereExprListUsage).
-func listUsesTable(list []*parse.Expr) bool {
+func (c *compiler) listUsesTable(list []*parse.Expr) bool {
 	for _, x := range list {
-		if usesTable(x) {
+		if c.usesTable(x) {
 			return true
 		}
 	}
@@ -259,16 +267,20 @@ func (w *whereClause) analyze(i int) error {
 restart:
 	t := &w.terms[i]
 	e := t.e
-	t.usesTab = usesTable(e)
+	t.usesTab = w.c.usesTable(e)
+	t.varSelect = !eachNode(e, true, func(e *parse.Expr) bool {
+		q, ok := e.Query.(*query)
+		return !ok || !q.correlated
+	})
 	t.leftCol, t.allowed, t.single, t.eq = false, allowedOp(e.Op), false, false
 	t.equiv, t.orWc, t.indexable = false, nil, false
 	switch e.Op {
 	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull:
 		left, right := skipCollate(e.Left), skipCollate(e.Right)
-		prereqLeft := usesTable(e.Left)
+		prereqLeft := w.c.usesTable(e.Left)
 		// Both sides reading the table leaves only WO_EQUIV in opMask, which
 		// is not one of WO_SINGLE.
-		opAll := !(prereqLeft && usesTable(e.Right))
+		opAll := !(prereqLeft && w.c.usesTable(e.Right))
 		leftCol := comparedColumn(left, e.Op) != nil
 		if leftCol {
 			t.leftCol, t.single, t.eq = true, opAll, opAll && e.Op == parse.OpEq
@@ -285,10 +297,10 @@ restart:
 			}
 			w.commute(dup)
 			nt := &w.terms[n]
-			nt.usesTab = usesTable(dup)
+			nt.usesTab = w.c.usesTable(dup)
 			nt.leftCol, nt.allowed, nt.single, nt.eq = true, true, opAll, opAll && dup.Op == parse.OpEq
 			nt.equiv = equiv
-		} else if e.Op == parse.OpIsNull && !canBeNull(left, w.c.tab) {
+		} else if e.Op == parse.OpIsNull && !canBeNull(left) {
 			// Only the operator changes: a copy of the term, in a branch of
 			// an OR loop, still reads the table by its left side.
 			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Left: e.Left, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
@@ -298,7 +310,7 @@ restart:
 		if n := vectorSize(e.Left); n > 1 && n == vectorSize(e.Right) && (e.Op == parse.OpEq || e.Op == parse.OpIs) && !w.or {
 			// A term for each element takes the place of this one.
 			for k := range n {
-				x := &parse.Expr{Op: e.Op, Left: e.Left.List[k].Copy(), Right: e.Right.List[k].Copy()}
+				x := w.c.newNode(parse.Expr{Op: e.Op, Left: e.Left.List[k].Copy(), Right: e.Right.List[k].Copy()})
 				w.terms = append(w.terms, term{e: x, parent: -1, slice: true})
 				if err := w.analyze(len(w.terms) - 1); err != nil {
 					return err
@@ -310,13 +322,14 @@ restart:
 		// exprAnalyze: a column on the left makes a WO_IN term, unless the
 		// list reads the table too (opMask WO_EQUIV).
 		if skipCollate(e.Left).Op == parse.OpColumn {
-			t.leftCol, t.single = true, !(usesTable(e.Left) && listUsesTable(e.List))
+			t.leftCol, t.single = true, !(w.c.usesTable(e.Left) && w.c.listUsesTable(e.List))
 		}
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
 			// x > NULL, for a search of an index on x.
 			nt := &w.terms[w.add(&parse.Expr{Op: parse.OpGt, Left: l.Copy(), Right: &parse.Expr{Op: parse.OpNull}}, i)]
-			nt.vnull, nt.usesTab, nt.leftCol, nt.allowed, nt.single = true, true, true, true, true
+			nt.vnull, nt.leftCol, nt.allowed, nt.single = true, true, true, true
+			nt.usesTab = w.c.usesTable(l)
 		}
 	case parse.OpFunction:
 		if !w.or {
@@ -402,12 +415,13 @@ func (w *whereClause) orTerm(i int) error {
 			subterms[k] = andWc.terms
 			b := false
 			for _, at := range andWc.terms {
-				b = b || at.allowed && at.ownCol()
+				b = b || at.allowed && at.ownCol(w.c.cur)
 			}
 			indexable = b
 		case ot.copied:
 		default:
-			indexable = ot.ownCol()
+			// The commuted copy of a comparison counts for both sides.
+			indexable = ot.ownCol(w.c.cur) || ot.virtual && orWc.terms[ot.parent].ownCol(w.c.cur)
 			chngToIN = chngToIN && ot.eq && indexable
 		}
 	}
@@ -491,12 +505,12 @@ func (w *whereClause) orToIN(orWc *whereClause) *parse.Expr {
 	for _, ot := range orWc.terms {
 		// A constant that is a column of an outer query on the left leaves
 		// the comparison to its commuted copy.
-		if ot.virtual && orWc.terms[ot.parent].ownCol() || !ot.ownCol() {
+		if ot.virtual && orWc.terms[ot.parent].ownCol(w.c.cur) || !ot.ownCol(w.c.cur) {
 			continue
 		}
 		e := ot.e
 		l := skipCollate(e.Left)
-		if first != nil && skipCollate(first.Left).ColIdx != l.ColIdx {
+		if first != nil && !isColumn(skipCollate(first.Left), l.Cursor, l.ColIdx) {
 			return nil
 		}
 		if ar := affinity(e.Right); ar != 0 && ar != affinity(e.Left) {

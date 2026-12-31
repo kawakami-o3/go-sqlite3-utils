@@ -9,6 +9,7 @@ import (
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
@@ -93,15 +94,15 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 	case parse.OpColumn:
 		if e.Fixed != nil {
 			reg := c.codeTarget(e.Fixed, target)
-			if e.Aff > byte(vdbe.AffBlob) {
-				c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: reg, P2: 1, P4: string([]byte{e.Aff})})
+			if aff := affinity(e); aff > byte(vdbe.AffBlob) {
+				c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: reg, P2: 1, P4: string([]byte{aff})})
 			}
 			return reg
 		}
 		if e.Agg > 0 {
 			return c.codeAggColumn(e, target)
 		}
-		c.codeColumn(e.ColIdx, target)
+		c.codeColumnOf(e, target)
 	case parse.OpInteger:
 		c.codeInteger(e, false, target)
 	case parse.OpTrueFalse:
@@ -239,14 +240,22 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 	return target
 }
 
-// codeColumn is sqlite3ExprCodeGetColumnOfTable.
-func (c *compiler) codeColumn(i, target int) {
+// codeColumn codes column i of the table (-1 for the rowid).
+func (c *compiler) codeColumn(i, target int) { c.getColumn(c.tab, c.cur, i, target) }
+
+// codeColumnOf codes the OpColumn e, of the table or of one of an outer query.
+func (c *compiler) codeColumnOf(e *parse.Expr, target int) {
+	c.getColumn(e.Tab.(*schema.Table), e.Cursor, e.ColIdx, target)
+}
+
+// getColumn is sqlite3ExprCodeGetColumnOfTable.
+func (c *compiler) getColumn(tab *schema.Table, cur, i, target int) {
 	if i < 0 {
-		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: c.cur, P2: target})
+		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: target})
 		return
 	}
-	col := c.tab.Columns[i]
-	op := vdbe.Op{Opcode: vdbe.OpColumn, P1: c.cur, P2: i, P3: target, Comment: col.Name}
+	col := tab.Columns[i]
+	op := vdbe.Op{Opcode: vdbe.OpColumn, P1: cur, P2: i, P3: target, Comment: col.Name}
 	if col.HasDefault {
 		// sqlite3 puts the default value in P4, for rows that predate the
 		// column. Evaluating defaults is not implemented yet, so such rows
@@ -390,13 +399,13 @@ func rightFirst(e *parse.Expr) bool {
 func (c *compiler) codeOperands(e *parse.Expr, nulls bool) (r1, r2, skip int) {
 	skip = -1
 	nulls = nulls && e.Has(parse.FlagSubquery)
-	if nulls && rightFirst(e) && canBeNull(e.Right, c.tab) {
+	if nulls && rightFirst(e) && canBeNull(e.Right) {
 		r2 = c.codeTemp(e.Right)
 		skip = c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: r2})
 		return c.codeTemp(e.Left), r2, skip
 	}
 	r1 = c.codeTemp(e.Left)
-	if nulls && e.Right.Has(parse.FlagSubquery) && canBeNull(e.Left, c.tab) {
+	if nulls && e.Right.Has(parse.FlagSubquery) && canBeNull(e.Left) {
 		skip = c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: r1})
 	}
 	return r1, c.codeTemp(e.Right), skip

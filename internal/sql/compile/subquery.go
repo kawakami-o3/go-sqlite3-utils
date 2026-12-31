@@ -10,8 +10,8 @@ import (
 )
 
 // A subquery in an expression, (SELECT ...) or EXISTS (SELECT ...), is a
-// subroutine that leaves its value in a register. As it reads nothing of the
-// query around it, it runs once.
+// subroutine that leaves its value in a register. It runs once, unless it is
+// correlated: it reads the query around it.
 
 // subRtn is the subroutine of a subquery: its return register, its first
 // address (after OP_BeginSubrtn), and the first register of its value, in the
@@ -35,7 +35,10 @@ func (c *compiler) codeSubquery(e *parse.Expr) int {
 	s := &subRtn{c: c, regReturn: c.newReg()}
 	s.iAddr = c.emit(vdbe.Op{Opcode: vdbe.OpBeginSubrtn, P2: s.regReturn}) + 1
 	e.Subrtn = s
-	once := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+	once := -1
+	if !q.correlated {
+		once = c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+	}
 
 	d := &selDest{kind: destExists, parm: c.nMem + 1}
 	if e.Op == parse.OpExists {
@@ -67,7 +70,9 @@ func (c *compiler) codeSubquery(e *parse.Expr) int {
 		return 0
 	}
 	s.reg = d.parm
-	c.jumpHere(once)
+	if once >= 0 {
+		c.jumpHere(once)
+	}
 	// The functions whose result has a subtype, which OP_ClrSubtype would
 	// remove here, are not run by this package.
 	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: s.regReturn, P2: s.iAddr, P3: 1})
@@ -100,6 +105,21 @@ func (c *compiler) refuseExistsJoin(where *parse.Expr) {
 			c.unsupported = errors.New("unsupported: EXISTS as a term of WHERE")
 		}
 	}
+}
+
+// refuseOuterAgg refuses q, which has aggregates, if a subquery
+// outside of its WHERE reads it.
+func (c *compiler) refuseOuterAgg(q *query) {
+	where := q.where
+	q.where = nil
+	q.eachExpr(func(e *parse.Expr) {
+		e.EachSubquery(func(e *parse.Expr) {
+			if readsCursor(e, q.cur) {
+				c.unsupported = errOuterAgg
+			}
+		})
+	})
+	q.where = where
 }
 
 // CopyQuery implements parse.Query.

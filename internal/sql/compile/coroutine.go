@@ -21,51 +21,40 @@ import (
 // its first instruction, the first register of a row, and the estimated rows.
 type coroutine struct{ yield, start, base, nRow int }
 
-// outerCol is added to the ColIdx of a column of an outer query. Such a column
-// comes in a term pushed down, with a constant for its value (Fixed).
-const outerCol = 1 << 16
-
-// setColumnTypes is sqlite3SubqueryColumnTypes: the columns of q.tab have the
-// affinities and collations of the results of q.sub. The error of an unknown
-// collation is for lookupTypes to make, after all names are resolved.
-func (c *compiler) setColumnTypes(q *query) {
-	for i := range min(len(q.tab.Columns), len(q.sub.cols)) {
-		e, col := q.sub.cols[i].Expr, &q.tab.Columns[i]
-		col.Affinity = schema.NoAffinity
+// setColumnTypes is sqlite3SubqueryColumnTypes: the columns of tab get the
+// affinities and collations of cols, the results of its SELECT.
+func (c *compiler) setColumnTypes(tab *schema.Table, cols []parse.ResultColumn) {
+	for i := range min(len(tab.Columns), len(cols)) {
+		col, aff := &tab.Columns[i], affinity(cols[i].Expr)
 		for _, a := range []schema.Affinity{schema.Blob, schema.Text, schema.Numeric, schema.Integer, schema.Real} {
-			if affinity(e) == colAffinity(a) {
+			if aff == colAffinity(a) {
 				col.Affinity = a
 			}
 		}
-		col.Collate = c.collSeq(e).name
-	}
-	for _, rc := range q.cols {
-		if rc.Expr.Op == parse.OpColumn {
-			c.bindColumn(rc.Expr, rc.Expr.ColIdx) // made from *
-		}
+		col.Collate = c.collSeq(cols[i].Expr).name
 	}
 }
 
-// lookupTypes is sqlite3SelectAddTypeInfo, for its errors: those of
-// sqlite3SubqueryColumnTypes for the FROM subqueries of q and of the queries
-// in it, the innermost first.
-func (c *compiler) lookupTypes(q *query) {
+// addTypes is sqlite3SelectAddTypeInfo: it sets the column types of the FROM
+// subqueries of q and of the queries in it, the innermost first. Those of a
+// view are known before.
+func (c *compiler) addTypes(q *query) {
 	q.sel.EachExpr(func(e *parse.Expr) {
-		e.EachSubquery(func(e *parse.Expr) { c.lookupTypes(e.Query.(*query)) })
+		e.EachSubquery(func(e *parse.Expr) { c.addTypes(e.Query.(*query)) })
 	})
 	if q.sub == nil {
 		return
 	}
-	c.lookupTypes(q.sub)
-	for _, rc := range q.sub.cols {
-		c.collSeq(rc.Expr)
+	c.addTypes(q.sub)
+	if q.tab.Name == "" {
+		c.setColumnTypes(q.tab, q.sub.cols)
 	}
 }
 
 // codeSub codes q.sub as a co-routine (tag-select-0400). An error in it is
 // left in c.err: sqlite3 goes on with q, where another may replace it.
 func (c *compiler) codeSub(q *query) error {
-	c.pushDown(q.sub, q.where)
+	c.pushDown(q, q.where)
 	q.disableUnused()
 	co := &coroutine{yield: c.newReg(), start: c.addr() + 1}
 	c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: co.yield, P3: co.start})
@@ -85,19 +74,20 @@ func (c *compiler) codeSub(q *query) error {
 	return nil
 }
 
-// pushDown is pushDownWhereTerms: the terms of where, the WHERE of the query
-// around sub, are tested in sub too.
-func (c *compiler) pushDown(sub *query, where *parse.Expr) {
+// pushDown is pushDownWhereTerms: the terms of where, the WHERE of q, are
+// tested in q.sub too.
+func (c *compiler) pushDown(q *query, where *parse.Expr) {
+	sub := q.sub
 	if where == nil || sub.limit != nil {
 		return
 	}
 	for ; where.Op == parse.OpAnd; where = where.Left {
-		c.pushDown(sub, where.Right)
+		c.pushDown(q, where.Right)
 	}
-	if !tableConst(where) {
+	if !tableConst(where, q.cur) {
 		return
 	}
-	e := c.subst(where.Copy(), sub.cols)
+	e := c.subst(where.Copy(), q.cur, sub.cols)
 	if sub.isAgg {
 		sub.having = c.and(sub.having, e)
 	} else {
@@ -105,20 +95,28 @@ func (c *compiler) pushDown(sub *query, where *parse.Expr) {
 	}
 }
 
-// tableConst is sqlite3ExprIsTableConstant for the only table: e calls no
-// function whose value may change. A subquery that reads no outer table is
-// constant (exprSelectWalkTableConstant).
-func tableConst(e *parse.Expr) bool {
-	return e == nil || (e.Op != parse.OpFunction || function.Constant(e.Text, len(e.List))) &&
-		tableConst(e.Left) && tableConst(e.Right) &&
-		!slices.ContainsFunc(e.List, func(x *parse.Expr) bool { return !tableConst(x) })
+// tableConst is sqlite3ExprIsTableConstant: e reads no table but that of cursor
+// cur, and calls no function whose value may change. A subquery that reads no
+// outer table is constant (exprSelectWalkTableConstant).
+func tableConst(e *parse.Expr, cur int) bool {
+	return eachNode(e, false, func(e *parse.Expr) bool {
+		switch e.Op {
+		case parse.OpColumn:
+			return e.Fixed != nil || e.Cursor == cur
+		case parse.OpFunction:
+			return function.Constant(e.Text, len(e.List))
+		case parse.OpSelect, parse.OpExists:
+			return !e.Query.(*query).correlated
+		}
+		return true
+	})
 }
 
 // disableUnused is disableUnusedSubqueryResultColumns: the results of q.sub
 // that q does not read become NULL. Their operands stay, for colsRead.
 func (q *query) disableUnused() {
 	sub := q.sub
-	if sub.distinct || sub.isAgg {
+	if q.subCorrelated || sub.distinct || sub.isAgg {
 		return
 	}
 	bit := func(col int) int { return min(col, bms-1) } // of colUsed
@@ -151,7 +149,7 @@ func (p *planner) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) {
 		}
 		// A co-routine cannot run backwards.
 		t := terms[i]
-		if t.e.Op != parse.OpColumn || t.e.ColIdx != s.col-1 || mode&groupByMode == 0 && t.flags != s.flags {
+		if !isColumn(t.e, p.c.cur, s.col-1) || mode&groupByMode == 0 && t.flags != s.flags {
 			return
 		}
 		sat[i] = true
