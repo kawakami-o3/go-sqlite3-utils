@@ -491,8 +491,15 @@ func (c *Cursor) Last() error {
 	}
 }
 
-// Count returns the number of rows (sqlite3BtreeCount): it reads every page
-// of the tree but the overflow pages, and leaves the cursor at the root.
+// Clear is sqlite3BtreeClearCursor: the cursor is on no row, and keeps the
+// pages it holds until it moves.
+func (c *Cursor) Clear() {
+	c.eof, c.requireSeek, c.fault = true, false, nil
+}
+
+// Count returns the number of rows, or of entries of an index
+// (sqlite3BtreeCount): it reads every page of the tree but the overflow
+// pages, and leaves the cursor at the root.
 func (c *Cursor) Count() (int64, error) {
 	if err := c.toRoot(); err != nil {
 		return 0, err
@@ -500,8 +507,10 @@ func (c *Cursor) Count() (int64, error) {
 	var n int64
 	for {
 		top := &c.stack[len(c.stack)-1]
-		if top.leaf {
+		if top.leaf || c.index {
 			n += int64(top.nCells)
+		}
+		if top.leaf {
 			for {
 				if len(c.stack) == 1 {
 					return n, c.toRoot()

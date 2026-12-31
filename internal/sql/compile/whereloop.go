@@ -50,6 +50,8 @@ type whereLoop struct {
 	earlyOut bool
 	// deferred is WhereInfo.bDeferredSeek.
 	deferred bool
+	// orSub is whereFlags.orSub.
+	orSub bool
 	// The two passes of a LIKE range (iLikeRepCntr and addrLikeRep): the
 	// counter's register, its value on the pass over the BLOBs, and the
 	// address the second pass starts from.
@@ -82,6 +84,8 @@ type whereFlags struct {
 	// orSub is WHERE_OR_SUBCLAUSE: one branch of an OR loop, with the
 	// table open.
 	orSub bool
+	// covCur is the cursor (iAuxArg) for the index of a branch.
+	covCur int
 }
 
 // whereBegin codes the WHERE loop over c.tab (if any) after the terms of w
@@ -97,7 +101,7 @@ type whereFlags struct {
 // the coding of its body.
 func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColRead, nColWrite int) *whereLoop {
 	const cur = 0
-	l := &whereLoop{cur: cur, atIx: -1}
+	l := &whereLoop{cur: cur, atIx: -1, orSub: f.orSub}
 	desire := f.desire
 	brk, cont := c.newLabel(), c.newLabel()
 	l.brk, l.cont, l.stop = brk, cont, c.newLabel()
@@ -117,6 +121,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 	}
 
 	loopOp, loopStart := vdbe.Opcode(0), 0
+	var orIx *schema.Index
 	if c.tab != nil {
 		lp := pl.loop
 		// An OR loop is one pass only when it may visit a row twice.
@@ -126,7 +131,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 		case desire == onePassMulti && (lp.kind != loopOr || f.dupOK):
 			l.onePass = onePassMulti
 		}
-		covering := lp.flags&flagCovering != 0 && l.onePass == onePassOff
+		covering := lp.flags&flagCovering != 0 && l.onePass == onePassOff && !f.orSub
 		switch {
 		case f.orSub || covering:
 		case l.onePass != onePassOff:
@@ -135,7 +140,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColRead, Comment: c.tab.Name})
 		}
 		if lp.kind == loopIndex {
-			c.openLoopIndex(l, pl)
+			c.openLoopIndex(l, pl, f.covCur)
 		}
 		l.body = c.addr()
 		switch lp.kind {
@@ -147,7 +152,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 		case loopIndex:
 			c.indexLoop(w, l, pl, covering)
 		case loopOr:
-			c.orLoop(w, lp.eq.i, f.dupOK, brk, l)
+			orIx = c.orLoop(w, lp.eq.i, f.dupOK, brk, l)
 		default:
 			// A rowid range (wherecode.c Case 3) or a full scan (Case 6);
 			// backwards, the bounds swap.
@@ -231,6 +236,9 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 		}
 	}
 	l.bodyEnd = c.addr()
+	if orIx != nil {
+		l.ix = orIx // for whereEnd
+	}
 	if loopOp != 0 {
 		l.loopOp, l.loopP1, l.loopStart, l.loopP5 = loopOp, cur, loopStart, 1
 	}
@@ -243,10 +251,15 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 // a subroutine. Unless dupOK, a RowSet keeps a row found by an earlier
 // branch from being visited again. The loop ends with the Return that
 // whereEnd codes.
-func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLoop) {
+//
+// The branches on an index share a cursor. If they all are on the same index,
+// orLoop returns it (pCoveringIdx): the body can read its columns from there.
+func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLoop) *schema.Index {
 	const cur = 0
 	orWc := w.terms[i].orWc
-	c.nTab++ // iCovCur: the covering index an index loop could share
+	var cov *schema.Index
+	covCur := c.nTab // iCovCur
+	c.nTab++
 	regReturn := c.newReg()
 	regRowset, regRowid := 0, 0
 	if !dupOK {
@@ -288,12 +301,13 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 		sub.split(e)
 		if err := sub.analyzeAll(); err != nil {
 			c.fail(err)
-			return
+			return nil
 		}
 		if c.err != nil {
 			continue // the next branch is still analyzed
 		}
-		sl := c.whereBegin(sub, c.plan(sub, planReq{orSub: true}), whereFlags{orSub: true}, 0, 0)
+		pl := c.plan(sub, planReq{orSub: true})
+		sl := c.whereBegin(sub, pl, whereFlags{orSub: true, covCur: covCur}, 0, 0)
 		if sl == nil {
 			continue
 		}
@@ -310,6 +324,12 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 		if jmp1 >= 0 {
 			c.jumpHere(jmp1)
 		}
+		if ix := pl.loop.ix; k == 0 || ix == cov {
+			cov = ix // nil for a branch on the rowid
+		} else {
+			cov = nil
+		}
+		l.deferred = l.deferred || sl.deferred
 		c.whereEnd(sl)
 	}
 	c.ops[iRetInit].P1 = c.addr()
@@ -317,6 +337,8 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 	c.resolveLabel(iLoopBody)
 	l.loopOp, l.loopP1, l.loopStart = vdbe.OpReturn, regReturn, c.addr()
 	w.disable(i)
+	l.idxCur = covCur
+	return cov
 }
 
 // moveOps is aMoveOp of wherecode.c: the seek for the first row of a
@@ -327,13 +349,16 @@ var moveOps = map[parse.Op]vdbe.Opcode{
 }
 
 // openLoopIndex opens the index of the loop pl: for writing in a one-pass
-// loop, on the cursor the statement writes the index with.
-func (c *compiler) openLoopIndex(l *whereLoop, pl *wherePlan) {
+// loop, on the cursor the statement writes the index with; in a branch of an
+// OR, on the cursor covCur, which may be open.
+func (c *compiler) openLoopIndex(l *whereLoop, pl *wherePlan, covCur int) {
 	l.ix = pl.loop.ix
 	op := vdbe.Op{Opcode: vdbe.OpOpenRead, P2: int(l.ix.Root), P4: c.indexKeyInfo(l.ix)}
 	if l.onePass != onePassOff {
 		l.atIx = slices.Index(c.tab.Indexes, l.ix)
 		op.Opcode, op.P1 = vdbe.OpOpenWrite, l.cur+1+l.atIx
+	} else if l.orSub {
+		op.Opcode, op.P1 = vdbe.OpReopenIdx, covCur
 	} else {
 		op.P1 = c.nTab
 		c.nTab++
@@ -643,7 +668,17 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	}
 	if !covering {
 		l.deferred = true
-		c.emit(vdbe.Op{Opcode: vdbe.OpDeferredSeek, P1: cur, P3: l.cur})
+		seek := vdbe.Op{Opcode: vdbe.OpDeferredSeek, P1: cur, P3: l.cur}
+		if l.orSub && !c.writes {
+			// The body serves all branches: only at run time is it known
+			// which index has its columns.
+			inIndex := make([]int, len(c.tab.Columns))
+			for i, col := range ix.Cols {
+				inIndex[col] = i + 1
+			}
+			seek.P4 = inIndex
+		}
+		c.emit(seek)
 	}
 
 	// whereLoopIsOneRow: each combination of IN values has one entry at most.

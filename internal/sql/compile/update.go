@@ -32,7 +32,7 @@ const cmpNotNull = 0x90
 // a column that is set, or all when the rowid is.
 func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(u)
-	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed(), writes: true}
 	prog, err := c.updateStmt(u, sch)
 	return c.settle(coll, sole, prog, err)
 }

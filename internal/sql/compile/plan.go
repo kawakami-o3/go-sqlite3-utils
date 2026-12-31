@@ -222,59 +222,20 @@ type planner struct {
 	query    *query          // pSelect, or nil
 }
 
-// plan is the planning part of sqlite3WhereBegin for w over c.tab. When it
-// takes an index in a way that is not coded yet, the statement is refused, and
-// the plan is the one without indexes, for the errors that coding goes on to
-// find.
+// plan is the planning part of sqlite3WhereBegin for w over c.tab.
 //
 // With statistics no index is considered: checkIndexes and writeIndexes
 // have refused the statement if one could be.
 func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 	if c.tab != nil && !c.analyzed && c.lateRefusal == nil {
 		pl := c.planWith(w, r, c.tab.Indexes)
-		if l := pl.loop; l.kind != loopIndex || !r.orSub {
-			// A min() may start among the NULLs (WHERE_ORDERBY_MIN).
-			isMin := r.mode == minMaxMode && r.orderBy[0].flags&vdbe.OrderDesc == 0
-			pl.seekEq = l.constraint() && l.flags&(flagBtm|flagTop) == 0 && !l.bigNull && !isMin && pl.distinct != distinctOrdered
-			return pl
-		}
-		c.refuseAfterErrors(fmt.Errorf("unsupported: %s", c.explainLoop(pl.loop)))
+		// A min() may start among the NULLs (WHERE_ORDERBY_MIN).
+		isMin := r.mode == minMaxMode && r.orderBy[0].flags&vdbe.OrderDesc == 0
+		l := pl.loop
+		pl.seekEq = l.constraint() && l.flags&(flagBtm|flagTop) == 0 && !l.bigNull && !isMin && pl.distinct != distinctOrdered
+		return pl
 	}
 	return c.planWith(w, r, nil)
-}
-
-// explainLoop is what EXPLAIN QUERY PLAN prints for a loop on an index
-// (sqlite3WhereAddExplainText).
-func (c *compiler) explainLoop(l *wloop) string {
-	verb := "SCAN"
-	if l.nEq > 0 || l.flags&(flagBtm|flagTop) != 0 {
-		verb = "SEARCH"
-	}
-	covering := ""
-	if l.flags&flagCovering != 0 {
-		covering = "COVERING "
-	}
-	column := func(j int) string {
-		if j == len(l.ix.Cols) {
-			return "rowid"
-		}
-		return c.tab.Columns[l.ix.Cols[j]].Name
-	}
-	var terms []string
-	for j := range l.nEq {
-		terms = append(terms, column(j)+"=?")
-	}
-	if l.flags&flagBtm != 0 {
-		terms = append(terms, column(l.nEq)+">?")
-	}
-	if l.flags&flagTop != 0 {
-		terms = append(terms, column(l.nEq)+"<?")
-	}
-	text := fmt.Sprintf("%s %s USING %sINDEX %s", verb, c.tabName, covering, l.ix.Name)
-	if terms != nil {
-		text += " (" + strings.Join(terms, " AND ") + ")"
-	}
-	return text
 }
 
 // planWith is plan with the given indexes.

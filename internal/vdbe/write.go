@@ -87,9 +87,9 @@ func (vm *VM) openCursor(op *Op) error {
 	vm.setCursor(op.P1, nil)
 	if ki, ok := op.P4.(*KeyInfo); ok {
 		vm.cursors[op.P1] = &cursor{bt: btree.OpenIndex(vm.pager, uint32(root), vm.db.Peers, entryCompare(ki)),
-			ki: ki, seekEq: op.P5&FlagSeekEq != 0}
+			root: root, ki: ki, seekEq: op.P5&FlagSeekEq != 0}
 	} else {
-		vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.db.Peers)}
+		vm.cursors[op.P1] = &cursor{bt: btree.OpenTable(vm.pager, uint32(root), vm.db.Peers), root: root}
 	}
 	if op.Opcode == OpOpenWrite {
 		// minWriteFileFormat: the schema format as the cursor opens.

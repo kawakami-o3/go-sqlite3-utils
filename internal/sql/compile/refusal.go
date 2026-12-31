@@ -9,8 +9,9 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
-// A statement on a table with indexes is refused, as sqlite3 may plan it
-// with an index, which this package cannot. The refusal is recorded
+// A statement on a table with an index on expressions or a partial one, or
+// with indexes and statistics, is refused, as sqlite3 may plan it with an
+// index in a way this package cannot. The refusal is recorded
 // (refuseAfterErrors) and coding goes on as for a table without indexes,
 // so that an error sqlite3 reports can be returned instead (settle).
 //

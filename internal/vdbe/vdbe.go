@@ -139,6 +139,7 @@ const (
 	OpIfNoHope
 	OpSequenceTest
 	OpResetSorter
+	OpReopenIdx
 )
 
 var opNames = [...]string{
@@ -264,6 +265,7 @@ var opNames = [...]string{
 	OpIfNoHope:      "IfNoHope",
 	OpSequenceTest:  "SequenceTest",
 	OpResetSorter:   "ResetSorter",
+	OpReopenIdx:     "ReopenIdx",
 }
 
 func (o Opcode) String() string {
@@ -333,6 +335,7 @@ func MayAbort(ops []Op) bool {
 // cursor is an open B-tree cursor with the decoded record of its row cached.
 type cursor struct {
 	bt     *btree.Cursor
+	root   int        // the root page of bt
 	ki     *KeyInfo   // set with bt for an index
 	eph    *ephemeral // set for OP_OpenEphemeral of a rowid table, in place of bt
 	index  *index     // set for OP_OpenEphemeral of an index
@@ -355,8 +358,12 @@ type cursor struct {
 	seekResult int
 	// deferred is VdbeCursor.deferredMoveto: the cursor of a table is to
 	// seek the row target when a column of it is read (OP_DeferredSeek).
+	// While it has not, a column i with altMap[i] > 0 is read from the field
+	// altMap[i]-1 of the index of alt (aAltMap and pAltCursor).
 	deferred bool
 	target   int64
+	altMap   []int
+	alt      *cursor
 	// seekEq is OPFLAG_SEEKEQ of an index, and seekHit how many of its
 	// first columns an entry is known to match (OP_SeekHit).
 	seekEq  bool
@@ -598,6 +605,15 @@ func (vm *VM) step() (bool, error) {
 			if err := vm.openCursor(op); err != nil {
 				return false, err
 			}
+		case OpReopenIdx:
+			if c := vm.cursors[op.P1]; c != nil && c.root == op.P2 {
+				c.bt.Clear()
+				c.seekEq = op.P5&FlagSeekEq != 0
+				break
+			}
+			if err := vm.openCursor(op); err != nil {
+				return false, err
+			}
 		case OpRewind, OpSort:
 			c := vm.cursors[op.P1]
 			if c.index != nil {
@@ -667,7 +683,10 @@ func (vm *VM) step() (bool, error) {
 			}
 			vm.regs[op.P2] = record.IntValue(r)
 		case OpColumn:
-			c := vm.cursors[op.P1]
+			c, col := vm.cursors[op.P1], op.P2
+			if c.deferred && col < len(c.altMap) && c.altMap[col] > 0 {
+				c, col = c.alt, c.altMap[col]-1
+			}
 			if err := c.moveto(); err != nil {
 				return false, err
 			}
@@ -683,13 +702,13 @@ func (vm *VM) step() (bool, error) {
 			// A record may have fewer fields than the table has columns
 			// (rows written before ALTER TABLE ADD COLUMN): the rest are NULL.
 			var v record.Value
-			ok := op.P2 < len(c.row)
+			ok := col < len(c.row)
 			if ok {
-				v = c.row[op.P2]
+				v = c.row[col]
 			}
 			if c.rec != nil {
 				var err error
-				if v, ok, err = c.rec.Column(op.P2); err != nil {
+				if v, ok, err = c.rec.Column(col); err != nil {
 					return false, err
 				}
 			}

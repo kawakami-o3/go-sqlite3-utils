@@ -119,11 +119,11 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 // run once, that fills the ephemeral index iTab with the list's values
 // under the left operand's affinity and collation.
 //
-// An expression coded before (EP_Subrtn: the same node, as the terms
-// pushed into each branch of an OR loop share it) calls that subroutine
-// and opens a second cursor on its index.
+// An expression coded before (EP_Subrtn), or copied from one, calls that
+// subroutine and opens a second cursor on its index: the branches of an OR
+// loop share the terms pushed into them, and an OR in a branch copies them.
 func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int) {
-	if s, ok := c.inSubrtn[e]; ok {
+	if s, ok := e.Subrtn.(*inSub); ok && s.c == c {
 		addrOnce := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
 		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: s.regReturn, P2: s.iAddr})
 		c.emit(vdbe.Op{Opcode: vdbe.OpOpenDup, P1: iTab, P2: s.iTab})
@@ -132,10 +132,7 @@ func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int) {
 	}
 	regReturn := c.newReg()
 	iAddr := c.emit(vdbe.Op{Opcode: vdbe.OpBeginSubrtn, P2: regReturn}) + 1
-	if c.inSubrtn == nil {
-		c.inSubrtn = map[*parse.Expr]inSub{}
-	}
-	c.inSubrtn[e] = inSub{regReturn: regReturn, iAddr: iAddr, iTab: iTab}
+	e.Subrtn = &inSub{c: c, regReturn: regReturn, iAddr: iAddr, iTab: iTab}
 	addrOnce := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
 	coll, err := lookupCollation(nnColl(c.collSeq(e.Left)))
 	if err != nil {
@@ -162,8 +159,12 @@ func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int) {
 }
 
 // inSub is the subroutine of an IN list: its return register, its first
-// address (after OP_BeginSubrtn), and the ephemeral index it fills.
-type inSub struct{ regReturn, iAddr, iTab int }
+// address (after OP_BeginSubrtn), and the ephemeral index it fills, in the
+// statement of c.
+type inSub struct {
+	c                      *compiler
+	regReturn, iAddr, iTab int
+}
 
 // inCollation is the collation sqlite3ExprCodeIN compares with: the left
 // operand's (sqlite3ExprCollSeq), none meaning BINARY.

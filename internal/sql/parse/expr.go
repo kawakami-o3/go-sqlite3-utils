@@ -108,6 +108,9 @@ type Expr struct {
 	// function call in the query's table of aggregates (sqlite3's pAggInfo
 	// and iAgg), or 0 outside of it.
 	Agg int
+	// Subrtn is the subroutine the compiler coded for the list of an IN
+	// (sqlite3's EP_Subrtn and y.sub), or nil. A copy keeps it.
+	Subrtn any
 	// Truth fields of OpTruth: Right is the TRUE/FALSE, Not is IS NOT.
 	Not bool
 

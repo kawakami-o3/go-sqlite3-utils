@@ -21,17 +21,15 @@ var (
 	planFrom  = flag.Int("planfrom", 0, "the first seed of TestIndexPlansRandom")
 )
 
-// indexPlan is a loop on an index in EXPLAIN QUERY PLAN, and in the refusal
-// of a statement for which this package chose it.
+// indexPlan is a loop on an index in EXPLAIN QUERY PLAN.
 var indexPlan = regexp.MustCompile(`(SEARCH|SCAN) \w+ USING (COVERING )?INDEX .*`)
 
 // planCounts are the statements comparePlans compared: those coded with and
-// without an index, and those refused for their plan and otherwise.
-type planCounts struct{ indexed, other, plans, refused int }
+// without an index.
+type planCounts struct{ indexed, other int }
 
 // comparePlans checks each statement against sqlite3: it has the same
-// opcodes, rows and errors, or it is refused for a plan on an index that
-// sqlite3 has too. The SELECTs run first, then the others, which leave the
+// opcodes, rows and errors. The SELECTs run first, then the others, which leave the
 // same file.
 func comparePlans(t *testing.T, setup string, stmts []string) (n planCounts) {
 	t.Helper()
@@ -50,42 +48,28 @@ func comparePlans(t *testing.T, setup string, stmts []string) (n planCounts) {
 	var reads, writes []string
 	for i, s := range stmts {
 		eqp := parts[2*i]
-		var plans, want []string
-		for _, line := range splitLines(eqp) {
-			if p := indexPlan.FindString(line); p != "" {
-				plans = append(plans, p)
-			}
-		}
+		var want []string
 		for _, line := range splitLines(parts[2*i+1]) {
 			f := strings.Split(line, unitSep)
 			want = append(want, explainOp(f[1], f[7]))
 		}
 		got, err := goExplain(a, s)
-		msg := strings.TrimPrefix(errString(err), "unsupported: ")
-		switch {
-		case indexPlan.MatchString(msg):
-			n.plans++
-			if !slices.Contains(plans, msg) {
-				t.Errorf("%s\n got  %s\n want %s\n%s", s, msg, eqp, setup)
-			}
-		case err == nil:
-			if plans != nil {
-				n.indexed++
-			} else {
-				n.other++
-			}
-			if !slices.Equal(got, want) {
-				t.Errorf("EXPLAIN %s\n got  %v\n want %v\n%s", s, got, want, setup)
-			}
-			if strings.HasPrefix(s, "SELECT") {
-				reads = append(reads, s)
-			} else {
-				writes = append(writes, s)
-			}
-		case plans == nil && strings.HasPrefix(err.Error(), "unsupported: "):
-			n.refused++
-		default:
+		if err != nil {
 			t.Errorf("%s: %v\n want %s\n%s", s, err, eqp, setup)
+			continue
+		}
+		if indexPlan.MatchString(eqp) {
+			n.indexed++
+		} else {
+			n.other++
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("EXPLAIN %s\n got  %v\n want %v\n%s", s, got, want, setup)
+		}
+		if strings.HasPrefix(s, "SELECT") {
+			reads = append(reads, s)
+		} else {
+			writes = append(writes, s)
 		}
 	}
 

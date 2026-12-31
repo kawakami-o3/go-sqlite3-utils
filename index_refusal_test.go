@@ -98,18 +98,6 @@ func TestIndexRefusalAfterErrors(t *testing.T) {
 			}
 		})
 	}
-	// Refused, sqlite3 reporting an error or not.
-	for i, c := range []struct{ sql, why string }{
-		{"DELETE FROM ix WHERE b = 1 OR c = 2", "no error"},
-	} {
-		t.Run(fmt.Sprintf("refused%02d", i), func(t *testing.T) {
-			t.Parallel()
-			_, got := indexRefusalCase(t, data, c.sql)
-			if !strings.HasPrefix(got, "unsupported:") {
-				t.Errorf("%s (%s): err = %q, want unsupported", c.sql, c.why, got)
-			}
-		})
-	}
 }
 
 // TestGeneratedIndexRefusal compares generated statements with unknown
