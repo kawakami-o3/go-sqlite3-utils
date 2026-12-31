@@ -326,20 +326,25 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		c := vm.cursors[op.P1]
 		c.invalidate()
 		c.index.insert(e, op.P4.(int))
-	case OpFound:
-		// The P4 registers from P3 as a key: jump when the index holds a
-		// record equal to it (sqlite3VdbeRecordCompare, default_rc 0).
-		x := vm.cursors[op.P1].index
+	case OpFound, OpNotFound:
+		// The P4 registers from P3 as a key: OpFound jumps when the index
+		// holds a record equal to it (sqlite3VdbeRecordCompare, default_rc
+		// 0), OpNotFound when it does not.
+		c := vm.cursors[op.P1]
 		n := op.P4.(int)
-		if x.found(vm.regs[op.P3:op.P3+n], n) {
-			vm.pc = op.P2
+		key := vm.regs[op.P3 : op.P3+n]
+		found := false
+		if c.index != nil {
+			found = c.index.found(key, n)
+		} else {
+			c.invalidate()
+			res, err := c.bt.IndexMoveto(c.key(key))
+			if err != nil {
+				return true, err
+			}
+			found = res == 0
 		}
-	case OpNotFound:
-		// The opposite of OpFound: jump when the index holds no record
-		// equal to the key.
-		x := vm.cursors[op.P1].index
-		n := op.P4.(int)
-		if !x.found(vm.regs[op.P3:op.P3+n], n) {
+		if found == (op.Opcode == OpFound) {
 			vm.pc = op.P2
 		}
 	case OpLast:

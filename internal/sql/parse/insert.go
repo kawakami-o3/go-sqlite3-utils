@@ -120,6 +120,9 @@ func (p *parser) values(ins *Insert) error {
 				return p.syntaxError()
 			}
 		}
+		if len(ins.Values) == 0 {
+			p.nSelect++
+		}
 		if n := len(ins.Values); n > 0 {
 			before := run
 			run = parseConstant(row, true) && (run || noAffinity(ins.Values[n-1]))
@@ -156,6 +159,10 @@ func parseConstant(row []*Expr, noIs bool) bool {
 		switch e.Op {
 		case OpSelect, OpExists:
 			return false
+		case OpIn:
+			if e.Query != nil {
+				return false
+			}
 		case OpID:
 			return constantOrFunction(e)
 		case OpIs, OpIsNot:

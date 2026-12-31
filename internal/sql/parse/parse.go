@@ -15,17 +15,28 @@ type Explain struct{ Stmt Stmt }
 // Select is `SELECT result-columns [FROM table] [WHERE expr] [GROUP BY
 // terms] [HAVING expr] [ORDER BY terms] [LIMIT ...]`.
 type Select struct {
-	// Distinct is SELECT DISTINCT (SF_Distinct).
-	Distinct bool
-	Columns  []ResultColumn
-	From     *TableRef // nil without FROM
-	Where    *Expr
-	GroupBy  []*Expr
-	Having   *Expr
-	OrderBy  []OrderTerm
+	// Distinct is SELECT DISTINCT (SF_Distinct), All SELECT ALL (SF_All).
+	Distinct, All bool
+	Columns       []ResultColumn
+	From          *TableRef // nil without FROM
+	Where         *Expr
+	GroupBy       []*Expr
+	Having        *Expr
+	OrderBy       []OrderTerm
 	// Limit is the OpLimit node of LIMIT (Left) and OFFSET (Right, or
 	// nil), or nil.
 	Limit *Expr
+	// ID is sqlite3's selId: the SELECTs of a statement are numbered as the
+	// parser finishes them. NumSelects, shared by them, counts them.
+	ID         int
+	NumSelects *int
+}
+
+// number gives s its ID.
+func (p *parser) number(s *Select) *Select {
+	p.nSelect++
+	s.ID, s.NumSelects = p.nSelect, &p.nSelect
+	return s
 }
 
 // EachExpr calls f for the expressions of the SELECT, not those in FROM, in
@@ -163,6 +174,8 @@ type parser struct {
 	// vars counts the bound parameters of a CREATE VIEW, the only statement
 	// where they are read.
 	vars *variables
+	// nSelect counts the SELECTs and VALUES read.
+	nSelect int
 }
 
 func (p *parser) peek() Token { return p.toks[p.pos] }
@@ -372,7 +385,7 @@ func (p *parser) selectStmt() (Stmt, error) {
 	if p.acceptKeyword("DISTINCT") {
 		sel.Distinct = true
 	} else {
-		p.acceptKeyword("ALL")
+		sel.All = p.acceptKeyword("ALL")
 	}
 	for {
 		rc, err := p.resultColumn()
@@ -503,7 +516,7 @@ func (p *parser) selectStmt() (Stmt, error) {
 	if err := p.need(stkSelect); err != nil {
 		return nil, err
 	}
-	return sel, nil
+	return p.number(sel), nil
 }
 
 // fromItem parses what follows FROM: a table, or a SELECT or another fromItem

@@ -63,6 +63,10 @@ type compiler struct {
 	fnRefusal error
 	// views are the views resolved so far, see newViewInfo.
 	views map[*schema.Table]*viewInfo
+	// numSelects is nSelect, and inSubs the subroutines of IN (SELECT ...)
+	// coded, see findInSub.
+	numSelects int
+	inSubs     []*inSub
 }
 
 // scope is the FROM table of a SELECT.
@@ -142,6 +146,10 @@ type query struct {
 	// correlated is SF_Correlated: the query reads one around it. subCorrelated
 	// is fg.isCorrelated: sub does.
 	correlated, subCorrelated bool
+	// id is selId, see findInSub. clonedIn is SF_ClonedRhsIn: the query is
+	// that of an IN that is tested in a subquery of FROM too.
+	id       int
+	clonedIn bool
 	// complex is SF_ComplexResult: a result column calls a function or has a
 	// subquery.
 	complex bool
@@ -201,6 +209,13 @@ func (c *compiler) enter(q *query) { c.scope = q.scope }
 func (c *compiler) expand(s *parse.Select) (*query, error) {
 	q := &query{sel: s, scope: c.scope, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
 	q.colsRead = map[int]bool{}
+	if q.id = s.ID; q.inView || s.NumSelects == nil {
+		// The SELECTs of a view, and one not parsed, get new numbers.
+		c.numSelects++
+		q.id = c.numSelects
+	} else if c.numSelects == 0 {
+		c.numSelects = *s.NumSelects
+	}
 	if f := s.From; f != nil && q.tab == nil {
 		if err := c.fromTable(q, f); err != nil {
 			return nil, err
@@ -553,6 +568,10 @@ type selDest struct {
 	parm int
 	// base is iSdst: the first register of a row, allocated if 0.
 	base int
+	// aff are the affinities of the columns for destSet (zAffSdst), and bloom
+	// the register of its Bloom filter, or 0.
+	aff   string
+	bloom int
 }
 
 type destKind int
@@ -562,6 +581,7 @@ const (
 	destCoroutine                 // SRT_Coroutine
 	destMem                       // SRT_Mem: the one row stays in the registers
 	destExists                    // SRT_Exists: 1 in parm if there is a row
+	destSet                       // SRT_Set: a key of the ephemeral index of cursor parm
 )
 
 // codeRow hands on the row of n columns in d.base.
@@ -573,6 +593,13 @@ func (c *compiler) codeRow(d *selDest, n int) {
 		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: d.parm})
 	case destExists:
 		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: d.parm})
+	case destSet:
+		r := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: d.base, P2: n, P3: r, P4: d.aff})
+		c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: d.parm, P2: r, P3: d.base, P4: n})
+		if d.bloom != 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpFilterAdd, P1: d.bloom, P3: d.base, P4: n})
+		}
 	case destMem:
 		if d.base != d.parm {
 			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: d.base, P2: d.parm, P3: n - 1})
@@ -626,7 +653,11 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 				continue
 			}
 			if in := c.codeTarget(rc.Expr, base+k); in != base+k {
-				c.copyMerged(in, base+k)
+				if o.dest.kind == destSet { // no SQLITE_ECEL_DUP
+					c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: in, P2: base + k})
+				} else {
+					c.copyMerged(in, base+k)
+				}
 			}
 			k++
 		}
@@ -661,6 +692,7 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 		if o.dest.kind == destMem {
 			o.dest.parm = base
 		}
+		o.dest.bloom = 0 // the filter stays empty
 	default:
 		c.codeRow(o.dest, len(cols))
 	}
@@ -793,7 +825,7 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
 		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound, vdbe.OpGosub,
 		vdbe.OpRowSetTest, vdbe.OpJump, vdbe.OpNoConflict,
-		vdbe.OpIdxGT, vdbe.OpIdxLT, vdbe.OpIdxGE, vdbe.OpIfNoHope:
+		vdbe.OpIdxGT, vdbe.OpIdxLT, vdbe.OpIdxGE, vdbe.OpIfNoHope, vdbe.OpFilter:
 		return true
 	}
 	return false

@@ -754,7 +754,7 @@ func (c *compiler) woOf(t *term) (int, int) {
 	}
 	col := comparedColumn(e.Left, e.Op).ColIdx
 	if e.Op == parse.OpIn {
-		if c.listUsesTable(e.List) {
+		if c.rhsUsesTable(e) {
 			return col, 0
 		}
 		return col, woIn
@@ -814,6 +814,8 @@ func (c *compiler) indexAffinityOK(e *parse.Expr, aff byte) bool {
 	cmp := affinity(e.Left) // comparisonAffinity
 	if e.Right != nil {
 		cmp = compareAffinity(e.Right, cmp)
+	} else if q, ok := e.Query.(*query); ok {
+		cmp = compareAffinity(q.cols[0].Expr, cmp)
 	}
 	switch {
 	case cmp < byte(vdbe.AffText):
@@ -893,6 +895,9 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 		switch h.op {
 		case woIn:
 			nIn = logEst(uint64(len(t.e.List)))
+			if t.e.Query != nil {
+				nIn = 46 // 25 rows
+			}
 			l.flags |= flagIn
 		case woEq, woIs:
 			l.flags |= flagEq

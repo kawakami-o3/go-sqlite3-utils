@@ -801,7 +801,10 @@ func (r *selfResolver) walk(x *Expr) (stop, sure bool) {
 	switch x.Op {
 	case OpID:
 		return r.name(x), true
-	case OpSelect, OpExists:
+	case OpSelect, OpExists, OpIn:
+		if x.Query == nil {
+			break
+		}
 		r.err = fmt.Errorf("subqueries prohibited in %s", r.in)
 	case OpIsNull, OpNotNull:
 		// An error in the operand does not end the walk.

@@ -141,7 +141,7 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 			return false
 		}
 	}
-	return true
+	return e.Query == nil
 }
 
 // eachNode calls f with e and each expression in it, those of its subqueries
@@ -158,21 +158,28 @@ func eachNode(e *parse.Expr, nested bool, f func(e *parse.Expr) bool) bool {
 			return false
 		}
 	}
+	q, ok := e.Query.(*query)
+	return !ok || !nested || q.eachNode(f)
+}
+
+// eachNode is the function eachNode for the expressions of q and of the
+// queries in it.
+func (q *query) eachNode(f func(e *parse.Expr) bool) bool {
 	more := true
-	if q, ok := e.Query.(*query); ok && nested {
-		for ; q != nil; q = q.sub {
-			q.eachExpr(func(e *parse.Expr) { more = more && eachNode(e, nested, f) })
-		}
+	for ; q != nil; q = q.sub {
+		q.eachExpr(func(e *parse.Expr) { more = more && eachNode(e, true, f) })
 	}
 	return more
 }
 
 // readsCursor reports whether e, or a subquery in it, reads the table of
 // cursor cur.
-func readsCursor(e *parse.Expr, cur int) bool {
-	return !eachNode(e, true, func(e *parse.Expr) bool {
+func readsCursor(e *parse.Expr, cur int) bool { return !eachNode(e, true, notColumnOf(cur)) }
+
+func notColumnOf(cur int) func(e *parse.Expr) bool {
+	return func(e *parse.Expr) bool {
 		return e.Op != parse.OpColumn || e.Cursor != cur || e.Fixed != nil
-	})
+	}
 }
 
 // isColumn reports whether e is column col (-1 for the rowid) of the table of
@@ -362,7 +369,7 @@ func exprEqual(a, b *parse.Expr) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Op != b.Op || a.Not != b.Not || len(a.List) != len(b.List) {
+	if a.Op != b.Op || a.Not != b.Not || len(a.List) != len(b.List) || a.Query != nil {
 		return false
 	}
 	switch a.Op {

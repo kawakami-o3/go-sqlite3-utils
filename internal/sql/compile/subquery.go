@@ -2,6 +2,7 @@ package compile
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 
@@ -58,15 +59,7 @@ func (c *compiler) codeSubquery(e *parse.Expr) int {
 	}
 	c.limitToOne(q)
 
-	saved, query := c.scope, c.query
-	err := c.codeQuery(q, d)
-	c.scope, c.query = saved, query
-	if err != nil {
-		if strings.HasPrefix(err.Error(), "unsupported:") {
-			c.unsupported = err
-		} else {
-			c.fail(err)
-		}
+	if !c.codeNested(q, d) {
 		return 0
 	}
 	s.reg = d.parm
@@ -77,6 +70,22 @@ func (c *compiler) codeSubquery(e *parse.Expr) int {
 	// remove here, are not run by this package.
 	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: s.regReturn, P2: s.iAddr, P3: 1})
 	return s.reg
+}
+
+// codeNested is codeQuery for the query of an expression. It reports false after
+// an error.
+func (c *compiler) codeNested(q *query, d *selDest) bool {
+	scope, query := c.scope, c.query
+	err := c.codeQuery(q, d)
+	c.scope, c.query = scope, query
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "unsupported:") {
+			c.unsupported = err
+		} else {
+			c.fail(err)
+		}
+	}
+	return err == nil
 }
 
 // limitToOne makes the LIMIT of the subquery q at most 1.
@@ -110,6 +119,7 @@ func (c *compiler) refuseExistsJoin(where *parse.Expr) {
 // CopyQuery implements parse.Query.
 func (q *query) CopyQuery() parse.Query {
 	c := *q
+	c.colsRead = maps.Clone(q.colsRead)
 	c.cols = slices.Clone(q.cols)
 	for i := range c.cols {
 		c.cols[i].Expr = c.cols[i].Expr.Copy()

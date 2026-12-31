@@ -33,7 +33,7 @@ const (
 	OpIsNull
 	OpNotNull
 	OpBetween  // Left BETWEEN List[0] AND List[1]
-	OpIn       // Left IN (List...)
+	OpIn       // Left IN (List...), or Left IN (SELECT ...) with a Query
 	OpCase     // CASE [Left] WHEN List[0] THEN List[1] ... [ELSE List[n-1]] END
 	OpCast     // CAST(Left AS Text)
 	OpCollate  // Left COLLATE Text
@@ -126,8 +126,8 @@ type Expr struct {
 	// AggDepth is how many SELECTs out from the one it is in an aggregate
 	// function call belongs to (sqlite3's op2).
 	AggDepth int
-	// Query is the SELECT of an OpSelect or OpExists: a *Select, or what the
-	// compiler made of it.
+	// Query is the SELECT of an OpSelect, OpExists or OpIn: a *Select, or what
+	// the compiler made of it.
 	Query Query
 	// Subrtn is the subroutine the compiler coded for the list of an IN or
 	// a subquery (sqlite3's EP_Subrtn and y.sub), or nil. A copy keeps it.
@@ -177,11 +177,11 @@ func (e *Expr) EachSubquery(f func(e *Expr)) {
 	if e == nil {
 		return
 	}
+	e.Left.EachSubquery(f)
+	e.Right.EachSubquery(f)
 	if e.Query != nil {
 		f(e)
 	}
-	e.Left.EachSubquery(f)
-	e.Right.EachSubquery(f)
 	for _, x := range e.List {
 		x.EachSubquery(f)
 	}
@@ -336,7 +336,7 @@ func (p *parser) node(e *Expr, check bool) *Expr {
 		}
 	}
 	if s, ok := e.Query.(*Select); ok {
-		h = s.height()
+		h = max(h, s.height())
 	}
 	e.Height = h + 1
 	if check && e.Height > maxExprDepth && p.heightErr == nil {
@@ -671,25 +671,38 @@ func (p *parser) postfix(left *Expr) (*Expr, bool, error) {
 	return nil, false, nil
 }
 
-// in parses expr in_op LP exprlist RP (parse.y), from the IN keyword.
-// The forms with a SELECT or a table on the right are refused.
+// in parses the forms of expr in_op (parse.y), from the IN keyword: with a
+// list, a SELECT, or the name of a table on the right.
 func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 	if err := p.need(opEntries); err != nil { // expr in_op
 		return nil, err
 	}
 	p.pos++
 	if !p.peek().Is("(") {
-		if isIDLike(p.peek(), p.class(p.pos)) { // expr in_op nm dbnm
-			return nil, fmt.Errorf("unsupported: IN with a table")
+		if !p.isNm(p.pos) {
+			return nil, p.syntaxError()
 		}
-		return nil, p.syntaxError()
+		sel, err := p.inTable()
+		if err != nil {
+			return nil, err
+		}
+		return p.inSelect(left, sel, not), nil
 	}
 	if err := p.need(3); err != nil { // expr in_op LP
 		return nil, err
 	}
 	p.pos++
 	if p.atSelect() {
-		return nil, fmt.Errorf("unsupported: IN with a subquery")
+		var sel *Select
+		// The numbers of selectStmt count the bottom entry, here the LP.
+		_, err := p.sub(2, func() (_ *Expr, err error) {
+			sel, err = p.parenSelect()
+			return nil, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return p.inSelect(left, sel, not), nil
 	}
 	var list []*Expr
 	if p.peek().Is(")") {
@@ -729,7 +742,7 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 	var e *Expr
 	switch {
 	case len(list) == 1 && list[0].Op == OpSelect: // expr IN (SELECT ...)
-		return nil, fmt.Errorf("unsupported: IN with a subquery")
+		return p.inSelect(left, list[0].Query.(*Select), not), nil
 	case len(list) == 0:
 		// expr IN () is false, and expr NOT IN () true; the left operand
 		// stays, ANDed or ORed, if it has a function, which may be an
@@ -771,6 +784,47 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 		e = p.node(&Expr{Op: OpNot, Left: e, Pos: left.Pos, End: end}, true)
 	}
 	return e, nil
+}
+
+// inTable parses nm dbnm paren_exprlist, a table on the right of IN, which
+// stands for SELECT * FROM it.
+func (p *parser) inTable() (*Select, error) {
+	if err := p.need(3); err != nil { // expr in_op nm
+		return nil, err
+	}
+	ref := &TableRef{Name: p.peek().Text}
+	p.pos++
+	if p.peek().Is(".") {
+		if err := p.need(5); err != nil { // expr in_op nm DOT nm
+			return nil, err
+		}
+		p.pos++
+		if !p.isNm(p.pos) {
+			return nil, p.syntaxError()
+		}
+		ref.Schema, ref.Name = ref.Name, p.peek().Text
+		p.pos++
+	}
+	if p.peek().Is("(") {
+		if err := p.need(6); err != nil { // expr in_op nm dbnm LP exprlist
+			return nil, err
+		}
+		p.pos++
+		if !p.acceptPunct(")") {
+			return nil, fmt.Errorf("unsupported: table-valued functions")
+		}
+	}
+	return p.number(&Select{Columns: []ResultColumn{{Star: true}}, From: ref}), nil
+}
+
+// inSelect makes left [NOT] IN (sel).
+func (p *parser) inSelect(left *Expr, sel *Select, not bool) *Expr {
+	end := p.prev().End
+	e := p.node(&Expr{Op: OpIn, Left: left, Query: sel, Flags: FlagSubquery, Pos: left.Pos, End: end}, true)
+	if not {
+		e = p.node(&Expr{Op: OpNot, Left: e, Pos: left.Pos, End: end}, true)
+	}
+	return e
 }
 
 // parseConst is sqlite3ExprIsConstant as the parser calls it
@@ -825,7 +879,10 @@ func parseConst(e *Expr) bool {
 				return false
 			}
 		}
-		return true
+		if e.Query != nil { // of an IN
+			ok = false
+		}
+		return ok
 	}
 	walk(e)
 	return ok
@@ -1007,6 +1064,16 @@ func (p *parser) atSelect() bool {
 
 // subquery parses select RP for a subquery op that starts at pos.
 func (p *parser) subquery(op Op, pos int) (*Expr, error) {
+	sel, err := p.parenSelect()
+	if err != nil {
+		return nil, err
+	}
+	e := &Expr{Op: op, Query: sel, Flags: FlagSubquery, Pos: pos, End: p.prev().End}
+	return p.node(e, true), nil
+}
+
+// parenSelect parses select RP.
+func (p *parser) parenSelect() (*Select, error) {
 	if t := p.peek(); !t.Keyword("SELECT") {
 		return nil, fmt.Errorf("unsupported: %s in an expression", UpperName(t.Text))
 	}
@@ -1017,9 +1084,7 @@ func (p *parser) subquery(op Op, pos int) (*Expr, error) {
 	if !p.acceptPunct(")") {
 		return nil, p.syntaxError()
 	}
-	sel := s.(*Select)
-	e := &Expr{Op: op, Query: sel, Flags: FlagSubquery, Pos: pos, End: p.prev().End}
-	return p.node(e, true), nil
+	return s.(*Select), nil
 }
 
 // vector parses the rest of LP nexprlist COMMA expr RP, a row value, from

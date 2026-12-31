@@ -122,6 +122,8 @@ const (
 	OpGosub
 	OpRowSetTest
 	OpRowSetAdd
+	OpFilterAdd
+	OpFilter
 	OpRowSetRead
 	OpOpenDup
 	OpAggStep
@@ -255,6 +257,8 @@ var opNames = [...]string{
 	OpGosub:         "Gosub",
 	OpRowSetTest:    "RowSetTest",
 	OpRowSetAdd:     "RowSetAdd",
+	OpFilterAdd:     "FilterAdd",
+	OpFilter:        "Filter",
 	OpRowSetRead:    "RowSetRead",
 	OpOpenDup:       "OpenDup",
 	OpAggStep:       "AggStep",
@@ -756,7 +760,11 @@ func (vm *VM) step() (bool, error) {
 				vm.regs[op.P2] = textVal(v)
 			}
 		case OpBlob:
-			vm.regs[op.P2] = record.BlobValue(op.P4.([]byte))
+			b, ok := op.P4.([]byte)
+			if !ok {
+				b = make([]byte, op.P1)
+			}
+			vm.regs[op.P2] = record.BlobValue(b)
 		case OpBeginSubrtn:
 			// The start of a subroutine: the return register is NULL when
 			// it is entered by falling through (OP_BeginSubrtn is OP_Null).
@@ -781,6 +789,17 @@ func (vm *VM) step() (bool, error) {
 			}
 			if iSet >= 0 {
 				rs.insert(v)
+			}
+		case OpFilterAdd:
+			// A Bloom filter: a bit for the hash of the registers.
+			b, h := vm.regs[op.P1].Bytes, filterHash(vm.regs[op.P3:op.P3+op.P4.(int)])
+			h %= uint64(len(b)) * 8
+			b[h/8] |= 1 << (h & 7)
+		case OpFilter:
+			b, h := vm.regs[op.P1].Bytes, filterHash(vm.regs[op.P3:op.P3+op.P4.(int)])
+			h %= uint64(len(b)) * 8
+			if b[h/8]&(1<<(h&7)) == 0 {
+				vm.pc = op.P2
 			}
 		case OpRowSetAdd:
 			vm.rowSet(op.P1).insert(IntValue(vm.regs[op.P2]))

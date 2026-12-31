@@ -88,6 +88,10 @@ func (c *compiler) pushDown(q *query, where *parse.Expr) {
 		return
 	}
 	e := c.subst(where.Copy(), q.cur, sub.cols, 0)
+	if in, ok := e.Query.(*query); ok && e.Op == parse.OpIn {
+		in.clonedIn = true
+		where.Query.(*query).clonedIn = true
+	}
 	if sub.isAgg {
 		sub.having = c.and(sub.having, e)
 	} else {
@@ -105,10 +109,9 @@ func tableConst(e *parse.Expr, cur int) bool {
 			return e.Fixed != nil || e.Cursor == cur
 		case parse.OpFunction:
 			return function.Constant(e.Text, len(e.List))
-		case parse.OpSelect, parse.OpExists:
-			return !e.Query.(*query).correlated
 		}
-		return true
+		q, ok := e.Query.(*query)
+		return !ok || !q.correlated
 	})
 }
 
