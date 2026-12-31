@@ -16,6 +16,10 @@ const opflagTypeofArg = 0x80
 // (IN_INDEX_NOOP) when it has at most two elements or is not constant;
 // otherwise it is put once in an ephemeral index (IN_INDEX_EPH).
 func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
+	if e.Left.Op == parse.OpSelect && vectorSize(e.Left) > 1 {
+		c.failRow(e.Left) // sqlite3ExprCheckIN
+		return
+	}
 	if vectorSize(e.Left) > 1 {
 		// sqlite3 makes the list a subquery (VALUES).
 		c.codeVector(e.Left)
@@ -128,9 +132,10 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 	c.jumpHere(addrTruthOp)
 }
 
-// codeRhsOfIN is sqlite3CodeRhsOfIN for a constant list: a subroutine,
-// run once, that fills the ephemeral index iTab with the list's values
-// under the left operand's affinity and collation.
+// codeRhsOfIN is sqlite3CodeRhsOfIN for a list: a subroutine, run once, that
+// fills the ephemeral index iTab with the list's values under the left
+// operand's affinity and collation. A list that is not constant is no
+// subroutine, and is read each time.
 //
 // An expression coded before (EP_Subrtn), or copied from one, calls that
 // subroutine and opens a second cursor on its index: the branches of an OR
@@ -162,9 +167,18 @@ func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int) {
 	}
 	r1, r2 := c.newReg(), c.newReg()
 	for _, x := range e.List {
+		if addrOnce >= 0 && !exprConst(x, false) {
+			c.toNoop(addrOnce - 1)
+			c.toNoop(addrOnce)
+			e.Subrtn = nil
+			addrOnce = -1
+		}
 		c.code(x, r1)
 		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: r1, P2: 1, P3: r2, P4: string([]byte{aff})})
 		c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: iTab, P2: r2, P3: r1, P4: 1})
+	}
+	if addrOnce < 0 {
+		return
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: iTab})
 	c.jumpHere(addrOnce)

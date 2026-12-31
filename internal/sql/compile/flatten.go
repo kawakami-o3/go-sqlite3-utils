@@ -126,7 +126,7 @@ func (c *compiler) subst(e *parse.Expr, cols []parse.ResultColumn) *parse.Expr {
 	}
 	n := cols[e.ColIdx].Expr.Copy()
 	if vectorSize(n) > 1 {
-		c.fail(errRowValue)
+		c.failRow(n)
 		return e
 	}
 	if n.Op == parse.OpTrueFalse {
@@ -160,6 +160,12 @@ func (c *compiler) newNode(e parse.Expr) *parse.Expr {
 	}
 	if e.Height > maxExprDepth {
 		c.fail(errTooDeep)
+	}
+	if e.Op != parse.OpCollate {
+		e.Flags |= e.Left.Flags & parse.FlagSubquery
+		if e.Right != nil {
+			e.Flags |= e.Right.Flags & parse.FlagSubquery
+		}
 	}
 	return &e
 }

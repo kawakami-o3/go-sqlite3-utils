@@ -35,10 +35,7 @@ func (c *compiler) resolveLimit(lim *parse.Expr) error {
 	if lim == nil {
 		return nil
 	}
-	if lim.Height > maxExprDepth {
-		return errTooDeep
-	}
-	return (&resolver{c: c, noTable: true}).resolve(lim)
+	return (&resolver{c: c, noTable: true}).resolveChecked(lim)
 }
 
 // resolveOrderBy is resolveOrderGroupBy and sqlite3ResolveOrderGroupBy for
@@ -99,10 +96,7 @@ func (c *compiler) resolveOrderGroupBy(items []parse.OrderTerm, cols []parse.Res
 			t.col = int(v)
 			continue
 		}
-		if t.e.Height > maxExprDepth {
-			return nil, errTooDeep
-		}
-		if err := (&resolver{c: c, results: cols, allowAgg: true}).resolve(t.e); err != nil {
+		if err := (&resolver{c: c, results: cols, allowAgg: true}).resolveChecked(t.e); err != nil {
 			return nil, err
 		}
 		for j, rc := range cols {
@@ -201,6 +195,8 @@ func exprCompare(a, b *parse.Expr) int {
 		return 2
 	}
 	switch a.Op {
+	case parse.OpSelect, parse.OpExists:
+		return 2
 	case parse.OpFunction, parse.OpCollate:
 		if !parse.EqualName(a.Text, b.Text) {
 			return 2
@@ -515,6 +511,9 @@ func (c *compiler) generateSortTail(s *sortCtx, o *selOut) {
 		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: s.regReturn, P2: s.bkOut})
 		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: s.labelDone})
 		c.resolveLabel(s.bkOut)
+	}
+	if o.dest.kind == destMem && iOffset > 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: regRow})
 	}
 	var addr, iSortTab, bSeq int
 	if s.useSorter {
