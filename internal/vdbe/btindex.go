@@ -333,6 +333,8 @@ func (vm *VM) stepIndex(op *Op) (ok bool, err error) {
 		tab := vm.cursors[op.P3]
 		tab.invalidate()
 		tab.deferred, tab.target = true, r
+		tab.altMap, _ = op.P4.([]int)
+		tab.alt = c
 	case OpFinishSeek:
 		if c := vm.cursors[op.P1]; c.deferred {
 			return true, c.finishMoveto()

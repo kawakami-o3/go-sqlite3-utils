@@ -9,12 +9,10 @@ ordinary rowid tables, and write with `CREATE TABLE`, `INSERT`, `UPDATE` and
 `DELETE`, which keep the indexes of a table in step. A `WHERE` searches the
 index that `sqlite3` would choose, and `ORDER BY`, `GROUP BY`, `DISTINCT`,
 `min()` and `max()` take the order of an index where it would. `Open` creates
-the file if it does not exist, and opens a file it cannot write read-only. What is not
-implemented yet (views, `CREATE INDEX`, `WITHOUT ROWID` tables, WAL databases,
-...) returns an error starting with "unsupported:" and leaves the file
-unchanged. So does a statement for which `sqlite3` would use an index for one
-side of an `OR`, or count the entries of one for `count(*)`; the error has its
-line of `EXPLAIN QUERY PLAN`, such as `unsupported: SEARCH t USING INDEX tab (a=?)`.
+the file if it does not exist, and opens a file it cannot write read-only.
+What is not implemented yet (views, `CREATE INDEX`, row values, `WITHOUT ROWID`
+tables, WAL databases, ...) returns an error starting with "unsupported:" and
+leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
 that fails in a transaction is undone alone, but for the errors that end the

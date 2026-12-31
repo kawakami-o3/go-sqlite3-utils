@@ -22,7 +22,7 @@ var unionAllRefusal = fmt.Errorf("unsupported: multi-row VALUES coded as a UNION
 // with no triggers, CHECK constraints or AUTOINCREMENT.
 func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(ins)
-	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed(), writes: true}
 	prog, err := c.insertStmt(ins, sch)
 	return c.settle(coll, sole, prog, err)
 }

@@ -181,12 +181,13 @@ func (c *compiler) aggregate(q *query, o *selOut, nColUsed int, distinctGroup bo
 		}
 	} else {
 		if c.simpleCount(q, a) {
-			if ix := c.countIndex(); ix != nil {
-				c.refuseAfterErrors(fmt.Errorf("unsupported: SCAN %s USING COVERING INDEX %s", c.tabName, ix.Name))
-			}
 			cur := c.nTab
 			c.nTab++
-			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: 1, Comment: c.tab.Name})
+			open := vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: 1, Comment: c.tab.Name}
+			if ix := c.countIndex(); ix != nil {
+				open.P2, open.P4 = int(ix.Root), c.indexKeyInfo(ix)
+			}
+			c.emit(open)
 			c.assignAggRegs(a)
 			c.emit(vdbe.Op{Opcode: vdbe.OpCount, P1: cur, P2: a.funcReg(0)})
 			c.emit(vdbe.Op{Opcode: vdbe.OpClose, P1: cur})

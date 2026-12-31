@@ -21,7 +21,7 @@ import (
 // A loop on an index deletes that entry last, through the loop's cursor.
 func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 	coll, sole := soleUnknownCollation(d)
-	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed()}
+	c := &compiler{okConstFactor: true, analyzed: sch.Analyzed(), writes: true}
 	prog, err := c.deleteStmt(d, sch)
 	return c.settle(coll, sole, prog, err)
 }

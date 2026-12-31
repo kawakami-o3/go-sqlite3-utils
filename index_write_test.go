@@ -126,7 +126,6 @@ func TestIndexWritesRefused(t *testing.T) {
 		"CREATE TABLE p(a, b); CREATE INDEX pa ON p(a) WHERE b > 1; INSERT INTO p VALUES(1, 2);" +
 		"CREATE TABLE o(a UNIQUE ON CONFLICT REPLACE, b); INSERT INTO o VALUES(1, 2);"
 	cases := []struct{ sql, want string }{
-		{"DELETE FROM t WHERE b = 2 OR b > 3", "SEARCH t USING COVERING INDEX tb (b=?)"},
 		{"INSERT INTO x VALUES(1, 2)", "on expressions"},
 		{"UPDATE x SET a = 1", "on expressions"},
 		{"DELETE FROM x WHERE a = 1", "on expressions"},
@@ -142,6 +141,7 @@ func TestIndexWritesRefused(t *testing.T) {
 	}
 	// With statistics a constraint on a later column may use the index.
 	expectRefused(t, sqlitecli.NewDB(t, setup+"ANALYZE;"), "DELETE FROM t WHERE c = 2", "one of its indexes")
+	expectRefused(t, sqlitecli.NewDB(t, "CREATE TABLE t(a, b, c); CREATE INDEX tb ON t(b); INSERT INTO t VALUES(1, 2, 3); ANALYZE;"), "SELECT count(*) FROM t", "one of its indexes")
 	// Without WHERE every index is emptied, of any kind.
 	// The rowid itself is found in the table, an index on it or not.
 	runWriteCase(t, writeCase{name: "rowid", setup: setup, stmts: []string{"UPDATE r SET z = 1 WHERE a = 1", "UPDATE r SET b = 1 WHERE a > 1 AND z > 1",

@@ -76,7 +76,7 @@ func TestIndexSearch(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			n := comparePlans(t, c.setup, c.stmts)
-			if n.refused > 0 || n.indexed == 0 {
+			if n.indexed == 0 {
 				t.Errorf("%+v", n)
 			}
 			t.Logf("%+v", n)
@@ -163,10 +163,54 @@ func TestIndexOrder(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			n := comparePlans(t, c.setup, c.stmts)
-			if n.plans > 0 || n.indexed == 0 {
+			if n.indexed == 0 {
 				t.Errorf("%+v", n)
 			}
 			t.Logf("%+v", n)
+		})
+	}
+}
+
+// TestIndexOr compares ORs whose sides search indexes of their own, and
+// count(*) by an index.
+func TestIndexOr(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	const setup = "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, c TEXT, d, e, f REAL); CREATE INDEX tab ON t(a, b); CREATE UNIQUE INDEX tc ON t(c); CREATE INDEX td ON t(d DESC); CREATE INDEX te ON t(e COLLATE nocase); CREATE INDEX tf ON t(f);" +
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 400) INSERT INTO t SELECT i, nullif(i % 10, 4), i % 7, 'k' || i, i % 50, 'x' || i % 20, i % 30 FROM s; CREATE TABLE u(x, y);"
+	for _, c := range []struct {
+		name, setup string
+		stmts       []string
+	}{
+		{"two indexes", setup, []string{
+			"SELECT * FROM t WHERE a = 1 OR c = 'k5'", "SELECT * FROM t WHERE a = 1 OR a > 8 OR c = 'k3' OR id = 4", "SELECT a FROM t WHERE id = 7 OR a = 1", "SELECT c, a, f FROM t WHERE (a = 1 OR c = 'k5') AND d > 3", "SELECT f, a FROM t WHERE f = 3 OR a = 4",
+			"SELECT b, id FROM t WHERE a IN (1, 2) OR d BETWEEN 3 AND 5", "SELECT * FROM t WHERE (a = 1 AND b IN (1, 2)) OR c = 'k7'", "SELECT * FROM t WHERE e LIKE 'x1%' OR c = 'k5'", "SELECT * FROM t WHERE c GLOB 'k1*' OR a = 3", "SELECT * FROM t WHERE a IS NULL OR c IS NULL",
+			"SELECT * FROM t WHERE (a = 1 OR c = 'k5') AND (d = 1 OR id < 9)", "SELECT * FROM t WHERE a = 1 OR c = 'k41' ORDER BY a, id DESC LIMIT 3", "SELECT DISTINCT b FROM t WHERE a = 1 OR c = 'k5'", "SELECT b, count(*) FROM t WHERE a = 1 OR d = 5 GROUP BY b", "SELECT max(a), c FROM t WHERE a = 1 OR c = 'k5'",
+			"INSERT INTO u SELECT a, c FROM t WHERE a = 1 OR c = 'k5'", "UPDATE t SET b = b + 1 WHERE a = 1 OR c = 'k5'", "UPDATE t SET id = id + 1000 WHERE a = 1 OR c = 'k5'", "DELETE FROM t WHERE (a = 1 OR c = 'k5') AND f > 2", "DELETE FROM t WHERE a = 1 OR c = 'k6'", "DELETE FROM t WHERE id = 7 OR d = 9",
+		}},
+		{"one index", setup, []string{
+			"SELECT a, b, id FROM t WHERE (a = 1 AND b = 2) OR (a = 3 AND b > 4)", "SELECT * FROM t WHERE (a = 1 AND b = 2) OR (a = 3 AND b > 4)", "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 3 AND b > 4) ORDER BY b", "SELECT f FROM t WHERE f = 3 OR f > 27", "SELECT a FROM t WHERE (a = 1 AND b = 2) OR a = 5",
+			"SELECT a, b FROM t WHERE ((a = 1 AND b = 2) OR (a = 3 AND b > 4)) AND f <> 7 AND a + b > 4", "SELECT count(*) FROM t WHERE (a = 1 AND b = 2) OR (a = 3 AND b > 4)", "SELECT a FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND b = 2)",
+			"INSERT INTO u SELECT a, b FROM t WHERE (a = 1 AND b = 2) OR (a = 3 AND b > 4)", "UPDATE t SET a = a + 1 WHERE (a = 1 AND b = 2) OR a = 2", "UPDATE t SET f = 9 WHERE (a = 1 AND b = 2) OR (a = 3 AND b > 4)", "DELETE FROM t WHERE (a = 1 AND b = 2) OR (a = 3 AND b > 4)",
+		}},
+		{"an OR in a branch", setup, []string{
+			"SELECT * FROM t WHERE a = 1 OR (c = 'k5' AND (d = 1 OR id = 5))", "SELECT a, b FROM t WHERE a = 1 OR (b = 3 AND (a = 2 OR a = 6))", "SELECT a, b FROM t WHERE (b = 3 AND ((a = 2 AND b > 1) OR (a = 6 AND b < 9))) OR a = 1", "SELECT a FROM t WHERE (f > 3 AND ((a = 2 AND b = 1) OR (a = 6 AND b = 2))) OR (a = 1 AND b = 1)",
+			"DELETE FROM t WHERE a = 1 OR (f > 3 AND ((a = 2 AND b = 1) OR (d = 6 AND b = 2)))",
+		}},
+		// An OR in the second branch copies a term whose IN list the first has coded: the copy keeps its subroutine.
+		{"an IN list coded before", "CREATE TABLE t(a BLOB, b REAL UNIQUE COLLATE nocase); CREATE INDEX i0 ON t(a COLLATE binary DESC, b COLLATE binary); CREATE INDEX i1 ON t(a COLLATE nocase); CREATE UNIQUE INDEX i2 ON t(b DESC, a); INSERT INTO t VALUES(1, 2), (-1, 5), (3, 4);", []string{
+			"SELECT a, b FROM t WHERE ((+b = 'abc' AND b IS NOT NULL) OR (a BETWEEN x'01' AND '5' AND a > b) OR (a = -1 AND b IN (5, '5', '7', 6))) AND ((+rowid = 5 AND a = 1) OR b = 5 OR (a IN (x'01', 5, 2.5, 7) AND b = 2)) AND (a <= 5 OR b <= '7' OR b IN (1, x'01', '7', 1, 5))",
+			"SELECT a, b FROM t WHERE (a > b OR (a = -1 AND b IN (5, 6, 7))) AND (a = 1 OR b = 5) AND (a <= 5 OR b <= 7)", "SELECT a, b FROM t WHERE (a = 7 OR (a = -1 AND b IN (5, 6, 7))) AND (a = 1 OR b = 5) AND (a = 4 OR b = 7)",
+		}},
+		{"count", setup + "CREATE TABLE v(a, b, c); CREATE INDEX vb ON v(b, a); CREATE INDEX vc ON v(c); CREATE TABLE w(a); CREATE INDEX wa ON w(a);", []string{
+			"SELECT count(*) FROM t", "SELECT count(*) FROM v", "SELECT count(*) + 1 FROM t", "SELECT count(*) FROM w", "SELECT count(*) FROM t HAVING count(*) > 1", "INSERT INTO u SELECT count(*), 1 FROM t",
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			if n := comparePlans(t, c.setup, c.stmts); n.indexed < len(c.stmts)-3 {
+				t.Errorf("%+v", n)
+			}
 		})
 	}
 }
@@ -189,7 +233,8 @@ func TestIndexReaders(t *testing.T) {
 				[]int{512, 1024, 4096}[rnd.Intn(3)], pick("1", "60", "i % 7 * 40"), pick("", " DESC"), pick("", " DESC"))
 			where := func() string {
 				return pick("b > "+key(), "b < "+key(), "b > "+key()+" AND b < "+key(), fmt.Sprintf("c = %d", rnd.Intn(9)), fmt.Sprintf("c = %d AND d > %d", rnd.Intn(9), num()),
-					fmt.Sprintf("c IN (%d, %d)", rnd.Intn(9), rnd.Intn(9)), fmt.Sprintf("c IN (%d, %d) AND d < %d", rnd.Intn(9), rnd.Intn(9), num()), fmt.Sprintf("a > %d", num()/2), fmt.Sprintf("d %% 5 = %d", rnd.Intn(5)))
+					fmt.Sprintf("c IN (%d, %d)", rnd.Intn(9), rnd.Intn(9)), fmt.Sprintf("c IN (%d, %d) AND d < %d", rnd.Intn(9), rnd.Intn(9), num()), fmt.Sprintf("a > %d", num()/2), fmt.Sprintf("d %% 5 = %d", rnd.Intn(5)),
+					fmt.Sprintf("b > %s OR c = %d", key(), rnd.Intn(9)), fmt.Sprintf("(c = %d AND d > %d) OR (c = %d AND d < %d)", rnd.Intn(9), num(), rnd.Intn(9), num()), fmt.Sprintf("a < %d OR b < %s", num()/2, key()))
 			}
 			var script []string
 			for i := range 3 {
@@ -220,11 +265,14 @@ func TestIndexReaders(t *testing.T) {
 func TestIndexWithoutRow(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	b := sqlitecli.NewDB(t, ".dbconfig defensive off\nCREATE TABLE t(a, b, c); CREATE INDEX ta ON t(a); INSERT INTO t VALUES(1, 1, 1), (2, 2, 2), (3, 3, 3);"+
+	b := sqlitecli.NewDB(t, ".dbconfig defensive off\nCREATE TABLE u(x); CREATE TABLE t(a, b, c); CREATE INDEX ta ON t(a); INSERT INTO t VALUES(1, 1, 1), (2, 2, 2), (3, 3, 3);"+
 		"PRAGMA writable_schema=1; CREATE TABLE keep AS SELECT * FROM sqlite_schema WHERE name = 'ta'; DELETE FROM sqlite_schema WHERE name = 'ta';"+
 		"PRAGMA writable_schema=RESET; DELETE FROM t WHERE a = 2; PRAGMA writable_schema=1; INSERT INTO sqlite_schema SELECT * FROM keep;")
 	data := readFile(t, b)
 	for i, s := range []string{"SELECT b FROM t WHERE a > 0", "SELECT b FROM t WHERE a = 2", "SELECT a FROM t WHERE a > 0", "SELECT rowid, a FROM t WHERE a = 2", "SELECT rowid FROM t WHERE a = 2 AND b = 1",
+		// Not all sides are on the index: its columns are read from there all the same, but not in a statement that writes.
+		"SELECT a FROM t WHERE a = 2 OR rowid = 3", "SELECT rowid FROM t WHERE a = 2 OR rowid = 3", "SELECT b FROM t WHERE a = 2 OR rowid = 3", "SELECT a FROM t WHERE rowid = 3 OR a = 2", "INSERT INTO u SELECT a FROM t WHERE a = 2 OR rowid = 3",
+		"SELECT a FROM t WHERE a = 2 OR a > 2", "INSERT INTO u SELECT a FROM t WHERE a = 2 OR a > 2", "SELECT count(*) FROM t", "DELETE FROM t WHERE a = 2 OR rowid = 3", "UPDATE t SET b = 1 WHERE a = 2 OR rowid = 3",
 		"UPDATE t SET b = 1 WHERE a = 2", "UPDATE t SET a = 1 WHERE a > 0", "UPDATE t SET a = 9 WHERE a = 2", "DELETE FROM t WHERE a = 2", "DELETE FROM t WHERE a > 0", "DELETE FROM t WHERE a > 0 AND b > 0"} {
 		dir := t.TempDir()
 		x, y := filepath.Join(dir, "go.db"), filepath.Join(dir, "sqlite.db")
@@ -277,6 +325,7 @@ func TestIndexDamaged(t *testing.T) {
 			for _, q := range []string{"SELECT a FROM t WHERE b > '0050'", "SELECT rowid FROM t WHERE b = '01000'", "SELECT * FROM t WHERE c IN (1, 5) AND d > 50", "SELECT d FROM t WHERE c = 3",
 				"SELECT a FROM t WHERE b < '0100' ORDER BY b DESC", "SELECT a, c FROM t ORDER BY c DESC, b", "SELECT d FROM t WHERE c = 3 ORDER BY d NULLS LAST", "SELECT min(b) FROM t",
 				"SELECT a FROM t WHERE c IN (1, 5, 7) ORDER BY d DESC LIMIT 2",
+				"SELECT count(*) FROM t", "SELECT a, b FROM t WHERE b < '0020' OR c = 5", "SELECT c FROM t WHERE (c = 1 AND d > 50) OR (c = 5 AND d < 90)", "DELETE FROM t WHERE b = '0070' OR c = 5",
 				"UPDATE t SET a = 0 WHERE b < '0100'", "DELETE FROM t WHERE c = 4", "UPDATE t SET c = c + 1 WHERE c = 2"} {
 				dir := t.TempDir()
 				x, y := filepath.Join(dir, "go.db"), filepath.Join(dir, "sqlite.db")

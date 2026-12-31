@@ -32,6 +32,7 @@ type compiler struct {
 	query    *query
 	tabName  string // the name that qualifies its columns (alias or name)
 	analyzed bool   // the database has ANALYZE statistics
+	writes   bool   // the statement writes the database (writeMask)
 
 	ops           []vdbe.Op
 	nMem          int
@@ -43,10 +44,6 @@ type compiler struct {
 	selBase int
 	// nTab is the number of cursors allocated (pParse->nTab).
 	nTab int
-	// inSubrtn holds the subroutine coded for the list of each IN
-	// expression (sqlite3's EP_Subrtn and y.sub, which last as long as the
-	// Parse).
-	inSubrtn map[*parse.Expr]inSub
 	// unsupported is a refusal found while coding, returned once coding
 	// has found no error.
 	unsupported error
