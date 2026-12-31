@@ -758,7 +758,7 @@ func stringToID(x *Expr) *Expr {
 	case x.Op == OpString:
 		return &Expr{Op: OpID, Column: x.Text, Flags: FlagQuoted}
 	case x.Op == OpCollate && x.Left.Op == OpString:
-		return &Expr{Op: OpCollate, Text: x.Text, Left: stringToID(x.Left)}
+		return &Expr{Op: OpCollate, Text: x.Text, Left: stringToID(x.Left), Flags: x.Flags}
 	}
 	return x
 }

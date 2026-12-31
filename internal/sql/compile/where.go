@@ -345,7 +345,7 @@ restart:
 			break
 		}
 		for k, op := range []parse.Op{parse.OpGe, parse.OpLe} {
-			ne := &parse.Expr{Op: op, Left: e.Left.Copy(), Right: e.List[k].Copy()}
+			ne := w.c.newNode(parse.Expr{Op: op, Left: e.Left.Copy(), Right: e.List[k].Copy()})
 			if err := w.analyze(w.add(ne, i)); err != nil {
 				return err
 			}
@@ -535,9 +535,9 @@ func (w *whereClause) orToIN(orWc *whereClause) *parse.Expr {
 	}
 	left := first.Left.Copy()
 	if coll.name != "" && !parse.EqualName(w.c.collSeq(left).name, coll.name) {
-		left = &parse.Expr{Op: parse.OpCollate, Text: coll.name, Left: left, Pos: left.Pos, End: left.End}
+		left = &parse.Expr{Op: parse.OpCollate, Text: coll.name, Left: left, Flags: parse.FlagCollate, Pos: left.Pos, End: left.End}
 	}
-	return &parse.Expr{Op: parse.OpIn, Left: left, List: list, Pos: first.Pos, End: first.End}
+	return &parse.Expr{Op: parse.OpIn, Left: left, List: list, Flags: left.Flags & parse.FlagPropagate, Pos: first.Pos, End: first.End}
 }
 
 // compareCollSeq is sqlite3ExprCompareCollSeq.
@@ -598,8 +598,8 @@ func (w *whereClause) likeTerms(i int) error {
 		op parse.Op
 		s  []byte
 	}{{parse.OpGe, b1}, {parse.OpLt, b2}} {
-		l := &parse.Expr{Op: parse.OpCollate, Text: coll, Left: left.Copy()}
-		ne := &parse.Expr{Op: b.op, Left: l, Right: &parse.Expr{Op: parse.OpString, Text: string(b.s)}}
+		l := &parse.Expr{Op: parse.OpCollate, Text: coll, Left: left.Copy(), Flags: parse.FlagCollate}
+		ne := &parse.Expr{Op: b.op, Flags: parse.FlagCollate, Left: l, Right: &parse.Expr{Op: parse.OpString, Text: string(b.s)}}
 		idx[n] = w.add(ne, parent)
 		w.terms[idx[n]].likeOpt = true
 	}

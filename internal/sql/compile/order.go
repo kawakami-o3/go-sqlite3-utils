@@ -117,7 +117,7 @@ func (c *compiler) resolveOrderGroupBy(items []parse.OrderTerm, cols []parse.Res
 		// outer COLLATE.
 		dup := cols[t.col-1].Expr.Copy()
 		if t.e.Op == parse.OpCollate {
-			dup = &parse.Expr{Op: parse.OpCollate, Text: t.e.Text, Left: dup, Pos: t.e.Pos, End: t.e.End}
+			dup = &parse.Expr{Op: parse.OpCollate, Text: t.e.Text, Left: dup, Flags: parse.FlagCollate, Pos: t.e.Pos, End: t.e.End}
 		}
 		t.e = dup
 	}
