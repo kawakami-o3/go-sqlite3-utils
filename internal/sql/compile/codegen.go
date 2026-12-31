@@ -118,6 +118,10 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		if op == parse.OpIs || op == parse.OpIsNot {
 			op, p5 = map[bool]parse.Op{true: parse.OpEq, false: parse.OpNe}[op == parse.OpIs], vdbe.NullEq
 		}
+		if vectorSize(e.Left) > 1 {
+			c.codeVectorCompare(e, target, op, p5)
+			break
+		}
 		r1 := c.codeTemp(e.Left)
 		r2 := c.codeTemp(e.Right)
 		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: target})
@@ -216,6 +220,8 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		c.resolveLabel(destIfNull)
 	case parse.OpCase:
 		c.codeCase(e, target)
+	case parse.OpVector:
+		c.fail(errRowValue)
 	default: // OpNull
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
 	}
@@ -400,6 +406,89 @@ func (c *compiler) codeCompare(l, r *parse.Expr, op parse.Op, in1, in2, dest, ju
 	c.emit(vdbe.Op{Opcode: compareOps[op], P1: in2, P2: dest, P3: in1, P4: coll, P5: p5})
 }
 
+// codeVectorCompare is sqlite3's codeVectorCompare: the comparison e of two
+// row values, as op and p5 (NullEq for IS and IS NOT), into dest.
+func (c *compiler) codeVectorCompare(e *parse.Expr, dest int, op parse.Op, p5 int) {
+	if c.err != nil {
+		return
+	}
+	n := vectorSize(e.Left)
+	if n != vectorSize(e.Right) {
+		c.fail(errRowValue)
+		return
+	}
+	opx := op // of all elements but the last
+	switch op {
+	case parse.OpLe:
+		opx = parse.OpLt
+	case parse.OpGe:
+		opx = parse.OpGt
+	case parse.OpNe:
+		opx = parse.OpEq
+	}
+	done := c.newLabel()
+	c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: dest})
+	for i := 0; ; i++ {
+		l, r1 := c.vectorRegister(e.Left, i)
+		r, r2 := c.vectorRegister(e.Right, i)
+		addrCmp := c.addr()
+		c.codeCompare(l, r, opx, r1, r2, done, p5, e.Has(parse.FlagCommuted))
+		if (opx == parse.OpLt || opx == parse.OpGt) && i < n-1 {
+			addrCmp = c.emit(vdbe.Op{Opcode: vdbe.OpElseEq})
+		}
+		if p5 == vdbe.NullEq {
+			c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: dest})
+		} else {
+			c.emit(vdbe.Op{Opcode: vdbe.OpZeroOrNull, P1: r1, P2: dest, P3: r2})
+		}
+		if i == n-1 {
+			break
+		}
+		if opx == parse.OpEq {
+			c.emit(vdbe.Op{Opcode: vdbe.OpNotNull, P1: dest, P2: done})
+		} else {
+			c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: done})
+			if i == n-2 {
+				opx = op
+			}
+		}
+		c.jumpHere(addrCmp)
+	}
+	c.resolveLabel(done)
+	if op == parse.OpNe {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNot, P1: dest, P2: dest})
+	}
+}
+
+// vectorRegister is exprVectorRegister: element i of the row value e, and
+// the register that holds it.
+func (c *compiler) vectorRegister(e *parse.Expr, i int) (*parse.Expr, int) {
+	if e.Op == opRegister {
+		return e.Left.List[i], e.Cursor + i
+	}
+	return e.List[i], c.codeTemp(e.List[i])
+}
+
+// codeVector is exprCodeVector: code e, which may be a row value, and return
+// the first of the registers that hold it.
+func (c *compiler) codeVector(e *parse.Expr) int {
+	n := vectorSize(e)
+	if n == 1 {
+		return c.codeTemp(e)
+	}
+	reg := c.nMem + 1
+	c.nMem += n
+	for i, x := range e.List {
+		// sqlite3ExprCodeFactorable
+		if c.okConstFactor && exprConst(x, true) {
+			c.runJustOnce(x, reg+i)
+		} else {
+			c.code(x.Copy(), reg+i)
+		}
+	}
+	return reg
+}
+
 // codeBetween is exprCodeBetween: the left operand is computed once, and
 // "x>=lo AND x<=hi" is coded with jump (IfTrue / IfFalse) or as a value.
 func (c *compiler) codeBetween(e *parse.Expr, dest int, jump func(*parse.Expr, int, int), jumpIfNull int) {
@@ -408,7 +497,7 @@ func (c *compiler) codeBetween(e *parse.Expr, dest int, jump func(*parse.Expr, i
 		Left:  &parse.Expr{Op: parse.OpGe, Left: del, Right: e.List[0]},
 		Right: &parse.Expr{Op: parse.OpLe, Left: del, Right: e.List[1]},
 	}
-	toRegister(del, c.codeTemp(del))
+	toRegister(del, c.codeVector(del))
 	if jump != nil {
 		jump(and, dest, jumpIfNull)
 	} else {
@@ -422,7 +511,7 @@ func (c *compiler) codeCase(e *parse.Expr, target int) {
 	var x *parse.Expr
 	if e.Left != nil {
 		x = e.Left.Copy()
-		toRegister(x, c.codeTemp(x))
+		toRegister(x, c.codeVector(x))
 	}
 	n := len(e.List)
 	for i := 0; i+1 < n; i += 2 {
@@ -474,6 +563,10 @@ func (c *compiler) ifTrue(e *parse.Expr, dest, jumpIfNull int) {
 			c.ifFalse(e.Left, dest, j)
 		}
 	case parse.OpIs, parse.OpIsNot, parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
+		if vectorSize(e.Left) > 1 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpIf, P1: c.codeTemp(e), P2: dest, P3: b2i(jumpIfNull != 0)})
+			break
+		}
 		op := e.Op
 		switch op {
 		case parse.OpIs:
@@ -544,6 +637,10 @@ func (c *compiler) ifFalse(e *parse.Expr, dest, jumpIfNull int) {
 			c.ifTrue(e.Left, dest, j)
 		}
 	case parse.OpIs, parse.OpIsNot, parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe:
+		if vectorSize(e.Left) > 1 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpIfNot, P1: c.codeTemp(e), P2: dest, P3: b2i(jumpIfNull != 0)})
+			break
+		}
 		var op parse.Op
 		switch e.Op {
 		case parse.OpIs:

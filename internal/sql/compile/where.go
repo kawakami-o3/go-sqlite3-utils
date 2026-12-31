@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
@@ -243,6 +244,9 @@ restart:
 	t.usesTab = usesTable(e)
 	t.leftCol, t.allowed, t.single, t.eq = false, allowedOp(e.Op), false, false
 	t.equiv, t.orWc, t.indexable = false, nil, false
+	if w.c.unsupported == nil && hasVector(e) {
+		w.c.unsupported = errors.New("unsupported: row values in WHERE")
+	}
 	switch e.Op {
 	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull:
 		left, right := skipCollate(e.Left), skipCollate(e.Right)

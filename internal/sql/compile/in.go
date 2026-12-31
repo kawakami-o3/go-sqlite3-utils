@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
@@ -15,6 +16,18 @@ const opflagTypeofArg = 0x80
 // (IN_INDEX_NOOP) when it has at most two elements or is not constant;
 // otherwise it is put once in an ephemeral index (IN_INDEX_EPH).
 func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
+	if vectorSize(e.Left) > 1 {
+		// sqlite3 makes the list a subquery (VALUES).
+		c.codeVector(e.Left)
+		for _, x := range e.List {
+			c.codeVector(x)
+		}
+		for _, x := range e.Left.List {
+			c.collSeq(x)
+		}
+		c.unsupported = errors.New("unsupported: row values in IN")
+		return
+	}
 	left := e.Left
 	// VdbeNoopComment "begin IN expr": an OP_Noop in a build with EXPLAIN
 	// comments.
