@@ -87,6 +87,9 @@ func (p *parser) updateStmt() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		if list && e.Op == OpSelect {
+			return nil, unsupportedf("SET of a list of columns to a subquery")
+		}
 		// sqlite3ExprListAppendVector.
 		values := []*Expr{e}
 		if list && e.Op == OpVector {

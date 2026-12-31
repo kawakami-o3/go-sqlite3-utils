@@ -691,8 +691,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT a FROM p WHERE a IN p",
 		"SELECT a FROM p WHERE a NOT IN main.p",
 		"SELECT a FROM p WHERE (a, b) IN ((1, 2))",
-		"SELECT (SELECT 1)",
-		"SELECT EXISTS (SELECT 1)",
 		"SELECT abs(1)",
 		"SELECT median(a) FROM p",
 		"SELECT ?",

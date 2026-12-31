@@ -2,6 +2,7 @@ package parse
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -25,6 +26,81 @@ type Select struct {
 	// Limit is the OpLimit node of LIMIT (Left) and OFFSET (Right, or
 	// nil), or nil.
 	Limit *Expr
+}
+
+// EachExpr calls f for the expressions of the SELECT, not those in FROM, in
+// the order of sqlite3WalkSelectExpr.
+func (s *Select) EachExpr(f func(e *Expr)) {
+	each := func(e *Expr) {
+		if e != nil {
+			f(e)
+		}
+	}
+	for _, rc := range s.Columns {
+		each(rc.Expr)
+	}
+	each(s.Where)
+	for _, e := range s.GroupBy {
+		each(e)
+	}
+	each(s.Having)
+	for _, t := range s.OrderBy {
+		each(t.Expr)
+	}
+	each(s.Limit)
+}
+
+// EachSelect calls f for s and the SELECTs in it, in the order of
+// sqlite3WalkSelect.
+func (s *Select) EachSelect(f func(s *Select)) {
+	f(s)
+	s.EachExpr(func(e *Expr) {
+		e.EachSubquery(func(e *Expr) { e.Query.(*Select).EachSelect(f) })
+	})
+	if s.From != nil && s.From.Sub != nil {
+		s.From.Sub.EachSelect(f)
+	}
+}
+
+// height is sqlite3SelectExprHeight.
+func (s *Select) height() int {
+	h := 0
+	for _, rc := range s.Columns {
+		if rc.Star {
+			h = max(h, 1) // TK_ASTERISK
+			if rc.Table != "" {
+				h = 2 // under TK_DOT
+			}
+		}
+	}
+	s.EachExpr(func(e *Expr) { h = max(h, e.Height) })
+	return h
+}
+
+// CopyQuery implements Query.
+func (s *Select) CopyQuery() Query {
+	c := *s
+	c.Columns = slices.Clone(s.Columns)
+	for i := range c.Columns {
+		c.Columns[i].Expr = c.Columns[i].Expr.Copy()
+	}
+	if s.From != nil {
+		from := *s.From
+		if from.Sub != nil {
+			from.Sub = from.Sub.CopyQuery().(*Select)
+		}
+		c.From = &from
+	}
+	c.Where, c.Having, c.Limit = s.Where.Copy(), s.Having.Copy(), s.Limit.Copy()
+	c.GroupBy = slices.Clone(s.GroupBy)
+	for i, e := range c.GroupBy {
+		c.GroupBy[i] = e.Copy()
+	}
+	c.OrderBy = slices.Clone(s.OrderBy)
+	for i := range c.OrderBy {
+		c.OrderBy[i].Expr = c.OrderBy[i].Expr.Copy()
+	}
+	return &c
 }
 
 // OrderTerm is a term of ORDER BY: the expression and its sort flags.

@@ -227,12 +227,12 @@ func TestSchemaSQLRandom(t *testing.T) {
 		edits, sqls = append(edits, e), append(sqls, sql)
 	}
 	diffSchemas(t, setup, edits, func(t *testing.T, i int, got, want string) {
-		// What this package does not parse (subqueries, joins, row values,
+		// What this package does not parse (joins, row values,
 		// the statements of a trigger) may hide an error or make a later
 		// one another, no more.
 		sql := sqls[i]
 		_, body, _ := strings.Cut(sql, "BEGIN")
-		if want != "" && (strings.Contains(sql, "( SELECT") || strings.Contains(sql, "FROM t ,") || strings.Contains(sql, "( (") || body != "") {
+		if want != "" && (strings.Contains(sql, "FROM t ,") || strings.Contains(sql, "( (") || body != "") {
 			t.Logf("known: %s\n got %q\nwant %q", edits[i], got, want)
 			return
 		}

@@ -140,7 +140,7 @@ func TestUpdateRefused(t *testing.T) {
 		{"UPDATE t NOT INDEXED SET b = 1", "INDEXED BY"},
 		{"UPDATE OR REPLACE t SET b = 1", "UPDATE OR"},
 		{"UPDATE OR IGNORE t SET b = 1", "UPDATE OR"},
-		{"UPDATE t SET (b, z) = (SELECT 1, 2)", "subqueries"},
+		{"UPDATE t SET (b, z) = (SELECT 1, 2)", "to a subquery"},
 		{"UPDATE t SET b = 1 FROM ix", "FROM"},
 		{"WITH c AS (SELECT 1) UPDATE t SET b = 1", ""},
 		{"UPDATE tr SET a = 1", "triggers"},
