@@ -489,6 +489,8 @@ func (c *compiler) constOrGroupBy(e *parse.Expr, group []orderTerm) bool {
 		}
 	}
 	switch e.Op {
+	case parse.OpSelect, parse.OpExists:
+		return false
 	case parse.OpColumn:
 		return e.Fixed != nil
 	case parse.OpFunction:

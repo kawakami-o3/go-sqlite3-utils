@@ -1,43 +1,120 @@
 package sqlite3utils_test
 
 import (
+	"flag"
+	"fmt"
+	"math/rand"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
 )
 
-// TestExprSubqueryErrors compares the errors of the parser for subqueries in
-// expressions, and the statements that keep one without running it.
+// TestExprSubquery compares SELECTs with subqueries in their expressions that
+// read no table of the query around them.
+func TestExprSubquery(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	stmts := []string{
+		// The value, NULL without a row, and LIMIT, OFFSET, DISTINCT and ORDER BY.
+		"SELECT (SELECT 1)", "SELECT (SELECT a FROM t WHERE a > 90)", "SELECT (SELECT max(a) FROM u), (SELECT c FROM t GROUP BY c HAVING count(*) > 0)",
+		"SELECT (SELECT a FROM t LIMIT 0), (SELECT a FROM t LIMIT 1), (SELECT a FROM t LIMIT 2+1), (SELECT a FROM t LIMIT -1), (SELECT a FROM t LIMIT 5)", "SELECT (SELECT a FROM t LIMIT 1 OFFSET 2), (SELECT a FROM t LIMIT 0 OFFSET 2)",
+		"SELECT (SELECT DISTINCT c FROM t LIMIT 1 OFFSET 1), (SELECT DISTINCT c FROM t LIMIT 1 OFFSET 9), (SELECT DISTINCT c FROM t LIMIT 3)", "SELECT (SELECT b FROM t ORDER BY c DESC), (SELECT b FROM t ORDER BY c || 'x' LIMIT 1 OFFSET 1), (SELECT b FROM t ORDER BY c || 'x' LIMIT 1 OFFSET 9)",
+		"SELECT (SELECT DISTINCT b FROM t ORDER BY c || 'x' LIMIT 1 OFFSET 9), (SELECT DISTINCT b FROM t ORDER BY c || 'x' LIMIT 4 OFFSET 1)", "SELECT (SELECT a FROM t LIMIT (SELECT 1) OFFSET (SELECT 2)), a FROM u LIMIT (SELECT 2)", "SELECT (SELECT (SELECT (SELECT max(a) FROM t)))",
+		// EXISTS.
+		"SELECT EXISTS (SELECT 1), EXISTS (SELECT * FROM t WHERE a > 90), NOT EXISTS (SELECT a, b FROM t ORDER BY b), EXISTS (SELECT DISTINCT b FROM t ORDER BY c LIMIT 3)", "SELECT EXISTS (SELECT count(*) FROM t WHERE a > 90), EXISTS (SELECT 1 FROM t GROUP BY b LIMIT 0), EXISTS (SELECT a FROM t LIMIT 1 OFFSET 9)",
+		"SELECT EXISTS (SELECT * FROM v2), EXISTS (SELECT * FROM agg), EXISTS (SELECT p FROM v2 ORDER BY q)", "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM t WHERE a = 99)", "SELECT a FROM t WHERE EXISTS (SELECT 1) AND a > 1", "SELECT a FROM t WHERE EXISTS (SELECT count(*) FROM t) AND b", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM v1 LIMIT 1)",
+		"SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) OR a = 1", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) = 1", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM v1)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) LIMIT 2 OFFSET 1",
+		// Operators: the operand without a subquery comes first.
+		"SELECT c = (SELECT 1), (SELECT 1) = c, c + (SELECT 1), (SELECT 1) + c, a + (SELECT 1), (SELECT 1) - a, (SELECT NULL) || (SELECT 1) FROM t", "SELECT c IS (SELECT 1), (SELECT NULL) IS NOT c, (SELECT 1) IS NULL, (SELECT NULL) NOTNULL, -(SELECT 1), ~(SELECT 1), NOT (SELECT 1) FROM t",
+		"SELECT c AND (SELECT 1), (SELECT 1) AND c, c OR (SELECT 1), (SELECT 0) OR c, (SELECT 0) AND (SELECT 1), (c AND (SELECT 1)) OR (SELECT NULL) FROM t", "SELECT c AND ((SELECT 1), a) = (c, 2), c AND (a, (SELECT 1)) = (2, c) FROM t", "SELECT a FROM t WHERE (SELECT 1) AND c > 1 OR (SELECT 0)", "SELECT a FROM t WHERE NOT ((SELECT 1) AND c > 1)", "SELECT a FROM t WHERE NOT ((SELECT 0) OR c > 1)", "SELECT a FROM t WHERE NOT (c < (SELECT 2))", "SELECT a FROM t WHERE (c < (SELECT 2)) IS NOT TRUE",
+		"SELECT CASE WHEN c > (SELECT 1) THEN (SELECT 'x') ELSE (SELECT 'y') END, CASE (SELECT 1) WHEN c THEN 1 WHEN (SELECT 1) THEN 2 END, CASE c WHEN (SELECT 1) THEN 5 END FROM t", "SELECT c BETWEEN (SELECT 1) AND 3, (SELECT 2) BETWEEN c AND (SELECT 5) FROM t", "SELECT a FROM t WHERE a BETWEEN (SELECT 2) AND (SELECT 3)",
+		"SELECT CAST((SELECT b FROM t) AS INT), (SELECT b FROM t) COLLATE nocase = 'B', b LIKE (SELECT 'B%'), b LIKE (SELECT b FROM t) FROM t", "SELECT (SELECT b FROM t) = 'B', 'B' = (SELECT b FROM t), (SELECT a FROM w) = 1, (SELECT a FROM u) = '1', (SELECT (SELECT a FROM u)) = '1'",
+		"SELECT (SELECT a FROM t LIMIT '0'), (SELECT a FROM t LIMIT (SELECT '0')), (SELECT a FROM t LIMIT '2')",
+		// IN lists that are not constant.
+		"SELECT a IN (EXISTS (SELECT 1)), a IN (1 + (SELECT 1)) FROM t",
+		"SELECT 1 IN ((SELECT 1), 2), a IN (1, (SELECT 2), 3), (SELECT 1) IN (1, 2, 3), (SELECT c FROM t) IN (3, 'x', NULL) FROM t", "SELECT a FROM t WHERE a IN ((SELECT 1), 2, 3)", "SELECT a FROM t WHERE b IN ('a', (SELECT 'b'), 'x') ORDER BY b", "SELECT a FROM t WHERE c IN (1, 3, (SELECT 2.5)) AND b IN ((SELECT 'b'), 'q')",
+		// Terms of WHERE, indexes and the OR optimization.
+		"SELECT a FROM t WHERE (SELECT 1)", "SELECT 1 WHERE (SELECT 1)", "SELECT a FROM t WHERE (SELECT 0) AND 1 = 2", "SELECT a FROM t WHERE a = (SELECT 2)", "SELECT a FROM t WHERE b = (SELECT 'B') AND c > (SELECT 0)", "SELECT a FROM t WHERE rowid > (SELECT 1) AND rowid < (SELECT 4)", "SELECT a FROM t WHERE a = (SELECT 1) OR b = (SELECT 'x')", "SELECT a FROM t WHERE (a = 1 OR b = 'x') AND c > (SELECT 0)",
+		"SELECT a FROM t WHERE a = (SELECT 1) AND b = a", "SELECT a FROM t WHERE c = (SELECT 1) ORDER BY b", "SELECT a FROM t WHERE (a, c) = ((SELECT 1), 3)", "SELECT a FROM t WHERE (a, c) > ((SELECT 1), (SELECT 1))", "SELECT a FROM t WHERE ((SELECT 1), a) = (1, 2)", "SELECT ((SELECT 1), a) = (c, 2), (c, 2) < ((SELECT 1), a), (a, (SELECT 1)) >= (c, c) FROM t", "SELECT a FROM t WHERE ((SELECT 1), a) > (c, 2) AND (c, a) <> ((SELECT 1), 1)",
+		// GROUP BY, HAVING, ORDER BY and aggregates.
+		"SELECT count(*), (SELECT 1) FROM t GROUP BY (SELECT 1)", "SELECT c, max(a) + (SELECT 1) FROM t GROUP BY c HAVING max(a) > (SELECT 1)", "SELECT c FROM t GROUP BY c HAVING (SELECT 1)", "SELECT sum((SELECT 2)), sum(a + (SELECT 2)), count((SELECT NULL)) FROM t", "SELECT a FROM t ORDER BY (SELECT 1), c", "SELECT a FROM t ORDER BY c + (SELECT 1) DESC LIMIT (SELECT 3)",
+		"SELECT max(a), (SELECT max(a) FROM u) FROM t WHERE a < (SELECT max(a) FROM u) + 1", "SELECT DISTINCT (SELECT 1), c IS NULL FROM t", "SELECT DISTINCT c FROM t ORDER BY c, (SELECT 1)", "SELECT sum(a IN (1, 2, 3, 4)), sum(b IN (1, a)) FROM t", "SELECT a IN (1, 2, 3, 4), a > (SELECT 1) FROM t GROUP BY a HAVING a + (SELECT 1)", "SELECT count(*) FROM t WHERE (SELECT 1)", "SELECT min(c) FROM t WHERE c > (SELECT 0)",
+		// Aliases: the copies share the subroutine.
+		"SELECT (SELECT max(a) FROM t) AS x, c FROM t WHERE x = 8 ORDER BY x", "SELECT (SELECT 1) AS x FROM t GROUP BY x HAVING x", "SELECT c, (SELECT 1) AS x FROM t WHERE c = x OR x = c", "SELECT (SELECT 1) AS x FROM t WHERE c + x AND x + c",
+		// With FROM subqueries and views, in and around.
+		"SELECT x FROM (SELECT (SELECT 1) AS x, a FROM t) WHERE a > x", "SELECT x + x FROM (SELECT (SELECT max(a) FROM t) AS x FROM t)", "SELECT x FROM (SELECT DISTINCT (SELECT 1) AS x, a FROM t) WHERE a > (SELECT 1)", "SELECT * FROM (SELECT a, b FROM t WHERE a > (SELECT 1) LIMIT 3) WHERE a = (SELECT 2)", "SELECT x FROM (SELECT (SELECT a FROM v1 LIMIT 1) AS x FROM v3)",
+		"SELECT (SELECT y FROM nested), (SELECT max(q) FROM (SELECT * FROM v2 LIMIT 2)), (SELECT n FROM agg WHERE c = 3)", "SELECT (SELECT a FROM (SELECT a, b FROM t ORDER BY b)), (SELECT a FROM v1 WHERE a > (SELECT p FROM v2))", "SELECT x FROM (SELECT (SELECT a FROM u) AS x FROM t ORDER BY a) WHERE x = '1'", "SELECT x COLLATE nocase FROM (SELECT (SELECT b FROM t) AS x FROM u) WHERE x = 'B'",
+		"SELECT * FROM (SELECT (SELECT 1) AS x FROM t) ORDER BY x", "SELECT 1 FROM (SELECT EXISTS (SELECT 1 FROM t) AS x FROM u) WHERE x", "SELECT c FROM (SELECT * FROM t) WHERE c = (SELECT 1) AND c = 1",
+		"SELECT a FROM (SELECT DISTINCT * FROM u) WHERE a = (SELECT 1) AND a = 2.5",
+		// ISNULL of a column that has no NULL is constant only in a WHERE in a WHERE.
+		"SELECT (SELECT 1 FROM t WHERE a IS NULL) FROM t", "SELECT 1 FROM t WHERE (SELECT 1 FROM t WHERE a IS NULL)", "SELECT (SELECT 1 FROM t WHERE (SELECT 1 FROM t WHERE a IS NULL)) FROM t", "SELECT 1 LIMIT (SELECT 1 FROM t WHERE a NOTNULL)",
+		// How often a subquery is expected to run has a part in its plan.
+		"SELECT (SELECT c FROM t WHERE c > 0 GROUP BY a) FROM t", "SELECT (SELECT c FROM t WHERE b = 'x' GROUP BY a) FROM (SELECT * FROM u LIMIT 2)", "SELECT (SELECT p FROM (SELECT p FROM v2 LIMIT 3) WHERE p = 1) FROM t", "SELECT (SELECT n FROM agg WHERE n = 1) FROM t WHERE a = 1", "SELECT (SELECT n FROM agg WHERE n = 1) FROM (SELECT DISTINCT c FROM t LIMIT 1)", "SELECT a FROM t WHERE a IN (1, (SELECT n FROM agg WHERE n = 1))",
+		"SELECT 1 FROM (SELECT DISTINCT 1 AS k, x FROM (SELECT c AS x FROM t LIMIT 1) WHERE NOT x) WHERE k = (SELECT count(*) FROM (SELECT 1 AS a, (SELECT max(a) FROM v1) AS b) WHERE a IN (b, 2))",
+		// The same name inside is that of the table inside.
+		"SELECT a, (SELECT a FROM u), (SELECT u.a FROM u) FROM t", "SELECT (SELECT t.a FROM t WHERE t.b = 'x') FROM t",
+	}
+	comparePlans(t, flattenSetup, stmts)
+	// Without WHERE EXISTS, the names of the columns.
+	diffQueries(t, sqlitecli.NewDB(t, flattenSetup), []string{"SELECT (SELECT  1), EXISTS (SELECT 1 ), (SELECT a AS z FROM t), * FROM (SELECT (SELECT 1), a FROM t)"})
+	comparePlans(t, "CREATE TABLE t(a, b, c); CREATE INDEX tc ON t(c); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2); ANALYZE;",
+		[]string{"SELECT * FROM t WHERE b = (SELECT 1)"})
+}
+
+// TestExprSubqueryErrors compares the errors, in the order sqlite3 finds them,
+// and statements that create something with a subquery in it.
 func TestExprSubqueryErrors(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	// Queries that sqlite3 runs, or whose names it rejects, are refused.
-	refused := func(s, want string) {
-		for _, m := range []string{"syntax error", "incomplete input", "overflow", "prohibited"} {
-			if strings.Contains(want, m) {
-				t.Errorf("%.300s is refused, want %s", s, want)
-			}
-		}
-	}
-	compareWrites(t, flattenSetup, []string{
+	stmts := []string{
+		// The tables of all SELECTs come before any name.
+		"SELECT zz, (SELECT 1 FROM nosuch) FROM t", "SELECT (SELECT yy FROM t), (SELECT 1 FROM nosuch)", "SELECT (SELECT yy FROM t) FROM t ORDER BY zz", "SELECT (SELECT (SELECT 1 FROM n1) FROM n2)", "SELECT (SELECT 1 FROM n1) FROM n2", "SELECT 1 FROM t WHERE (SELECT 1 FROM n1) GROUP BY (SELECT 1 FROM n2)", "SELECT 1 FROM t LIMIT (SELECT 1 FROM n1)", "SELECT 1 FROM t ORDER BY (SELECT 1 FROM n1) LIMIT (SELECT 1 FROM n2)", "SELECT (SELECT 1 FROM bad)", "SELECT (SELECT *)", "SELECT (SELECT nosuch.* FROM t)",
+		"SELECT (SELECT 1 FROM (SELECT yy FROM t)), zz", "SELECT * FROM (SELECT (SELECT 1 FROM n1) FROM n2)", "SELECT * FROM (SELECT (SELECT yy FROM t) FROM t)",
+		// Names, functions and collations.
+		"SELECT (SELECT zz)", "SELECT (SELECT zz FROM t) FROM u", "SELECT (SELECT 1 LIMIT a) FROM t", "SELECT (SELECT a FROM t LIMIT a)", "SELECT like((SELECT zz))", "SELECT like((SELECT zz), yy)", "SELECT like((SELECT zz)), yy", "SELECT ((SELECT zz) IS NULL) + yy", "SELECT ((SELECT 1) IS NULL) + yy", "SELECT (zz IS NULL) + (SELECT yy FROM nosuch)", "SELECT (SELECT zz) + yy", "SELECT max((SELECT zz))", "SELECT count(*) FROM t WHERE max((SELECT 1))", "SELECT (SELECT a FROM t WHERE max(a)) FROM u", "SELECT (SELECT a AS k FROM t GROUP BY max(k))",
+		"SELECT (SELECT b COLLATE n1 FROM t) COLLATE n2 = 1", "SELECT (SELECT 1 FROM t WHERE b COLLATE n1 = 1), b COLLATE n2 = 1 FROM t", "SELECT (SELECT x FROM (SELECT b COLLATE n1 AS x FROM t LIMIT 1)) FROM (SELECT b COLLATE n2 AS y FROM t LIMIT 1)", "SELECT (SELECT DISTINCT b COLLATE n1 FROM t)", "SELECT b COLLATE n1 = 1, (SELECT 1 FROM t WHERE b COLLATE n2 = 1) FROM t", "SELECT (SELECT 1 FROM (SELECT b COLLATE n1 AS x FROM t LIMIT 1))", "SELECT (SELECT 1 FROM (SELECT b COLLATE n1 AS x FROM t LIMIT 1)) FROM (SELECT b COLLATE n2 AS y FROM t LIMIT 1)", "SELECT 1 FROM t ORDER BY (SELECT 1) COLLATE n1",
+		// The number of columns.
+		"SELECT (SELECT a, b FROM t)", "SELECT (SELECT * FROM t) + 1", "SELECT (SELECT 1, 2) = 1", "SELECT 1 = (SELECT 1, 2)", "SELECT (1, 2) = (SELECT 1)", "SELECT (1, 2, 3) = (SELECT 1, 2)", "SELECT (SELECT 1, 2) BETWEEN 1 AND 2", "SELECT (SELECT 1, 2) IN (1, 2)", "SELECT (SELECT 1, 2) IN ()", "SELECT (SELECT 1, 2) IS NULL", "SELECT (SELECT 1, 2) IS TRUE", "SELECT NOT (SELECT 1, 2)", "SELECT (SELECT 1, 2) AND 0", "SELECT 0 AND (SELECT 1, 2)", "SELECT CASE (SELECT 1, 2) WHEN 1 THEN 1 END", "SELECT CASE 1 WHEN 1 THEN (SELECT 1, 2) END",
+		"SELECT (SELECT 1, 2) AS x FROM t WHERE x", "SELECT (SELECT 1, 2) AS x FROM t ORDER BY x", "SELECT (SELECT 1, 2) AS x FROM t ORDER BY 1", "SELECT * FROM (SELECT (SELECT 1, 2) AS x FROM t)", "SELECT x + 1 FROM (SELECT (SELECT 1, 2) AS x FROM t)", "SELECT 1 FROM (SELECT (SELECT 1, 2) AS x FROM t)", "SELECT * FROM (SELECT DISTINCT (SELECT 1, 2) AS x FROM t)", "SELECT (SELECT 1, 2), (1, 2)", "SELECT (1, 2), (SELECT 1, 2)", "SELECT max((SELECT 1, 2)) FROM t", "SELECT 1 FROM t WHERE (SELECT 1, 2)", "SELECT 1 FROM t GROUP BY (SELECT 1, 2)", "SELECT 1 LIMIT (SELECT 1, 2)", "SELECT EXISTS (SELECT 1, 2) = (SELECT 1, 2)", "SELECT (SELECT (SELECT 1, 2))", "SELECT EXISTS (SELECT (SELECT 1, 2))", "SELECT EXISTS (SELECT 1 WHERE (SELECT 1, 2))",
 		// Syntax.
 		"SELECT EXISTS 1", "SELECT EXISTS (1)", "SELECT EXISTS", "SELECT EXISTS (", "SELECT exists FROM t", "SELECT (SELECT 1", "SELECT (SELECT)", "SELECT (SELECT 1;)", "SELECT (SELECT 1,)", "SELECT ((SELECT 1), (SELECT 2))", "SELECT ((SELECT 1)) x", "SELECT (SELECT 1) (SELECT 2)", "SELECT NOT EXISTS", "SELECT (SELECT 1) 'x' FROM", "SELECT length(SELECT 1)", "SELECT (SELECT 1 ORDER BY 2)", "SELECT (SELECT 1 GROUP BY 2)",
 		// Where sqlite3 takes no subquery, and views, which take them.
 		"CREATE TABLE q(a, CHECK ((SELECT 1)))", "CREATE TABLE q(a, CHECK (a > EXISTS (SELECT 1) + zz))", "CREATE TABLE q(a DEFAULT (SELECT 1))", "CREATE TABLE q(a DEFAULT ((SELECT 1)))", "CREATE TABLE q(a DEFAULT (EXISTS (SELECT 1)))", "CREATE TABLE q(a DEFAULT (1 + (SELECT 1)))", "CREATE TABLE q(a, b AS ((SELECT 1)))",
 		"CREATE INDEX q ON t((SELECT 1))", "CREATE INDEX q ON t(EXISTS (SELECT 1) + zz)", "CREATE INDEX q ON t(b) WHERE (SELECT 1)", "CREATE VIEW q AS SELECT (SELECT 1 FROM aux.t)", "CREATE VIEW q AS SELECT * FROM aux.t WHERE EXISTS (SELECT 1 FROM aux2.t)", "CREATE VIEW q AS SELECT (SELECT (SELECT 1 FROM aux.t) FROM (SELECT 1 FROM aux2.t))",
-		"CREATE VIEW q AS SELECT (SELECT max(a) FROM main.t) AS m, EXISTS (SELECT 1 FROM nothere) AS e", "CREATE VIEW r AS SELECT a, (SELECT max(a) FROM u) AS m FROM t WHERE a > (SELECT min(a) FROM u)",
-	}, func(s, _, want string) { refused(s, want) })
+		"CREATE VIEW q AS SELECT (SELECT max(a) FROM main.t) AS m, EXISTS (SELECT 1 FROM nothere) AS e", "SELECT * FROM q", "CREATE VIEW r AS SELECT a, (SELECT max(a) FROM u) AS m FROM t WHERE a > (SELECT min(a) FROM u)", "SELECT * FROM r", "SELECT m FROM r WHERE a = (SELECT 3)", "SELECT (SELECT count(*) FROM r)", "CREATE VIEW q1 AS SELECT (SELECT load_extension(1))", "SELECT * FROM q1", "CREATE VIEW q2 AS SELECT 1 FROM t WHERE EXISTS (SELECT load_extension(1) FROM t LIMIT 1)", "SELECT * FROM q2", "CREATE VIEW r1 AS SELECT (SELECT 1 FROM r2)", "CREATE VIEW r2 AS SELECT (SELECT 1 FROM r1)", "SELECT * FROM r1",
+		"INSERT INTO e VALUES ((SELECT 1 FROM nosuch), zz)", "INSERT INTO e VALUES (zz, (SELECT 1 FROM nosuch))", "INSERT INTO e VALUES ((SELECT 1), (SELECT zz))", "INSERT INTO e VALUES ((SELECT 1))", "UPDATE e SET x = (SELECT zz)", "UPDATE e SET x = (SELECT 1), zz = 1", "UPDATE e SET x = 1 WHERE (SELECT 1 FROM nosuch)", "DELETE FROM e WHERE x = (SELECT zz FROM t)", "DELETE FROM e WHERE x = (SELECT b COLLATE n1 = 1 FROM t)", "DELETE FROM e WHERE (SELECT 1, 2)", "DELETE FROM e WHERE (x, y) = (SELECT 1, zz)", "DELETE FROM e WHERE x = (SELECT * FROM t)", "DELETE FROM e WHERE (x, y) = (SELECT * FROM t)", "UPDATE e SET x = (zz IS NULL) + (SELECT yy FROM nosuch)", "UPDATE e SET x = (zz IS NULL) + (SELECT 1)", "UPDATE e SET x = (zz IS NULL) + (SELECT yy)", "UPDATE e SET x = (zz IS NULL) + (SELECT *)", "UPDATE e SET x = (zz IS NULL) + (SELECT yy FROM t)", "UPDATE e SET x = (SELECT 1 FROM (SELECT b COLLATE n1 AS k FROM t LIMIT 1)), y = zz", "UPDATE e SET x = (SELECT 1 FROM (SELECT b COLLATE n1 AS k FROM t LIMIT 1))", "INSERT INTO e VALUES ((SELECT 1), 2), (zz, 1)", "INSERT INTO e VALUES (1, 2), ((SELECT zz), 1)", "INSERT INTO e VALUES (1, 2), ((SELECT 1), 1), (1)", "INSERT INTO e SELECT zz, (SELECT 1 FROM nosuch)",
+	}
+	compareWrites(t, flattenSetup, stmts, func(s, err, want string) { t.Errorf("%.300s: %s, want %s", s, err, want) })
 
-	// As deep as the parser's stack goes, and more.
 	db := sqlitecli.NewDB(t, flattenSetup)
+	for want, stmts := range map[string][]string{
+		"a subquery that reads the outer query":  {"SELECT (SELECT a) FROM t", "SELECT (SELECT t.a FROM u) FROM t", "SELECT (SELECT (SELECT c)) FROM t", "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT 1 AS k, (SELECT 1) FROM t WHERE (SELECT k)", "SELECT (SELECT rowid FROM v1) FROM t", "SELECT (SELECT max(c) FROM u) FROM t"},
+		"EXISTS as a term of WHERE":              {"SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
+		"a subquery as a row value":              {"SELECT (1, 2) = (SELECT 1, 2)", "SELECT (SELECT 1, 2) < (SELECT 1, 2)", "SELECT (SELECT 1, 2) BETWEEN (1, 2) AND (3, 4)", "SELECT a FROM t WHERE (a, b) = (SELECT 1, 'b')"},
+		"IN with a subquery":                     {"SELECT 1 IN (SELECT 1)", "SELECT 1 IN ((SELECT 1))", "SELECT 1 NOT IN (VALUES (1))"},
+		"a subquery with an automatic index":     {"SELECT (SELECT n FROM agg WHERE n = 1) FROM t", "SELECT (SELECT n FROM agg WHERE n = 1) FROM (SELECT * FROM t LIMIT 1)", "SELECT 1 FROM t WHERE c > (SELECT p FROM (SELECT DISTINCT p FROM v2) WHERE p = 1)"},
+		"IN with a table":                        {"SELECT 1 IN t"},
+		"VALUES in an expression":                {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))"},
+		"WITH in an expression":                  {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
+		"a subquery in INSERT, UPDATE or DELETE": {"INSERT INTO e VALUES ((SELECT 1), 2)", "UPDATE e SET x = (SELECT 1)", "UPDATE e SET x = 1 WHERE EXISTS (SELECT 1)", "DELETE FROM e WHERE x = (SELECT 1)", "INSERT INTO e SELECT (SELECT 1), 2"},
+		"SET of a list of columns":               {"UPDATE e SET (x, y) = (SELECT 1, 2)"},
+	} {
+		for _, s := range stmts {
+			expectRefused(t, db, s, want)
+		}
+	}
+
+	// As deep as the parser's stack and the height of expressions go, and more.
 	check := func(s string) {
 		_, want := sqlitecli.RunErr(t, db, s+";")
-		if _, _, err := query(t, db, s); strings.HasPrefix(errString(err), "unsupported:") {
-			refused(s, want)
-		} else if errString(err) != want {
+		if _, _, err := query(t, db, s); errString(err) != want {
 			t.Errorf("%.60s... of %d bytes: err = %v, want %q", s, len(s), err, want)
 		}
+	}
+	for _, s := range []string{"SELECT (SELECT nofunc(1)), zz FROM t", "SELECT nofunc((SELECT zz))", "SELECT nofunc((SELECT zz), yy)", "SELECT nofunc((SELECT 1)), (SELECT zz)"} {
+		check(s)
 	}
 	for n := 1; n < 1400; n = n*5/4 + 1 {
 		check(strings.Repeat("SELECT (", n) + "SELECT 1" + strings.Repeat(")", n))
@@ -52,4 +129,157 @@ func TestExprSubqueryErrors(t *testing.T) {
 			}
 		}
 	}
+	for n := 994; n < 1003; n++ {
+		sum := "1" + strings.Repeat("+1", n)
+		check("SELECT (SELECT " + sum + ")")
+		check("SELECT (SELECT 1 FROM t WHERE " + sum + ")")
+		check("SELECT (SELECT 1 FROM t ORDER BY " + sum + ")")
+		check("SELECT (SELECT 1 LIMIT " + sum + ")")
+		check("SELECT (SELECT 1 FROM (SELECT " + sum + "))")
+		check("SELECT EXISTS (SELECT t.* FROM t)" + strings.Repeat("+1", n))
+		check("SELECT EXISTS (SELECT * FROM t)" + strings.Repeat("+1", n))
+		half := "1" + strings.Repeat("+1", n/2)
+		check("SELECT (SELECT " + half + ")" + strings.Repeat("+1", n-n/2))
+		check("SELECT (SELECT *, " + half + " FROM t) IN (1, " + half + strings.Repeat("+1", n-n/2) + ")")
+	}
+}
+
+// TestExprSubqueryLoops compares the plans of subqueries by how often they are
+// expected to run. Those that sqlite3 runs with an automatic index, and no
+// others, are refused.
+func TestExprSubqueryLoops(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	inner := []string{
+		"SELECT n FROM agg WHERE n = 1", "SELECT 1 FROM (SELECT count(*) AS n FROM t) WHERE n = 1", "SELECT 1 FROM (SELECT DISTINCT c FROM t WHERE b = 'x') WHERE c = 1", "SELECT c FROM t WHERE b = 'x' GROUP BY a", "SELECT c FROM t WHERE c > 0 GROUP BY a", "SELECT max(a) FROM t WHERE c > 0", "SELECT 1 FROM w WHERE c = 1",
+		"SELECT min(n) FROM agg WHERE n = 1", "SELECT count(*) FROM agg WHERE n = 1 GROUP BY n", "SELECT n FROM agg WHERE n = 1 ORDER BY c", "SELECT -a FROM v3 WHERE m = 2",
+		"SELECT (SELECT n FROM agg WHERE n = 1) WHERE (SELECT max(a) FROM t WHERE c > 0)", "SELECT DISTINCT (SELECT n FROM agg WHERE n = 1)",
+	}
+	for _, n := range []int{1, 2, 3, 5, 8, 12, 20, 30, 50, 100, 1000} {
+		inner = append(inner, fmt.Sprintf("SELECT 1 FROM (SELECT c FROM w LIMIT %d) WHERE c = 1", n))
+	}
+	outer := []string{
+		"SELECT (#)", "SELECT (#) FROM t", "SELECT (#) FROM t WHERE a = 1", "SELECT (#) FROM u WHERE b = 1", "SELECT (#) FROM t WHERE b = 'x'", "SELECT (#) FROM t WHERE b = 'x' AND c = 1", "SELECT (#) FROM (SELECT count(*) FROM t)", "SELECT (#) FROM agg", "SELECT (#) FROM agg WHERE n > 1 AND c > 2 AND n", "SELECT DISTINCT (#), c FROM t WHERE b = 'x'",
+		"SELECT DISTINCT (#), p FROM v2 LIMIT 3", "SELECT max((#)) FROM t", "SELECT c, (#) FROM t GROUP BY c", "SELECT (#) FROM t ORDER BY c + 1", "SELECT a FROM t WHERE c > (#)", "SELECT (#) FROM (SELECT DISTINCT c FROM t WHERE b = 'x' LIMIT 1000)",
+	}
+	for _, n := range []int{1, 2, 3, 4, 6, 10, 20, 28, 40, 200} {
+		outer = append(outer, fmt.Sprintf("SELECT (#) FROM (SELECT DISTINCT c FROM t LIMIT %d)", n), fmt.Sprintf("SELECT (#) FROM (SELECT c FROM w LIMIT %d) WHERE c > 0", n), fmt.Sprintf("SELECT (#) FROM (SELECT count(*) AS n FROM w GROUP BY a LIMIT %d) WHERE n <> 5", n))
+	}
+	db := sqlitecli.NewDB(t, flattenSetup)
+	var stmts, refused []string
+	for _, o := range outer {
+		for _, i := range inner {
+			s := strings.Replace(o, "#", i, 1)
+			if _, err := goExplain(db, s); err != nil && strings.HasSuffix(err.Error(), "a subquery with an automatic index") {
+				refused = append(refused, s)
+			} else {
+				stmts = append(stmts, s)
+			}
+		}
+	}
+	comparePlans(t, flattenSetup, stmts)
+	expectAutoIndex(t, db, refused)
+	// The rows of a table with statistics are not known here.
+	const setup = "CREATE TABLE t(a, b); INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) SELECT i, i FROM n; ANALYZE;"
+	db = sqlitecli.NewDB(t, setup)
+	refused = []string{"SELECT (SELECT 1 FROM t WHERE a = 1) FROM t"}
+	expectAutoIndex(t, db, refused)
+	expectRefused(t, db, refused[0], "automatic index")
+	comparePlans(t, setup, []string{"SELECT (SELECT 1 FROM t WHERE a > 1) FROM t", "SELECT (SELECT 1 FROM t WHERE a = 1)"})
+}
+
+// expectAutoIndex checks that sqlite3 runs stmts with an automatic index.
+func expectAutoIndex(t *testing.T, db string, stmts []string) {
+	t.Helper()
+	const marker = "-- next"
+	script := ""
+	for _, s := range stmts {
+		script += ".print " + marker + "\nEXPLAIN " + s + ";\n"
+	}
+	for i, out := range strings.Split(sqlitecli.Run(t, db, script), marker)[1:] {
+		if !strings.Contains(out, "OpenAutoindex") {
+			t.Errorf("%s is refused, but has no automatic index", stmts[i])
+		}
+	}
+}
+
+var (
+	exprSubFrom  = flag.Int("exprfrom", 0, "first seed of TestExprSubqueryRandom")
+	exprSubSeeds = flag.Int("exprseeds", 8, "number of seeds of TestExprSubqueryRandom")
+
+	// literals finds the literals of flattenGen, those of LIMIT included.
+	literals = regexp.MustCompile(`(?:LIMIT|OFFSET) \d+| 2\.5\b|\b(?:NULL|true|false)\b|'(?:x|B)'| [0-3]\b`)
+)
+
+// TestExprSubqueryRandom compares the queries of TestFlattenRandom with
+// subqueries in place of literals.
+func TestExprSubqueryRandom(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	for seed := *exprSubFrom; seed < *exprSubFrom+*exprSubSeeds; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			g := flattenGen{rand.New(rand.NewSource(int64(seed)))}
+			db := sqlitecli.NewDB(t, flattenSetup)
+			var stmts, auto []string
+			for len(stmts) < 80 {
+				s, _ := g.query(g.Intn(3), true)
+				s = g.putSubqueries(s, 2)
+				// A column that is an EXISTS can end up as a term of WHERE.
+				_, err := goExplain(db, s)
+				switch got := errString(err); {
+				case strings.HasSuffix(got, "with an automatic index"):
+					auto = append(auto, s)
+				case !strings.HasSuffix(got, "EXISTS as a term of WHERE"):
+					stmts = append(stmts, s)
+				}
+			}
+			expectAutoIndex(t, db, auto)
+			comparePlans(t, flattenSetup, stmts)
+		})
+	}
+}
+
+// putSubqueries replaces some of the literals in sql by subqueries, up to
+// depth deep.
+func (g flattenGen) putSubqueries(sql string, depth int) string {
+	if depth == 0 {
+		return sql
+	}
+	return literals.ReplaceAllStringFunc(sql, func(lit string) string {
+		if g.Intn(2) == 0 {
+			return lit
+		}
+		// A value that is no integer is an error.
+		if clause, n, ok := strings.Cut(strings.TrimSpace(lit), " "); ok {
+			return clause + g.pick(" (SELECT "+n+")", " "+n+" + EXISTS (SELECT * FROM t WHERE a > 5)", " (SELECT max(a) FROM u) - 2")
+		}
+		var sub string
+		switch g.Intn(7) {
+		case 6: // a comparison of row values
+			row := func() string { return "(" + lit + ", (SELECT " + g.pick(lit, "1") + "))" }
+			if g.Intn(2) == 0 {
+				row = func() string { return "((SELECT " + lit + "), 2)" }
+			}
+			return " (" + g.pick(row(), "(1, 2)") + g.pick(" = ", " < ", " IS NOT ") + g.pick(row(), "(1,"+lit+")") + ")"
+		case 0:
+			return " (SELECT " + lit + ")"
+		case 1:
+			sub, _ = g.query(g.Intn(2), false)
+			return g.pick(" ", " NOT ") + "EXISTS (" + g.putSubqueries(sub, depth-1) + ")"
+		case 2:
+			sub = "SELECT max(a) FROM " + g.pick("t", "u", "v1")
+		default:
+			for {
+				var names []string
+				if sub, names = g.query(g.Intn(2), false); len(names) == 1 {
+					break
+				}
+			}
+			if g.Intn(3) == 0 && !strings.Contains(sub, "LIMIT") {
+				sub += fmt.Sprintf(" LIMIT %d OFFSET %d", g.Intn(3), g.Intn(3))
+			}
+		}
+		return " (" + g.putSubqueries(sub, depth-1) + ")"
+	})
 }

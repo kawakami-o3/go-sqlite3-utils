@@ -127,22 +127,22 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			c.codeVectorCompare(e, target, op, p5)
 			break
 		}
-		r1 := c.codeTemp(e.Left)
-		r2 := c.codeTemp(e.Right)
+		r1, r2, skip := c.codeOperands(e, p5 != vdbe.NullEq)
 		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: target})
 		c.codeCompare(e.Left, e.Right, op, r1, r2, c.addr()+2, p5, e.Has(parse.FlagCommuted))
 		if p5 == vdbe.NullEq {
 			c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: target})
 		} else {
 			c.emit(vdbe.Op{Opcode: vdbe.OpZeroOrNull, P1: r1, P2: target, P3: r2})
+			c.nullIfSkipped(skip, target)
 		}
 	case parse.OpAnd, parse.OpOr:
 		return c.codeAndOr(e, target)
 	case parse.OpPlus, parse.OpMinus, parse.OpStar, parse.OpSlash, parse.OpRem, parse.OpConcat,
 		parse.OpBitAnd, parse.OpBitOr, parse.OpLShift, parse.OpRShift:
-		r1 := c.codeTemp(e.Left)
-		r2 := c.codeTemp(e.Right)
+		r1, r2, skip := c.codeOperands(e, true)
 		c.emit(vdbe.Op{Opcode: arithOps[e.Op], P1: r2, P2: r1, P3: target})
+		c.nullIfSkipped(skip, target)
 	case parse.OpUMinus:
 		switch e.Left.Op {
 		case parse.OpInteger:
@@ -227,6 +227,12 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		c.codeCase(e, target)
 	case parse.OpVector:
 		c.fail(errRowValue)
+	case parse.OpSelect, parse.OpExists:
+		if vectorSize(e) > 1 {
+			c.failRow(e)
+			break
+		}
+		return c.codeSubquery(e)
 	default: // OpNull
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
 	}
@@ -333,7 +339,7 @@ func (c *compiler) code(e *parse.Expr, target int) {
 	in := c.codeTarget(e, target)
 	if in != target {
 		op := vdbe.OpSCopy
-		if skipCollate(e).Op == opRegister {
+		if x := skipCollate(e); x.Op == opRegister || x.Has(parse.FlagSubquery) {
 			op = vdbe.OpCopy
 		}
 		c.emit(vdbe.Op{Opcode: op, P1: in, P2: target})
@@ -371,21 +377,75 @@ func (c *compiler) runJustOnce(e *parse.Expr, regDest int) int {
 	return regDest
 }
 
-// codeAndOr is exprCodeTargetAndOr (no operand is a subquery).
+// rightFirst is exprEvalRhsFirst: only the left operand of e has a subquery,
+// so the right one, which may make it unnecessary, is computed first.
+func rightFirst(e *parse.Expr) bool {
+	return e.Left.Has(parse.FlagSubquery) && !e.Right.Has(parse.FlagSubquery)
+}
+
+// codeOperands codes the operands of a binary operator and returns their
+// registers. With nulls, a NULL operand makes the result NULL: then it is
+// exprComputeOperands, where skip is the address of a jump over an operand
+// with a subquery for a NULL in the other one, or -1.
+func (c *compiler) codeOperands(e *parse.Expr, nulls bool) (r1, r2, skip int) {
+	skip = -1
+	nulls = nulls && e.Has(parse.FlagSubquery)
+	if nulls && rightFirst(e) && canBeNull(e.Right, c.tab) {
+		r2 = c.codeTemp(e.Right)
+		skip = c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: r2})
+		return c.codeTemp(e.Left), r2, skip
+	}
+	r1 = c.codeTemp(e.Left)
+	if nulls && e.Right.Has(parse.FlagSubquery) && canBeNull(e.Left, c.tab) {
+		skip = c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: r1})
+	}
+	return r1, c.codeTemp(e.Right), skip
+}
+
+// nullIfSkipped makes target NULL for the jump skip of codeOperands.
+func (c *compiler) nullIfSkipped(skip, target int) {
+	if skip >= 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: c.addr() + 2})
+		c.jumpHere(skip)
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
+	}
+}
+
+// codeAndOr is exprCodeTargetAndOr.
 func (c *compiler) codeAndOr(e *parse.Expr, target int) int {
 	if alt := simplifiedAndOr(e); alt != e {
 		r1 := c.codeTarget(alt, target)
 		c.emit(vdbe.Op{Opcode: vdbe.OpAnd, P1: r1, P2: r1, P3: target})
 		return target
 	}
-	r1 := c.codeTarget(e.Left, target)
-	r2 := c.codeTemp(e.Right)
-	op := vdbe.OpAnd
+	op, skipOp := vdbe.OpAnd, vdbe.OpIfNot
 	if e.Op == parse.OpOr {
-		op = vdbe.OpOr
+		op, skipOp = vdbe.OpOr, vdbe.OpIf
 	}
+	first, second := operandOrder(e)
+	// When the first operand decides the result, a subquery in the second is
+	// not run.
+	r1 := c.codeTarget(first, target)
+	skip := -1
+	if second.Has(parse.FlagSubquery) {
+		skip = c.emit(vdbe.Op{Opcode: skipOp, P1: r1})
+	}
+	r2 := c.codeTemp(second)
 	c.emit(vdbe.Op{Opcode: op, P1: r2, P2: r1, P3: target})
+	if skip >= 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: c.addr() + 2})
+		c.jumpHere(skip)
+		c.emit(vdbe.Op{Opcode: vdbe.OpOr, P1: r1, P2: r1, P3: target})
+	}
 	return target
+}
+
+// operandOrder is the operands of an AND or OR in the order they are computed.
+func operandOrder(e *parse.Expr) (first, second *parse.Expr) {
+	if rightFirst(e) {
+		return e.Right, e.Left
+	}
+	return e.Left, e.Right
 }
 
 // codeCompare is sqlite3's codeCompare: in1 holds the left operand, in2
@@ -481,6 +541,9 @@ func (c *compiler) codeVector(e *parse.Expr) int {
 	if n == 1 {
 		return c.codeTemp(e)
 	}
+	if e.Op == parse.OpSelect {
+		return c.codeSubquery(e)
+	}
 	reg := c.nMem + 1
 	c.nMem += n
 	for i, x := range e.List {
@@ -538,6 +601,19 @@ func (c *compiler) codeCase(e *parse.Expr, target int) {
 	c.resolveLabel(end)
 }
 
+// codeJumpCompare codes the comparison e, as op, for ifTrue and ifFalse.
+func (c *compiler) codeJumpCompare(e *parse.Expr, op parse.Op, dest, jumpIfNull int) {
+	r1, r2, skip := c.codeOperands(e, jumpIfNull != vdbe.NullEq)
+	c.codeCompare(e.Left, e.Right, op, r1, r2, dest, jumpIfNull, e.Has(parse.FlagCommuted))
+	switch {
+	case skip < 0:
+	case jumpIfNull != 0:
+		c.ops[skip].P2 = dest
+	default:
+		c.jumpHere(skip)
+	}
+}
+
 // ifTrue is sqlite3ExprIfTrue: jump to dest when e is true (and when it
 // is NULL if jumpIfNull is set).
 func (c *compiler) ifTrue(e *parse.Expr, dest, jumpIfNull int) {
@@ -545,14 +621,14 @@ func (c *compiler) ifTrue(e *parse.Expr, dest, jumpIfNull int) {
 	case parse.OpAnd, parse.OpOr:
 		if alt := simplifiedAndOr(e); alt != e {
 			c.ifTrue(alt, dest, jumpIfNull)
-		} else if e.Op == parse.OpAnd {
+		} else if first, second := operandOrder(e); e.Op == parse.OpAnd {
 			d2 := c.newLabel()
-			c.ifFalse(e.Left, d2, jumpIfNull^vdbe.JumpIfNull)
-			c.ifTrue(e.Right, dest, jumpIfNull)
+			c.ifFalse(first, d2, jumpIfNull^vdbe.JumpIfNull)
+			c.ifTrue(second, dest, jumpIfNull)
 			c.resolveLabel(d2)
 		} else {
-			c.ifTrue(e.Left, dest, jumpIfNull)
-			c.ifTrue(e.Right, dest, jumpIfNull)
+			c.ifTrue(first, dest, jumpIfNull)
+			c.ifTrue(second, dest, jumpIfNull)
 		}
 	case parse.OpNot:
 		c.ifFalse(e.Left, dest, jumpIfNull)
@@ -579,9 +655,7 @@ func (c *compiler) ifTrue(e *parse.Expr, dest, jumpIfNull int) {
 		case parse.OpIsNot:
 			op, jumpIfNull = parse.OpNe, vdbe.NullEq
 		}
-		r1 := c.codeTemp(e.Left)
-		r2 := c.codeTemp(e.Right)
-		c.codeCompare(e.Left, e.Right, op, r1, r2, dest, jumpIfNull, e.Has(parse.FlagCommuted))
+		c.codeJumpCompare(e, op, dest, jumpIfNull)
 	case parse.OpIsNull, parse.OpNotNull:
 		r1 := c.codeTemp(e.Left)
 		op := vdbe.OpIsNull
@@ -619,13 +693,13 @@ func (c *compiler) ifFalse(e *parse.Expr, dest, jumpIfNull int) {
 	case parse.OpAnd, parse.OpOr:
 		if alt := simplifiedAndOr(e); alt != e {
 			c.ifFalse(alt, dest, jumpIfNull)
-		} else if e.Op == parse.OpAnd {
-			c.ifFalse(e.Left, dest, jumpIfNull)
-			c.ifFalse(e.Right, dest, jumpIfNull)
+		} else if first, second := operandOrder(e); e.Op == parse.OpAnd {
+			c.ifFalse(first, dest, jumpIfNull)
+			c.ifFalse(second, dest, jumpIfNull)
 		} else {
 			d2 := c.newLabel()
-			c.ifTrue(e.Left, d2, jumpIfNull^vdbe.JumpIfNull)
-			c.ifFalse(e.Right, dest, jumpIfNull)
+			c.ifTrue(first, d2, jumpIfNull^vdbe.JumpIfNull)
+			c.ifFalse(second, dest, jumpIfNull)
 			c.resolveLabel(d2)
 		}
 	case parse.OpNot:
@@ -655,9 +729,7 @@ func (c *compiler) ifFalse(e *parse.Expr, dest, jumpIfNull int) {
 		default:
 			op = invertOp[e.Op]
 		}
-		r1 := c.codeTemp(e.Left)
-		r2 := c.codeTemp(e.Right)
-		c.codeCompare(e.Left, e.Right, op, r1, r2, dest, jumpIfNull, e.Has(parse.FlagCommuted))
+		c.codeJumpCompare(e, op, dest, jumpIfNull)
 	case parse.OpIsNull, parse.OpNotNull:
 		r1 := c.codeTemp(e.Left)
 		op := vdbe.OpNotNull

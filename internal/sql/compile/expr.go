@@ -44,10 +44,27 @@ func vectorSize(e *parse.Expr) int {
 	if e != nil && e.Op == opRegister {
 		e = e.Left
 	}
-	if e != nil && e.Op == parse.OpVector {
+	switch {
+	case e == nil:
+	case e.Op == parse.OpVector:
 		return len(e.List)
+	case e.Op == parse.OpSelect:
+		if s, ok := e.Query.(*parse.Select); ok {
+			return len(s.Columns) // not expanded yet: * counts as one
+		}
+		return len(e.Query.(*query).cols)
 	}
 	return 1
+}
+
+// failRow is sqlite3VectorErrorMsg: the row value e is where one value is
+// needed.
+func (c *compiler) failRow(e *parse.Expr) {
+	if e.Op != parse.OpSelect {
+		c.fail(errRowValue)
+	} else if c.err == nil {
+		c.fail(fmt.Errorf("sub-select returns %d columns - expected 1", vectorSize(e)))
+	}
 }
 
 // hasCollate reports sqlite3's EP_Collate: a COLLATE operator somewhere in
@@ -106,7 +123,7 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 			return exprConst(e.Fixed, notJoin)
 		}
 		return false
-	case parse.OpID, opRegister:
+	case parse.OpID, opRegister, parse.OpSelect, parse.OpExists:
 		return false
 	case parse.OpFunction:
 		if !function.Constant(e.Text, len(e.List)) {
@@ -173,6 +190,11 @@ func affinity(e *parse.Expr) byte {
 		case parse.OpVector:
 			e = e.List[0]
 			continue
+		case parse.OpSelect:
+			e = e.Query.(*query).cols[0].Expr
+			continue
+		case parse.OpInteger:
+			return e.Aff // set by codeSubquery
 		}
 		return 0
 	}

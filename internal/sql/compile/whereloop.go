@@ -112,7 +112,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 	nBase := len(w.terms)
 	for i := 0; i < nBase; i++ {
 		t := &w.terms[i]
-		if !t.virtual && !t.usesTab {
+		if !t.virtual && !t.usesTab && (c.tab == nil || !t.e.HasSubquery()) {
 			c.ifFalse(t.e, brk, vdbe.JumpIfNull)
 			t.coded = true
 		}
@@ -302,7 +302,7 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 	if len(w.terms) > 1 {
 		for k := range w.terms {
 			t := &w.terms[k]
-			if k == i || t.virtual || t.coded || t.slice || !w.woAll(k) {
+			if k == i || t.virtual || t.coded || t.slice || !w.woAll(k) || t.e.Has(parse.FlagSubquery) {
 				continue
 			}
 			x := t.e.Copy()

@@ -3,6 +3,7 @@ package compile
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
@@ -79,7 +80,7 @@ func (c *compiler) expandColumns(cols []parse.ResultColumn) ([]parse.ResultColum
 		// selectExpander names each column (ENAME_NAME), so that ORDER BY
 		// matches it as it matches an AS name.
 		for i, col := range c.tab.Columns {
-			e := &parse.Expr{Op: parse.OpID, Column: col.Name}
+			e := &parse.Expr{Op: parse.OpID, Column: col.Name, Height: 1}
 			c.bindColumn(e, i)
 			out = append(out, parse.ResultColumn{Expr: e, Alias: col.Name})
 		}
@@ -127,6 +128,16 @@ func (c *compiler) columnName(rc parse.ResultColumn) string {
 	return rc.Span
 }
 
+// outerNames are the names a subquery in an expression can see besides its
+// own: those of the resolver the expression belongs to, then next. inWhere is
+// NC_Where.
+type outerNames struct {
+	scope
+	results []parse.ResultColumn
+	inWhere bool
+	next    *outerNames
+}
+
 // resolver walks one expression tree. inWhere enables the WHERE-only NOT
 // NULL strength reduction; results, when set, are the result columns whose
 // aliases a name may refer to (WHERE and ORDER BY, sqlite3's NC_UEList);
@@ -148,6 +159,18 @@ type resolver struct {
 
 // resolve is sqlite3ResolveExprNames for one expression.
 func (r *resolver) resolve(e *parse.Expr) error { return r.resolveAfter(e, nil) }
+
+// resolveChecked is resolve with the check of the height, for an expression of
+// a SELECT, which may be part of another expression.
+func (r *resolver) resolveChecked(e *parse.Expr) error {
+	h := e.Height
+	r.c.height += h
+	defer func() { r.c.height -= h }()
+	if r.c.height > maxExprDepth {
+		return errTooDeep
+	}
+	return r.resolveAfter(e, r.c.prior)
+}
 
 // resolveAfter is resolve when the statement already has the error prior
 // (or nil): the walk stops where it would at an error of its own, and the
@@ -200,7 +223,11 @@ func (r *resolver) walk(e *parse.Expr) error {
 		if r.walk(e.Left) != nil {
 			return nil
 		}
-		if r.inWhere && !canBeNull(e.Left, r.c.tab) {
+		inWhere := r.inWhere
+		for o := r.c.outer; o != nil; o = o.next {
+			inWhere = inWhere && o.inWhere
+		}
+		if inWhere && !canBeNull(e.Left, r.c.tab) {
 			v := "0"
 			if e.Op == parse.OpNotNull {
 				v = "1"
@@ -211,8 +238,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 	case parse.OpFunction:
 		return r.function(e)
 	case parse.OpSelect, parse.OpExists:
-		r.unsup = errors.New("unsupported: a subquery in an expression")
-		return r.unsup
+		return r.subquery(e)
 	}
 	switch n := vectorSize(e.Left); e.Op {
 	case parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNot:
@@ -238,7 +264,67 @@ func (r *resolver) walk(e *parse.Expr) error {
 			return err
 		}
 	}
+	if comparesRowSubquery(e) {
+		r.unsup = errors.New("unsupported: a subquery as a row value")
+		return r.unsup
+	}
 	return nil
+}
+
+// comparesRowSubquery reports whether e compares row values, one of which is
+// a subquery.
+func comparesRowSubquery(e *parse.Expr) bool {
+	n := vectorSize(e.Left)
+	if n == 1 || e.Op == parse.OpIn {
+		return false
+	}
+	same, sub := false, e.Left.Op == parse.OpSelect
+	for _, x := range append([]*parse.Expr{e.Right}, e.List...) {
+		if vectorSize(x) == n {
+			same, sub = true, sub || x.Op == parse.OpSelect
+		}
+	}
+	return same && sub
+}
+
+// subquery resolves the names of the SELECT of e.
+func (r *resolver) subquery(e *parse.Expr) error {
+	c := r.c
+	if c.writes && c.fnRefusal == nil {
+		c.fnRefusal = errors.New("unsupported: a subquery in INSERT, UPDATE or DELETE")
+	}
+	saved, outer, prior := c.scope, c.outer, c.prior
+	c.outer, c.prior = &outerNames{}, r.last // LIMIT has no names
+	if !r.noTable {
+		c.outer = &outerNames{scope: saved, results: r.results, inWhere: r.inWhere, next: outer}
+	}
+	err := c.resolveSubquery(e)
+	c.scope, c.outer, c.prior = saved, outer, prior
+	if err != nil {
+		r.last = err
+		if strings.HasPrefix(err.Error(), "unsupported:") {
+			r.unsup = err
+		}
+	}
+	return r.last
+}
+
+func (c *compiler) resolveSubquery(e *parse.Expr) error {
+	if q, ok := e.Query.(*query); ok {
+		return c.resolveNames(q)
+	}
+	// An expression that is not of a SELECT: sqlite3SelectPrep.
+	c.scope = scope{inView: c.inView}
+	q, err := c.expand(e.Query.(*parse.Select))
+	if err != nil {
+		return err
+	}
+	e.Query = q
+	if err := c.resolveNames(q); err != nil {
+		return err
+	}
+	c.lookupTypes(q)
+	return c.err
 }
 
 // column finds the column of the table that e names, -1 for the rowid.
@@ -285,6 +371,12 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		*e = *rc.Expr.Copy()
 		e.Pos, e.End = pos, end
 		return nil
+	}
+	for o := c.outer; o != nil && !r.noTable; o = o.next {
+		if _, ok := o.column(e); ok || findAlias(o.results, e) != nil {
+			r.unsup = errors.New("unsupported: a subquery that reads the outer query")
+			return r.unsup
+		}
 	}
 	if e.Table == "" {
 		if e.Flags&parse.FlagQuoted == 0 {

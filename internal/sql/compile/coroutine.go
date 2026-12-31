@@ -46,14 +46,18 @@ func (c *compiler) setColumnTypes(q *query) {
 	}
 }
 
-// lookupTypes makes the errors of sqlite3SubqueryColumnTypes for sub and the
-// subqueries in it, the innermost first.
-func (c *compiler) lookupTypes(sub *query) {
-	if sub == nil {
+// lookupTypes is sqlite3SelectAddTypeInfo, for its errors: those of
+// sqlite3SubqueryColumnTypes for the FROM subqueries of q and of the queries
+// in it, the innermost first.
+func (c *compiler) lookupTypes(q *query) {
+	q.sel.EachExpr(func(e *parse.Expr) {
+		e.EachSubquery(func(e *parse.Expr) { c.lookupTypes(e.Query.(*query)) })
+	})
+	if q.sub == nil {
 		return
 	}
-	c.lookupTypes(sub.sub)
-	for _, rc := range sub.cols {
+	c.lookupTypes(q.sub)
+	for _, rc := range q.sub.cols {
 		c.collSeq(rc.Expr)
 	}
 }
@@ -102,7 +106,8 @@ func (c *compiler) pushDown(sub *query, where *parse.Expr) {
 }
 
 // tableConst is sqlite3ExprIsTableConstant for the only table: e calls no
-// function whose value may change.
+// function whose value may change. A subquery that reads no outer table is
+// constant (exprSelectWalkTableConstant).
 func tableConst(e *parse.Expr) bool {
 	return e == nil || (e.Op != parse.OpFunction || function.Constant(e.Text, len(e.List))) &&
 		tableConst(e.Left) && tableConst(e.Right) &&

@@ -26,10 +26,16 @@ type compiler struct {
 	// setStatement).
 	multiWrite bool
 	sch        *schema.Schema
-	// scope is that of the SELECT being resolved or coded, and query that SELECT
-	// while it is coded, or nil.
+	// scope is that of the SELECT being resolved or coded, query that SELECT
+	// while it is coded, or nil, and outer the names of the statement around
+	// it when it is a subquery in an expression, or nil.
 	scope
 	query *query
+	outer *outerNames
+	// While names are resolved, height is that of the expressions around
+	// (Parse.nHeight), and prior the last error in them.
+	height int
+	prior  error
 	// queryLoop estimates how often the code being generated runs
 	// (Parse.nQueryLoop).
 	queryLoop int
@@ -135,7 +141,8 @@ type query struct {
 	scope
 	sub  *query // the SELECT of a FROM view or subquery, or nil
 	nRow int    // nSelectRow: estimated rows, once coded
-	// complex is SF_ComplexResult: a result column calls a function.
+	// complex is SF_ComplexResult: a result column calls a function or has a
+	// subquery.
 	complex bool
 
 	distinct bool
@@ -173,7 +180,7 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, e
 	if err := c.resolveNames(q); err != nil {
 		return nil, err
 	}
-	c.lookupTypes(q.sub)
+	c.lookupTypes(q)
 	return q, c.err
 }
 
@@ -181,7 +188,8 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, e
 func (c *compiler) enter(q *query) { c.scope = q.scope }
 
 // expand is selectExpander: it finds the FROM table, after expanding a view's
-// SELECT or a subquery, and replaces * in the result by the columns.
+// SELECT or a subquery, and replaces * in the result by the columns. Then it
+// expands the subqueries in the expressions.
 func (c *compiler) expand(s *parse.Select) (*query, error) {
 	q := &query{sel: s, scope: c.scope, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
 	q.colsRead = map[int]bool{}
@@ -190,13 +198,18 @@ func (c *compiler) expand(s *parse.Select) (*query, error) {
 			return nil, err
 		}
 	}
+	if c.prior != nil {
+		return nil, c.prior
+	}
 	if q.tab != nil {
 		// sqlite3SrcListAssignCursors.
 		q.cur = c.nTab
 		c.nTab++
 	}
 	c.enter(q)
-	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool { return hasFunc(rc.Expr) })
+	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool {
+		return hasFunc(rc.Expr) || rc.Expr != nil && rc.Expr.Has(parse.FlagSubquery)
+	})
 	var err error
 	if q.cols, err = c.expandColumns(s.Columns); err != nil {
 		return nil, err
@@ -205,7 +218,19 @@ func (c *compiler) expand(s *parse.Select) (*query, error) {
 	if len(q.cols) > maxColumns {
 		return nil, fmt.Errorf("too many columns in result set")
 	}
-	return q, nil
+	s.EachExpr(func(e *parse.Expr) {
+		e.EachSubquery(func(e *parse.Expr) {
+			if err != nil {
+				return
+			}
+			c.scope = scope{inView: q.inView}
+			var sub *query
+			if sub, err = c.expand(e.Query.(*parse.Select)); err == nil {
+				e.Query = sub
+			}
+		})
+	})
+	return q, err
 }
 
 // fromTable finds the table, view or subquery f for q.
@@ -287,10 +312,7 @@ func (c *compiler) resolveNames(q *query) error {
 	// parser does not check).
 	res := &resolver{c: c, allowAgg: true}
 	for _, rc := range q.cols {
-		if rc.Expr.Height > maxExprDepth {
-			return errTooDeep
-		}
-		if err := res.resolve(rc.Expr); err != nil {
+		if err := res.resolveChecked(rc.Expr); err != nil {
 			return err
 		}
 	}
@@ -302,11 +324,8 @@ func (c *compiler) resolveNames(q *query) error {
 		if e == nil {
 			continue
 		}
-		if e.Height > maxExprDepth {
-			return errTooDeep
-		}
 		r := &resolver{c: c, inWhere: e == q.where, results: q.cols, allowAgg: q.isAgg}
-		if err := r.resolve(e); err != nil {
+		if err := r.resolveChecked(e); err != nil {
 			return err
 		}
 	}
@@ -345,8 +364,14 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, d *selDest) (
 // codeQuery is the rest of sqlite3Select, for a SELECT whose names are
 // resolved.
 func (c *compiler) codeQuery(q *query, d *selDest) error {
+	if d.kind == destExists {
+		q.terms, q.distinct = nil, false // IgnorableDistinct
+	}
 	if err := c.flatten(q); err != nil {
 		return err
+	}
+	if d.kind == destExists {
+		q.terms = nil // IgnorableOrderby
 	}
 	if q.tab != nil && q.tab.Name != "" {
 		c.readsDB = true
@@ -355,6 +380,9 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		return err
 	}
 	nColUsed := colUsed(q)
+	if q.limit == nil || q.limit.Right == nil {
+		c.refuseExistsJoin(q.where)
+	}
 	if q.where != nil && q.where.Op == parse.OpAnd {
 		c.propagateConstants(q.where)
 	}
@@ -502,7 +530,7 @@ type selOut struct {
 type selDest struct {
 	kind destKind
 	// parm is iSDParm: the register with the return address of the
-	// co-routine.
+	// co-routine, or the first one of the result of a subquery.
 	parm int
 	// base is iSdst: the first register of a row, allocated if 0.
 	base int
@@ -513,6 +541,8 @@ type destKind int
 const (
 	destOutput    destKind = iota // SRT_Output: a ResultRow
 	destCoroutine                 // SRT_Coroutine
+	destMem                       // SRT_Mem: the one row stays in the registers
+	destExists                    // SRT_Exists: 1 in parm if there is a row
 )
 
 // codeRow hands on the row of n columns in d.base.
@@ -522,6 +552,12 @@ func (c *compiler) codeRow(d *selDest, n int) {
 		c.emit(vdbe.Op{Opcode: vdbe.OpResultRow, P1: d.base, P2: n})
 	case destCoroutine:
 		c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: d.parm})
+	case destExists:
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: d.parm})
+	case destMem:
+		if d.base != d.parm {
+			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: d.base, P2: d.parm, P3: n - 1})
+		}
 	}
 }
 
@@ -579,7 +615,9 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	// With all result columns loaded, the ORDER BY terms that copy one copy its
 	// register (SQLITE_ECEL_REF).
 	regOrig := 0
-	if sort != nil && dist == nil && o.iLimit != 0 && nPrefixReg > 0 {
+	if o.dest.kind == destExists {
+		// The values are not needed.
+	} else if sort != nil && dist == nil && o.iLimit != 0 && nPrefixReg > 0 {
 		sort.deferred = loadRow
 	} else {
 		loadRow()
@@ -601,6 +639,9 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	switch {
 	case sort != nil:
 		c.pushOntoSorter(sort, base, regOrig, nData, nPrefixReg, o.iLimit, o.iOffset)
+		if o.dest.kind == destMem {
+			o.dest.parm = base
+		}
 	default:
 		c.codeRow(o.dest, len(cols))
 	}
