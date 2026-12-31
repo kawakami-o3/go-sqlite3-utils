@@ -137,7 +137,7 @@ func TestFlattenRandom(t *testing.T) {
 	for seed := *flattenFrom; seed < *flattenFrom+*flattenSeeds; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
-			g := flattenGen{rand.New(rand.NewSource(int64(seed)))}
+			g := flattenGen{Rand: rand.New(rand.NewSource(int64(seed)))}
 			var stmts []string
 			for range 80 {
 				s, _ := g.query(g.Intn(4), true)
@@ -148,7 +148,12 @@ func TestFlattenRandom(t *testing.T) {
 	}
 }
 
-type flattenGen struct{ *rand.Rand }
+// flattenGen makes random queries of flattenSetup. With in, they have IN with
+// a SELECT or a table on the right (inSetup).
+type flattenGen struct {
+	*rand.Rand
+	in bool
+}
 
 func (g flattenGen) pick(s ...string) string { return s[g.Intn(len(s))] }
 
@@ -180,6 +185,9 @@ func (g flattenGen) expr(cols []string, depth int) string {
 
 func (g flattenGen) cond(cols []string) string {
 	x := func() string { return g.expr(cols, g.Intn(3)) }
+	if g.in && g.Intn(3) == 0 {
+		return g.pick(cols[0], cols[len(cols)-1], x()) + g.pick(" IN ", " IN ", " NOT IN ") + g.inRight(cols)
+	}
 	switch g.Intn(12) {
 	case 10, 11:
 		// A constant that may take the place of the column elsewhere.

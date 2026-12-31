@@ -273,6 +273,12 @@ func (r *resolver) walk(e *parse.Expr) error {
 		}
 	case parse.OpSelect, parse.OpExists:
 		return r.subquery(e)
+	case parse.OpIn:
+		if e.Query != nil {
+			if err := r.subquery(e); err != nil {
+				return err
+			}
+		}
 	}
 	switch n := vectorSize(e.Left); e.Op {
 	case parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNot:

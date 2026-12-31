@@ -146,10 +146,10 @@ func TestExprSubqueryErrors(t *testing.T) {
 	for want, stmts := range map[string][]string{
 		"EXISTS as a term of WHERE":                           {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
 		"a subquery as a row value":                           {"SELECT (1, 2) = (SELECT 1, 2)", "SELECT (SELECT 1, 2) < (SELECT 1, 2)", "SELECT (SELECT 1, 2) BETWEEN (1, 2) AND (3, 4)", "SELECT a FROM t WHERE (a, b) = (SELECT 1, 'b')"},
-		"IN with a subquery":                                  {"SELECT 1 IN (SELECT 1)", "SELECT 1 IN ((SELECT 1))", "SELECT 1 NOT IN (VALUES (1))"},
+		"row values in IN":                                    {"SELECT (1, 2) IN (SELECT 1, 2)", "SELECT (SELECT 1, 2) IN (SELECT 1, 2)", "SELECT a FROM t WHERE (a, b) IN u"},
 		"a subquery with an automatic index":                  {"SELECT (SELECT n FROM agg WHERE n = 1) FROM t", "SELECT (SELECT n FROM agg WHERE n = 1) FROM (SELECT * FROM t LIMIT 1)", "SELECT 1 FROM t WHERE c > (SELECT p FROM (SELECT DISTINCT p FROM v2) WHERE p = 1)"},
-		"IN with a table":                                     {"SELECT 1 IN t"},
-		"VALUES in an expression":                             {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))"},
+		"table-valued functions":                              {"SELECT 1 IN t(1)"},
+		"VALUES in an expression":                             {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))", "SELECT 1 NOT IN (VALUES (1))"},
 		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
 		"INSERT ... SELECT reading the table it inserts into": {"INSERT INTO e SELECT (SELECT max(x) FROM e), 1"},
 		"multi-row VALUES coded as a UNION ALL":               {"INSERT INTO e VALUES ((SELECT 1), 2), (3, 4)", "INSERT INTO e VALUES (3, 4), ((SELECT max(x) FROM e), 2)"},
@@ -274,32 +274,37 @@ func TestExprSubqueryRandom(t *testing.T) {
 	for seed := *exprSubFrom; seed < *exprSubFrom+*exprSubSeeds; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
-			g := flattenGen{rand.New(rand.NewSource(int64(seed)))}
-			db := sqlitecli.NewDB(t, flattenSetup)
-			var stmts, auto, wrong []string
-			for len(stmts) < 80 {
-				s, _ := g.query(g.Intn(3), true)
-				s = g.putSubqueries(s, 2)
-				// A column that is an EXISTS can end up as a term of WHERE.
-				ops, err := goExplain(db, s)
-				correlated := strings.Count(fmt.Sprint(ops), "BeginSubrtn") > strings.Count(fmt.Sprint(ops), "Once")
-				switch got := errString(err); {
-				case err == nil && !correlated && g.Intn(4) > 0: // enough of these
-				case got != "" && !strings.HasPrefix(got, "unsupported:"):
-					if len(wrong) < 8 {
-						wrong = append(wrong, s)
-					}
-				case strings.HasSuffix(got, "with an automatic index"):
-					auto = append(auto, s)
-				case !strings.HasSuffix(got, "EXISTS as a term of WHERE"):
-					stmts = append(stmts, s)
-				}
-			}
-			expectAutoIndex(t, db, auto)
-			comparePlans(t, flattenSetup, stmts)
-			compareWrites(t, flattenSetup, wrong, func(s, err, want string) { t.Errorf("%s: %s, want %s", s, err, want) })
+			compareExprSubqueries(t, flattenGen{Rand: rand.New(rand.NewSource(int64(seed)))}, flattenSetup)
 		})
 	}
+}
+
+// compareExprSubqueries compares queries of g with subqueries in place of
+// literals.
+func compareExprSubqueries(t *testing.T, g flattenGen, setup string) {
+	db := sqlitecli.NewDB(t, setup)
+	var stmts, auto, wrong []string
+	for len(stmts) < 80 {
+		s, _ := g.query(g.Intn(3), true)
+		s = g.putSubqueries(s, 2)
+		// A column that is an EXISTS can end up as a term of WHERE.
+		ops, err := goExplain(db, s)
+		correlated := strings.Count(fmt.Sprint(ops), "BeginSubrtn") > strings.Count(fmt.Sprint(ops), "Once")
+		switch got := errString(err); {
+		case err == nil && !correlated && g.Intn(4) > 0: // enough of these
+		case got != "" && !strings.HasPrefix(got, "unsupported:"):
+			if len(wrong) < 8 {
+				wrong = append(wrong, s)
+			}
+		case strings.HasSuffix(got, "with an automatic index"):
+			auto = append(auto, s)
+		case !strings.HasSuffix(got, "EXISTS as a term of WHERE"):
+			stmts = append(stmts, s)
+		}
+	}
+	expectAutoIndex(t, db, auto)
+	comparePlans(t, setup, stmts)
+	compareWrites(t, setup, wrong, func(s, err, want string) { t.Errorf("%s: %s, want %s", s, err, want) })
 }
 
 // correlate replaces some of the literals of sql, a subquery to go into outer,

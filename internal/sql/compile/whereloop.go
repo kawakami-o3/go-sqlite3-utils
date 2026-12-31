@@ -426,9 +426,9 @@ func (c *compiler) codeEqualityTerm(w *whereClause, l *whereLoop, lp *wloop, iEq
 	return reg
 }
 
-// codeINTerm is codeINTerm: a loop over the values of the IN list of term
-// iEq of lp, from an ephemeral index. The term may be that of later columns
-// of the index too.
+// codeINTerm is codeINTerm: a loop over the values on the right of the IN of
+// term iEq of lp, from where findInIndex finds them. The term may be that of
+// later columns of the index too.
 func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target int) {
 	e := lp.terms[iEq].t.e
 	for _, x := range lp.terms[:iEq] {
@@ -439,12 +439,10 @@ func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target
 	if lp.ix != nil && iEq < len(lp.ix.Cols) && lp.ix.Desc[iEq] {
 		rev = !rev
 	}
-	iTab := c.nTab
-	c.nTab++
-	queryLoop := c.queryLoop
-	c.queryLoop = 0
-	c.codeRhsOfIN(e, iTab)
-	c.queryLoop = queryLoop
+	kind, iTab, _ := c.findInIndex(e, true, false)
+	if kind == inIndexDesc {
+		rev = !rev
+	}
 	first, next := vdbe.OpRewind, vdbe.OpNext
 	if rev {
 		first, next = vdbe.OpLast, vdbe.OpPrev
@@ -459,7 +457,11 @@ func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target
 		}
 		reg := target + i - iEq
 		in := inLoop{cur: iTab, op: vdbe.OpNoop}
-		in.top = c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P3: reg})
+		if kind == inRowid {
+			in.top = c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: iTab, P2: reg})
+		} else {
+			in.top = c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P3: reg})
+		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: reg})
 		if i == iEq {
 			in.op, in.base, in.nPrefix = next, target-i, i
@@ -567,6 +569,10 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 				c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: base + j, P2: l.stop})
 			}
 			if keepsAffinity(e.Right, aff[j]) {
+				aff[j] = byte(vdbe.AffBlob)
+			}
+		case parse.OpIn:
+			if e.Query != nil { // applied to the values already
 				aff[j] = byte(vdbe.AffBlob)
 			}
 		}

@@ -191,9 +191,10 @@ func exprCompare(a, b *parse.Expr) int {
 		}
 		return 2
 	}
-	switch a.Op {
-	case parse.OpSelect, parse.OpExists:
+	if a.Query != nil || b.Query != nil {
 		return 2
+	}
+	switch a.Op {
 	case parse.OpFunction, parse.OpCollate:
 		if !parse.EqualName(a.Text, b.Text) {
 			return 2
@@ -297,7 +298,7 @@ func (w *whereClause) eqTerm(col int, withIN bool) *term {
 			switch e.Op {
 			case parse.OpEq, parse.OpIs, parse.OpIsNull:
 			case parse.OpIn:
-				if withIN && other == nil && !w.c.listUsesTable(e.List) {
+				if withIN && other == nil && !w.c.rhsUsesTable(e) {
 					other = t
 				}
 				continue

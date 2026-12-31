@@ -514,7 +514,7 @@ func (c *compiler) constOrGroupBy(e *parse.Expr, group []orderTerm) bool {
 			return false
 		}
 	}
-	return true
+	return e.Query == nil
 }
 
 // resetAccumulator is resetAccumulator: NULL in the registers of the

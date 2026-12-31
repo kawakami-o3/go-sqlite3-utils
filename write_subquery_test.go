@@ -62,7 +62,7 @@ func TestWriteSubqueriesRandom(t *testing.T) {
 	for seed := *writeSubFrom; seed < *writeSubFrom+*writeSubSeeds; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
-			g := flattenGen{rand.New(rand.NewSource(int64(seed)))}
+			g := flattenGen{Rand: rand.New(rand.NewSource(int64(seed))), in: seed%2 == 1}
 			var stmts []string
 			for i := range 30 {
 				if i%5 == 4 { // rows for those deleted
@@ -70,7 +70,7 @@ func TestWriteSubqueriesRandom(t *testing.T) {
 				}
 				stmts = append(stmts, g.putSubqueries(g.write(), 2))
 			}
-			compareWrites(t, flattenSetup, stmts, func(s, err, want string) {
+			compareWrites(t, flattenSetup+inSetup, stmts, func(s, err, want string) {
 				for _, known := range []string{"an automatic index", "EXISTS as a term of WHERE", "the table it inserts into", "a UNION ALL"} {
 					if strings.HasSuffix(err, known) {
 						return

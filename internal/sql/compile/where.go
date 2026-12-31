@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
@@ -251,15 +252,13 @@ func allowedOp(op parse.Op) bool {
 	return false
 }
 
-// listUsesTable is usesTable for each expression of list
-// (sqlite3WhereExprListUsage).
-func (c *compiler) listUsesTable(list []*parse.Expr) bool {
-	for _, x := range list {
-		if c.usesTable(x) {
-			return true
-		}
+// rhsUsesTable is usesTable for the list or the SELECT of the IN e
+// (sqlite3WhereExprListUsage, exprSelectUsage).
+func (c *compiler) rhsUsesTable(e *parse.Expr) bool {
+	if q, ok := e.Query.(*query); ok {
+		return c.tab != nil && !q.eachNode(notColumnOf(c.cur))
 	}
-	return false
+	return slices.ContainsFunc(e.List, c.usesTable)
 }
 
 // analyze is exprAnalyze for term i.
@@ -268,9 +267,10 @@ restart:
 	t := &w.terms[i]
 	e := t.e
 	t.usesTab = w.c.usesTable(e)
-	t.varSelect = !eachNode(e, true, func(e *parse.Expr) bool {
-		q, ok := e.Query.(*query)
-		return !ok || !q.correlated
+	t.varSelect = !eachNode(e, true, func(x *parse.Expr) bool {
+		q, ok := x.Query.(*query)
+		// sqlite3 looks into an IN that is the term, not at it.
+		return !ok || !q.correlated || x == e && e.Op == parse.OpIn
 	})
 	t.leftCol, t.allowed, t.single, t.eq = false, allowedOp(e.Op), false, false
 	t.equiv, t.orWc, t.indexable = false, nil, false
@@ -319,10 +319,13 @@ restart:
 			w.terms[i].coded, w.terms[i].virtual = true, true
 		}
 	case parse.OpIn:
+		if !w.c.checkIN(e) {
+			return nil // the other terms are still analyzed
+		}
 		// exprAnalyze: a column on the left makes a WO_IN term, unless the
 		// list reads the table too (opMask WO_EQUIV).
 		if skipCollate(e.Left).Op == parse.OpColumn {
-			t.leftCol, t.single = true, !(w.c.usesTable(e.Left) && w.c.listUsesTable(e.List))
+			t.leftCol, t.single = true, !(w.c.usesTable(e.Left) && w.c.rhsUsesTable(e))
 		}
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
@@ -458,6 +461,9 @@ var disjunctOps = map[parse.Op]int{parse.OpEq: 1, parse.OpLt: 2, parse.OpLe: 4, 
 func (w *whereClause) combineDisjuncts(one, two term) error {
 	if one.vnull || two.vnull || !one.single || !two.single {
 		return nil // TERM_VNULL, or not one of WO_EQ ... WO_GE
+	}
+	if one.equiv || two.equiv {
+		return nil // WO_EQUIV is not one of the operators below
 	}
 	m1, ok1 := disjunctOps[one.e.Op]
 	m2, ok2 := disjunctOps[two.e.Op]

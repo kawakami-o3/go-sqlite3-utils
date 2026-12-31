@@ -687,9 +687,7 @@ func TestUnsupported(t *testing.T) {
 	t.Parallel()
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
-		"SELECT a FROM p WHERE a IN (SELECT 1)",
-		"SELECT a FROM p WHERE a IN p",
-		"SELECT a FROM p WHERE a NOT IN main.p",
+		"SELECT a FROM p WHERE (a, b) IN (SELECT 1, 2)",
 		"SELECT a FROM p WHERE (a, b) IN ((1, 2))",
 		"SELECT abs(1)",
 		"SELECT median(a) FROM p",

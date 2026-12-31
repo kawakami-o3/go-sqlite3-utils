@@ -110,7 +110,8 @@ func (vm *VM) openCursor(op *Op) error {
 	return nil
 }
 
-// makeRecord is OP_MakeRecord.
+// makeRecord is OP_MakeRecord. The registers of the values change to the
+// affinities too, which OP_FilterAdd counts on.
 func (vm *VM) makeRecord(op *Op) {
 	vals := make([]record.Value, op.P2)
 	aff, _ := op.P4.(string)
@@ -121,9 +122,12 @@ func (vm *VM) makeRecord(op *Op) {
 			// MEM_IntReal: an integer in a REAL column is stored as an
 			// integer, unless it needs 8 bytes.
 			if Affinity(aff[i]) == AffReal && v.Type == record.Integer {
+				vm.regs[op.P1+i] = realVal(float64(v.Int))
 				if _, n := record.SerialType(v, false); n == 8 {
-					v = realVal(float64(v.Int))
+					v = vm.regs[op.P1+i]
 				}
+			} else {
+				vm.regs[op.P1+i] = v
 			}
 		}
 		vals[i] = v
