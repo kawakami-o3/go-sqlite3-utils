@@ -17,6 +17,11 @@ import (
 //	→ [FinishSeek] → Rowid → [Once → OpenWrite of the indexes]
 //	→ [key, IdxDelete] → Delete → [Delete] → [Next] → Halt → Transaction
 //	→ [constants] → Goto 1
+//	Init → Null → [WHERE loop] → Rowid → RowSetAdd → [Next] → OpenWrite
+//	→ RowSetRead → NotExists → [key, IdxDelete] → Delete → Goto → Halt …
+//
+// The last is for a WHERE with a subquery, which may read the table: the
+// rowids are collected first, unless the loop is for one row.
 //
 // A loop on an index deletes that entry last, through the loop's cursor.
 func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
@@ -82,9 +87,13 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 	} else {
 		iRowSet := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: iRowSet})
-		// WHERE_ONEPASS_DESIRED | WHERE_ONEPASS_MULTIROW |
-		// WHERE_DUPLICATES_OK: the loop opens the table for writing. Constants are not propagated (that is
-		// select.c's).
+		// WHERE_ONEPASS_DESIRED | WHERE_DUPLICATES_OK, and without a
+		// subquery WHERE_ONEPASS_MULTIROW: the loop opens the table for
+		// writing. Constants are not propagated (that is select.c's).
+		desire := onePassMulti
+		if where.HasSubquery() {
+			desire = onePassSingle
+		}
 		w := &whereClause{c: c, top: true}
 		w.split(where)
 		if err := w.analyzeAll(); err != nil {
@@ -93,7 +102,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if c.err != nil {
 			return nil, c.err
 		}
-		l := c.whereBegin(w, c.plan(w, planReq{desire: onePassMulti}), whereFlags{desire: onePassMulti, dupOK: true}, 0, len(t.Columns))
+		l := c.whereBegin(w, c.plan(w, planReq{desire: desire}), whereFlags{desire: desire, dupOK: true}, colUsed(&query{where: where}), len(t.Columns))
 		if l == nil {
 			return nil, c.err
 		}
@@ -105,10 +114,20 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		}
 		iKey := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: l.cur, P2: iKey})
-		if l.onePass == onePassMulti {
+		loop, next := 0, 0
+		switch l.onePass {
+		case onePassMulti:
 			c.openIndexesOnce(t, l.cur, nil, l.atIx)
-		} else {
+		case onePassSingle:
 			c.openIndexes(t, l.cur, nil, l.atIx)
+		default:
+			c.emit(vdbe.Op{Opcode: vdbe.OpRowSetAdd, P1: iRowSet, P2: iKey})
+			c.whereEnd(l)
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: l.cur, P2: int(t.Root), P4: len(t.Columns), Comment: t.Name})
+			c.openIndexes(t, l.cur, nil, -1)
+			loop = c.emit(vdbe.Op{Opcode: vdbe.OpRowSetRead, P1: iRowSet, P3: iKey})
+			next = c.newLabel()
+			c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: l.cur, P2: next, P3: iKey})
 		}
 		c.deleteIndexes(t, l.cur, nil, l.atIx)
 		last := c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: l.cur, P2: vdbe.FlagNChange, P4: t.Name})
@@ -119,7 +138,13 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 			// The cursor of the loop goes on from the row deleted.
 			c.ops[last].P5 = vdbe.FlagSavePosition
 		}
-		c.whereEnd(l)
+		if l.onePass != onePassOff {
+			c.whereEnd(l)
+		} else {
+			c.resolveLabel(next)
+			c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: loop})
+			c.jumpHere(loop)
+		}
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
 	c.ops[initAddr].P2 = c.addr()

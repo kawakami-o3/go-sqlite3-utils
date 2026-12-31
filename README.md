@@ -12,8 +12,9 @@ table in step. A `WHERE` searches the index that `sqlite3` would choose, and
 index where it would. `Open` creates the file if it does not exist, and opens
 a file it cannot write read-only.
 Views and subqueries in `FROM` can be read, merged with the query around them
-or run as co-routines as `sqlite3` would. What is not implemented yet (joins,
-subqueries in expressions, compound `SELECT`s, indexes on expressions, row
+or run as co-routines as `sqlite3` would. `(SELECT ...)` and `EXISTS` work in
+expressions, and may read the query around them. What is not implemented yet
+(joins, `IN (SELECT ...)`, compound `SELECT`s, indexes on expressions, row
 values in `IN`, `WITHOUT ROWID` tables, WAL databases, ...) returns an error
 starting with "unsupported:" and leaves the file unchanged.
 

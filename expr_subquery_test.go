@@ -144,15 +144,16 @@ func TestExprSubqueryErrors(t *testing.T) {
 
 	db := sqlitecli.NewDB(t, flattenSetup)
 	for want, stmts := range map[string][]string{
-		"EXISTS as a term of WHERE":              {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
-		"a subquery as a row value":              {"SELECT (1, 2) = (SELECT 1, 2)", "SELECT (SELECT 1, 2) < (SELECT 1, 2)", "SELECT (SELECT 1, 2) BETWEEN (1, 2) AND (3, 4)", "SELECT a FROM t WHERE (a, b) = (SELECT 1, 'b')"},
-		"IN with a subquery":                     {"SELECT 1 IN (SELECT 1)", "SELECT 1 IN ((SELECT 1))", "SELECT 1 NOT IN (VALUES (1))"},
-		"a subquery with an automatic index":     {"SELECT (SELECT n FROM agg WHERE n = 1) FROM t", "SELECT (SELECT n FROM agg WHERE n = 1) FROM (SELECT * FROM t LIMIT 1)", "SELECT 1 FROM t WHERE c > (SELECT p FROM (SELECT DISTINCT p FROM v2) WHERE p = 1)"},
-		"IN with a table":                        {"SELECT 1 IN t"},
-		"VALUES in an expression":                {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))"},
-		"WITH in an expression":                  {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
-		"a subquery in INSERT, UPDATE or DELETE": {"UPDATE e SET x = (SELECT y)", "DELETE FROM e WHERE (SELECT e.x FROM t)", "INSERT INTO e VALUES ((SELECT 1), 2)", "UPDATE e SET x = (SELECT 1)", "UPDATE e SET x = 1 WHERE EXISTS (SELECT 1)", "DELETE FROM e WHERE x = (SELECT 1)", "INSERT INTO e SELECT (SELECT 1), 2"},
-		"SET of a list of columns":               {"UPDATE e SET (x, y) = (SELECT 1, 2)"},
+		"EXISTS as a term of WHERE":                           {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
+		"a subquery as a row value":                           {"SELECT (1, 2) = (SELECT 1, 2)", "SELECT (SELECT 1, 2) < (SELECT 1, 2)", "SELECT (SELECT 1, 2) BETWEEN (1, 2) AND (3, 4)", "SELECT a FROM t WHERE (a, b) = (SELECT 1, 'b')"},
+		"IN with a subquery":                                  {"SELECT 1 IN (SELECT 1)", "SELECT 1 IN ((SELECT 1))", "SELECT 1 NOT IN (VALUES (1))"},
+		"a subquery with an automatic index":                  {"SELECT (SELECT n FROM agg WHERE n = 1) FROM t", "SELECT (SELECT n FROM agg WHERE n = 1) FROM (SELECT * FROM t LIMIT 1)", "SELECT 1 FROM t WHERE c > (SELECT p FROM (SELECT DISTINCT p FROM v2) WHERE p = 1)"},
+		"IN with a table":                                     {"SELECT 1 IN t"},
+		"VALUES in an expression":                             {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))"},
+		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
+		"INSERT ... SELECT reading the table it inserts into": {"INSERT INTO e SELECT (SELECT max(x) FROM e), 1"},
+		"multi-row VALUES coded as a UNION ALL":               {"INSERT INTO e VALUES ((SELECT 1), 2), (3, 4)", "INSERT INTO e VALUES (3, 4), ((SELECT max(x) FROM e), 2)"},
+		"SET of a list of columns":                            {"UPDATE e SET (x, y) = (SELECT 1, 2)"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)

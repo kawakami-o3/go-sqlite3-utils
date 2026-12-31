@@ -114,7 +114,6 @@ func TestDeleteRefused(t *testing.T) {
 		"CREATE TABLE ix(a, b); CREATE INDEX ixa ON ix(a); INSERT INTO ix VALUES(1, 2);"+
 		"CREATE TABLE tr(a); CREATE TRIGGER trg AFTER INSERT ON tr BEGIN SELECT 1; END;")
 	for _, c := range []struct{ sql, want string }{
-		{"DELETE FROM t WHERE a = (SELECT 1)", ""},
 		{"DELETE FROM t RETURNING a", "RETURNING"},
 		{"DELETE FROM t INDEXED BY x", "INDEXED BY"},
 		{"DELETE FROM t NOT INDEXED", "INDEXED BY"},

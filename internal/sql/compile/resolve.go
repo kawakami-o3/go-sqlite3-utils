@@ -324,9 +324,6 @@ func comparesRowSubquery(e *parse.Expr) bool {
 // subquery resolves the names of the SELECT of e.
 func (r *resolver) subquery(e *parse.Expr) error {
 	c := r.c
-	if c.writes && c.fnRefusal == nil {
-		c.fnRefusal = errors.New("unsupported: a subquery in INSERT, UPDATE or DELETE")
-	}
 	saved, outer, prior := c.scope, c.outer, c.prior
 	c.outer, c.prior = &outerNames{r: r}, r.last // LIMIT has no names
 	if !r.noTable {
@@ -427,10 +424,6 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		rc := findAlias(o.r.results, e)
 		if !ok && rc == nil {
 			continue
-		}
-		if c.writes {
-			r.unsup = errors.New("unsupported: a subquery in INSERT, UPDATE or DELETE")
-			return r.unsup
 		}
 		for p := c.outer; p != o.next; p = p.next {
 			p.nRef++
