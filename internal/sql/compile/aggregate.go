@@ -249,7 +249,7 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 		}
 	} else if len(a.funcs) == 1 && a.funcs[0].dist != nil {
 		for _, x := range a.funcs[0].e.List {
-			req.distinct = append(req.distinct, orderTerm{e: x})
+			req.distinct = append(req.distinct, orderTerm{e: x, agg: true})
 		}
 	}
 	c.assignAggRegs(a)
@@ -290,7 +290,7 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd, nColUsed int, distinctGroup bool) bool {
 	n := len(q.group)
 	if len(a.funcs) == 1 && a.funcs[0].dist != nil && len(a.funcs[0].e.List) > 0 {
-		req.distinct = append(append(req.distinct, q.group...), orderTerm{e: a.funcs[0].e.List[0]})
+		req.distinct = append(append(req.distinct, q.group...), orderTerm{e: a.funcs[0].e.List[0], agg: true})
 	}
 	sorter := c.nTab
 	c.nTab++

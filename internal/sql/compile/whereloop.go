@@ -54,6 +54,11 @@ type whereLoop struct {
 	// counter's register, its value on the pass over the BLOBs, and the
 	// address the second pass starts from.
 	likeReg, likeBlob, likeTop int
+	// The two passes of WHERE_BIGNULL_SORT, one over the entries with a NULL
+	// after the equalities and one over the others: the register that is 1 on
+	// the first pass (regBignull), the label where a pass ends (addrBignull),
+	// and the address of the seek the second pass starts from.
+	nullReg, nullEnd, nullTop int
 }
 
 // inLoop is an InLoop: the values of an IN list. top is the address that
@@ -488,6 +493,11 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	if start.t == nil && end.t != nil && nEq < nKey {
 		pastNull = !c.tab.Columns[ix.Cols[nEq]].NotNull
 	}
+	bigNull := lp.bigNull && nRange == 0
+	if bigNull {
+		nRange, pastNull = 1, true
+		l.nullReg, l.nullEnd = c.newReg(), c.newLabel()
+	}
 	if nEq <= nKey && rev != desc {
 		start, end = end, start
 		pastNull, stopAtNull = stopAtNull, pastNull
@@ -531,6 +541,10 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	}
 
 	// Seek the first entry.
+	nxt := l.nxt
+	if bigNull {
+		nxt = l.nullEnd
+	}
 	n, startEq := nEq, true
 	startAff := slices.Clone(aff[:nEq])
 	switch {
@@ -544,9 +558,16 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 		startEq = false
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})
 		n++
+	case bigNull:
+		startAff = append(startAff, aff[nEq])
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})
+		n++
 	}
 	c.applyAffinity(base, startAff)
-	op := vdbe.Op{P1: cur, P2: l.nxt, P3: base, P4: n}
+	if bigNull {
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: l.nullReg, Comment: "NULL-scan pass ctr"})
+	}
+	op := vdbe.Op{P1: cur, P2: nxt, P3: base, P4: n}
 	switch {
 	case n == 0 && rev:
 		op.Opcode = vdbe.OpLast
@@ -562,6 +583,21 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 		op.Opcode = vdbe.OpSeekGT
 	}
 	c.emit(op)
+	if bigNull {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: c.addr() + 2})
+		op.P4 = n - b2i(startEq)
+		switch {
+		case nEq > 0 && rev:
+			op.Opcode = vdbe.OpSeekLE
+		case nEq > 0:
+			op.Opcode = vdbe.OpSeekGE
+		case rev:
+			op.Opcode = vdbe.OpLast
+		default:
+			op.Opcode = vdbe.OpRewind
+		}
+		l.nullTop = c.emit(op)
+	}
 
 	// The end of the range, tested at the top of the loop.
 	n, endEq := nEq, true
@@ -573,22 +609,34 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 		w.disable(end.i)
 		n++
 	case stopAtNull:
-		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})
-		endEq = false
+		if !bigNull {
+			c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: base + nEq})
+			endEq = false
+		}
 		n++
 	}
 	top := c.addr()
-	if n > 0 {
-		op := vdbe.Op{Opcode: vdbe.OpIdxGE, P1: cur, P2: l.nxt, P3: base, P4: n}
+	atEnd := func(n int, orEqual bool) {
+		op := vdbe.Op{Opcode: vdbe.OpIdxGE, P1: cur, P2: nxt, P3: base, P4: n}
 		switch {
-		case endEq && rev:
+		case orEqual && rev:
 			op.Opcode = vdbe.OpIdxLT
-		case endEq:
+		case orEqual:
 			op.Opcode = vdbe.OpIdxGT
 		case rev:
 			op.Opcode = vdbe.OpIdxLE
 		}
 		c.emit(op)
+	}
+	if n > 0 {
+		if bigNull { // the second pass has its own test
+			c.emit(vdbe.Op{Opcode: vdbe.OpIfNot, P1: l.nullReg, P2: c.addr() + 3})
+		}
+		atEnd(n, endEq)
+	}
+	if bigNull {
+		c.emit(vdbe.Op{Opcode: vdbe.OpIf, P1: l.nullReg, P2: c.addr() + 2})
+		atEnd(n+b2i(pastNull), pastNull)
 	}
 	if l.earlyOut {
 		c.emit(vdbe.Op{Opcode: vdbe.OpSeekHit, P1: cur, P2: nEq, P3: nEq})
@@ -599,7 +647,7 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	}
 
 	// whereLoopIsOneRow: each combination of IN values has one entry at most.
-	oneRow := l.in != nil && ix.Unique && nEq == nKey
+	oneRow := l.in != nil && !bigNull && ix.Unique && nEq == nKey
 	for _, x := range lp.terms[:nEq] {
 		oneRow = oneRow && x.t.e.Op != parse.OpIs && x.t.e.Op != parse.OpIsNull
 	}
@@ -624,6 +672,10 @@ func (c *compiler) whereEnd(l *whereLoop) {
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {
 		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.loopP1, P2: l.loopStart, P5: l.loopP5})
+	}
+	if l.nullReg != 0 {
+		c.resolveLabel(l.nullEnd)
+		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: l.nullReg, P2: l.nullTop})
 	}
 	if l.in != nil {
 		c.resolveLabel(l.nxt)

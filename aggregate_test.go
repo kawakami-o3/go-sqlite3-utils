@@ -393,16 +393,16 @@ func TestAggregateErrors(t *testing.T) {
 		"SELECT max(k, 1), count(*) FROM dd",
 		// Plans that use an index.
 		"SELECT count(*) FROM ix",
-		"SELECT max(b) FROM ix",
-		"SELECT a FROM ix GROUP BY b",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {
 			t.Errorf("%s: err = %v, want unsupported", q, err)
 		}
 	}
-	// sqlite3 scans the table for these.
+	// sqlite3 scans the table for these, or takes the order of an index.
 	diffQueries(t, db, []string{
+		"SELECT max(b) FROM ix",
+		"SELECT a FROM ix GROUP BY b",
 		"SELECT count(DISTINCT b), a FROM ix WHERE rowid > 0",
 		"SELECT a FROM ix GROUP BY a HAVING b > 1",
 		"SELECT a, max(c) FROM ix GROUP BY a ORDER BY sum(b)",

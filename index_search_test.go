@@ -84,6 +84,93 @@ func TestIndexSearch(t *testing.T) {
 	}
 }
 
+// TestIndexOrder compares statements that take the order of an index, or a
+// part of it, in place of a sort.
+func TestIndexOrder(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	const fill = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < %d) INSERT INTO t SELECT %s FROM s;"
+	for _, c := range []struct {
+		name, setup string
+		stmts       []string
+	}{
+		{"a part of the terms", "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT COLLATE nocase, c, d); CREATE INDEX tab ON t(a, b DESC); CREATE TABLE u(x, y, z);" +
+			fmt.Sprintf(fill, 300, "i, nullif(i % 12, 3), substr('AbaB', i % 4, 2), i * 37 % 101, i % 3"), []string{
+			"SELECT id, c FROM t ORDER BY a, c", "SELECT a, c FROM t ORDER BY a, c", "SELECT c, id FROM t ORDER BY a, c DESC, id", "SELECT * FROM t ORDER BY a DESC, c", "SELECT * FROM t ORDER BY a, b DESC, c, id DESC",
+			"SELECT c, a, a FROM t ORDER BY a, c, d", "SELECT b, c FROM t WHERE a = 5 ORDER BY b, c", "SELECT b, c FROM t WHERE a = 5 ORDER BY a, c, b", "SELECT a + 1, c FROM t ORDER BY a, a + 1, c",
+			"SELECT id, c FROM t WHERE a > 4 AND a < 9 ORDER BY a, c NULLS LAST, id", "SELECT id FROM t WHERE a IS NULL ORDER BY a, c", "SELECT id FROM t WHERE d = 1 ORDER BY d, c, id", "SELECT id FROM t WHERE id > 200 AND d = 1 ORDER BY d, c",
+			"SELECT id, c FROM t WHERE a > 90 ORDER BY a, c",
+			"SELECT b, c FROM t WHERE a IS NOT 5 ORDER BY b COLLATE nocase, c", "SELECT b, c, id FROM t WHERE d = 1 AND a = 4 ORDER BY b, c",
+			// The queue of a LIMIT.
+			"SELECT id, c FROM t ORDER BY a, c LIMIT 5", "SELECT id, c FROM t ORDER BY a, c LIMIT 40", "SELECT a, c FROM t ORDER BY a, c LIMIT 25 OFFSET 24", "SELECT a, c FROM t ORDER BY a, c LIMIT 24 OFFSET 26", "SELECT a, c FROM t ORDER BY a, c LIMIT 25",
+			"SELECT a, c FROM t ORDER BY a, c LIMIT 0", "SELECT a, c FROM t ORDER BY a, c LIMIT -1", "SELECT a, c FROM t ORDER BY a, c LIMIT -1 OFFSET 280", "SELECT a, c FROM t ORDER BY a, c LIMIT 9 OFFSET 295", "SELECT a, c FROM t ORDER BY a, c LIMIT 3 OFFSET 999",
+			"SELECT b, id FROM t WHERE a = 5 ORDER BY b, c LIMIT 7", "SELECT id FROM t ORDER BY a DESC, b, c DESC LIMIT 60", "SELECT c, b FROM t ORDER BY a NULLS LAST, c LIMIT 7",
+			// With a DISTINCT, whose columns are all loaded.
+			"SELECT DISTINCT a, c FROM t ORDER BY a, c, id", "SELECT DISTINCT a, d FROM t ORDER BY a, d DESC, a", "SELECT DISTINCT a, d, b FROM t ORDER BY a, d LIMIT 9", "SELECT DISTINCT d, a FROM t WHERE a = 7 ORDER BY a, d",
+			// Into another table.
+			"INSERT INTO u SELECT a, c, id FROM t ORDER BY a, c", "INSERT INTO u SELECT c, a, id FROM t ORDER BY a, c LIMIT 30 OFFSET 7", "INSERT INTO u SELECT a, b, b FROM t WHERE a = 5 ORDER BY b, c",
+		}},
+		{"NULLs at the other end", "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, c, d UNIQUE, e NOT NULL, f TEXT); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b DESC); CREATE INDEX tcb ON t(c, b); CREATE INDEX tca ON t(c, a DESC); CREATE INDEX te ON t(e, f); CREATE TABLE u(x, y);" +
+			fmt.Sprintf(fill, 300, "i, CASE WHEN i % 5 THEN i * 7 % 83 END, CASE WHEN i % 4 THEN i * 11 % 97 END, i % 6, nullif(i, 7), i % 4, CASE WHEN i % 7 THEN i % 5 END"), []string{
+			"SELECT id FROM t ORDER BY a NULLS LAST", "SELECT id FROM t ORDER BY a DESC NULLS FIRST", "SELECT id FROM t ORDER BY b NULLS LAST", "SELECT id FROM t ORDER BY b DESC NULLS FIRST", "SELECT a FROM t ORDER BY a NULLS LAST, id",
+			"SELECT a FROM t ORDER BY a DESC NULLS FIRST, id DESC", "SELECT a FROM t ORDER BY a NULLS LAST LIMIT 5 OFFSET 230", "SELECT a FROM t ORDER BY a DESC NULLS FIRST LIMIT 5 OFFSET 58", "SELECT a, c FROM t ORDER BY a NULLS LAST, c",
+			"SELECT a, c FROM t ORDER BY a DESC NULLS FIRST, c LIMIT 70", "SELECT b FROM t WHERE c = 3 ORDER BY b NULLS LAST", "SELECT b FROM t WHERE c = 3 ORDER BY b DESC NULLS FIRST", "SELECT a FROM t WHERE c = 3 ORDER BY a NULLS LAST",
+			"SELECT a FROM t WHERE c = 3 ORDER BY a DESC NULLS FIRST LIMIT 12", "SELECT b FROM t WHERE c = 99 ORDER BY b NULLS LAST", "SELECT b FROM t WHERE c = '3' ORDER BY b NULLS LAST", "SELECT f, id FROM t WHERE e = 2 ORDER BY f DESC NULLS FIRST",
+			"SELECT f, id FROM t WHERE e = 2 ORDER BY f NULLS LAST", "SELECT b FROM t WHERE c IN (1, 4) ORDER BY c, b NULLS LAST", "SELECT b FROM t WHERE c IN (4, 1, 99) ORDER BY c DESC, b DESC NULLS FIRST", "SELECT b, id FROM t WHERE c IN (1, 4) ORDER BY b NULLS LAST LIMIT 6",
+			"SELECT d FROM t WHERE d IN (8, 3, 500) ORDER BY d, id NULLS LAST", "SELECT d FROM t WHERE d IN (8, 3, 500) ORDER BY d DESC, id DESC NULLS FIRST", "SELECT id FROM t WHERE e = 1 AND f = '2' ORDER BY id NULLS LAST", "SELECT id FROM t WHERE e = 1 AND f IS NULL ORDER BY id DESC NULLS FIRST",
+			"SELECT a FROM t WHERE a > 50 ORDER BY a NULLS LAST", "SELECT a FROM t WHERE a < 9 ORDER BY a DESC NULLS FIRST", "SELECT id FROM t ORDER BY e NULLS LAST, f", "SELECT id FROM t ORDER BY id NULLS LAST LIMIT 5", "SELECT f FROM t WHERE e = 2 ORDER BY e NULLS LAST, f NULLS LAST",
+			"INSERT INTO u SELECT a, b FROM t ORDER BY a NULLS LAST",
+		}},
+		{"min and max", "PRAGMA page_size=512; CREATE TABLE t(a, b, c, d NOT NULL, e, f UNIQUE); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b DESC); CREATE INDEX tca ON t(c, a); CREATE INDEX tcb ON t(c, b DESC); CREATE INDEX td ON t(d); CREATE INDEX te ON t(e);" +
+			fmt.Sprintf(fill, 300, "CASE WHEN i % 5 THEN i * 7 % 83 + 3 END, CASE WHEN i % 4 AND i % 6 <> 2 THEN i * 11 % 97 END, i % 6, i * 3 % 100, NULL, CASE WHEN i > 9 THEN i END"), []string{
+			"SELECT min(a) FROM t", "SELECT max(a) FROM t", "SELECT min(b) FROM t", "SELECT max(b) FROM t", "SELECT min(d) FROM t", "SELECT max(d) FROM t", "SELECT min(e) FROM t", "SELECT max(e) FROM t", "SELECT min(f) FROM t",
+			"SELECT min(a), c, rowid FROM t", "SELECT max(b), * FROM t", "SELECT min(e), rowid FROM t", "SELECT min(a) FROM t WHERE c = 3", "SELECT max(a) FROM t WHERE c = 3", "SELECT min(b), d FROM t WHERE c = 3", "SELECT max(b), d FROM t WHERE c = 3",
+			"SELECT min(b) FROM t WHERE c = 2", "SELECT min(b), rowid FROM t WHERE c = 2", "SELECT min(a) FROM t WHERE c = 77", "SELECT min(a) FROM t WHERE c IN (1, 3)", "SELECT max(a) FROM t WHERE c IN (1, 3, 77)", "SELECT min(b) FROM t WHERE c IN (2, 1)", "SELECT max(b), rowid FROM t WHERE c IN (2, 1)",
+			"SELECT min(a) FROM t WHERE a > 20", "SELECT max(a) FROM t WHERE a < 20", "SELECT min(b) FROM t WHERE b < 20", "SELECT min(a) FROM t WHERE d > 95", "SELECT max(a) FROM t WHERE a > 900", "SELECT min(f) FROM t WHERE f IN (40, 20, 7)", "SELECT max(f) FROM t WHERE f IN (40, 20, 7)",
+			"SELECT min(DISTINCT a) FROM t", "SELECT min(a) + 1 FROM t WHERE c = 1 LIMIT 1", "SELECT min(a) FROM t HAVING min(a) > 1",
+		}},
+		{"groups and DISTINCT", "PRAGMA page_size=512; CREATE TABLE t(a, b, c, d TEXT); CREATE INDEX tab ON t(a, b DESC); CREATE INDEX td ON t(d COLLATE nocase); CREATE INDEX tcd ON t(c DESC, d);" +
+			fmt.Sprintf(fill, 300, "nullif(i % 12, 3), nullif(i % 7, 2), i % 9, substr('AbaBab', i % 5, 2)"), []string{
+			"SELECT a, count(*) FROM t GROUP BY a", "SELECT a, b, sum(c) FROM t GROUP BY a, b", "SELECT a, b, sum(c) FROM t GROUP BY b, a", "SELECT a, max(b) FROM t GROUP BY a ORDER BY a DESC", "SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY a, b", "SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY a, b DESC",
+			"SELECT a, count(*) FROM t WHERE a > 5 GROUP BY a HAVING count(*) > 2 LIMIT 3", "SELECT b, count(*) FROM t WHERE a = 5 GROUP BY b", "SELECT a, count(DISTINCT b) FROM t GROUP BY a", "SELECT a, count(DISTINCT c) FROM t GROUP BY a", "SELECT d, count(*) FROM t GROUP BY d COLLATE nocase",
+			"SELECT DISTINCT a FROM t", "SELECT DISTINCT a, b FROM t", "SELECT DISTINCT b, a FROM t", "SELECT DISTINCT c FROM t", "SELECT DISTINCT c, d FROM t WHERE c > 3", "SELECT DISTINCT a FROM t ORDER BY a DESC", "SELECT DISTINCT a FROM t ORDER BY b", "SELECT DISTINCT b FROM t WHERE a = 5", "SELECT DISTINCT a FROM t LIMIT 3 OFFSET 2",
+			"SELECT DISTINCT a, b FROM t WHERE a IN (4, 5) ORDER BY a, b", "SELECT count(DISTINCT a) FROM t", "SELECT count(DISTINCT a), min(c) FROM t", "SELECT count(DISTINCT b) FROM t WHERE a = 5", "SELECT DISTINCT d COLLATE nocase FROM t",
+		}},
+		{"groups by a collation", "CREATE TABLE t(a TEXT COLLATE nocase, b, c); CREATE INDEX ta ON t(a);" + fmt.Sprintf(fill, 90, "CASE i % 5 WHEN 0 THEN 'x' WHEN 1 THEN 'X' WHEN 2 THEN 'y' WHEN 3 THEN 'Y' END, i * 7 % 10, i"), []string{
+			"SELECT a, b, c FROM t ORDER BY a, b, c", "SELECT a, b, c FROM t ORDER BY a DESC, b LIMIT 50", "SELECT a, c FROM t WHERE a > 'w' ORDER BY a, b COLLATE rtrim, c",
+		}},
+		// The first pass of the planner leaves WHERE_BIGNULL_SORT on its loop.
+		{"NULLs last in the first pass", "CREATE TABLE t(a, b, c, d); CREATE UNIQUE INDEX tac ON t(a, c DESC);" + fmt.Sprintf(fill, 60, "i % 4, i % 3, nullif(i, 9), i"), []string{
+			"SELECT d FROM t WHERE a IN (2, 1) ORDER BY a, a, c DESC NULLS FIRST", "SELECT d, c FROM t WHERE a IN (2, 1) AND b = 1 ORDER BY a, a, c DESC NULLS FIRST LIMIT 7", "SELECT d FROM t WHERE a IN (2, 1) ORDER BY a DESC, a, c NULLS LAST",
+		}},
+		// The argument of an aggregate is not a column to the planner.
+		{"DISTINCT in an aggregate", "CREATE TABLE t(a UNIQUE, b, c, d UNIQUE NOT NULL);" + fmt.Sprintf(fill, 60, "nullif(i, 4), i % 3, i % 5, i"), []string{
+			"SELECT count(DISTINCT c) FROM t WHERE a IN (3, 4, 5, 8) GROUP BY a", "SELECT count(DISTINCT a) FROM t WHERE a IN (3, 5) GROUP BY a, b", "SELECT count(DISTINCT c) FROM t WHERE d > 7 GROUP BY d", "SELECT count(DISTINCT 1) FROM t WHERE d > 7 GROUP BY d",
+			"SELECT count(DISTINCT b + 1), sum(b) FROM t WHERE d IN (3, 5) GROUP BY d", "SELECT count(DISTINCT c) FROM t WHERE d IN (3, 5)", "SELECT DISTINCT a, b, a FROM t WHERE a IN (3, 5)",
+		}},
+		// Entries on interior pages, some with overflow pages.
+		{"backwards", "PRAGMA page_size=512; CREATE TABLE t(a, b, c, d); CREATE INDEX tb ON t(b); CREATE INDEX tab ON t(a, b DESC); CREATE INDEX tc ON t(c);" +
+			fmt.Sprintf(fill, 700, "i * 7919 % 100, printf('%04d%0*d', i * 7 % 500, 20 + i % 11 * 25, i), CASE WHEN i % 3 THEN i % 50 END, i"), []string{
+			"SELECT d FROM t ORDER BY b DESC", "SELECT d FROM t WHERE b < '0100' ORDER BY b DESC", "SELECT d FROM t WHERE b <= '0100' AND b > '0050' ORDER BY b DESC", "SELECT d FROM t WHERE b > '0450' ORDER BY b DESC", "SELECT d FROM t WHERE a = 17 ORDER BY b", "SELECT d FROM t WHERE a = 17 AND b < '02' ORDER BY b",
+			"SELECT d FROM t WHERE a = 17 AND b >= '02' ORDER BY b", "SELECT d FROM t WHERE a IN (17, 3, 60) ORDER BY a DESC, b", "SELECT d FROM t WHERE a IN (17, 3) AND b > '02' ORDER BY a DESC, b", "SELECT c, d FROM t WHERE c < 5 ORDER BY c DESC", "SELECT c, d FROM t WHERE c >= 45 ORDER BY c DESC, d DESC",
+			"SELECT c, d FROM t WHERE c = 7 ORDER BY rowid DESC", "SELECT c FROM t WHERE c IS NULL ORDER BY rowid DESC LIMIT 9", "SELECT max(b) FROM t WHERE b < '0300'", "SELECT max(b), d FROM t WHERE a = 17", "SELECT d FROM t WHERE b GLOB '01*' ORDER BY b DESC", "SELECT d FROM t WHERE a > 90 ORDER BY a DESC, b LIMIT 20",
+		}},
+		{"an empty table", "CREATE TABLE t(a, b, c); CREATE INDEX tab ON t(a, b DESC); CREATE INDEX tb ON t(b);", []string{
+			"SELECT * FROM t ORDER BY a", "SELECT * FROM t ORDER BY a DESC NULLS FIRST", "SELECT * FROM t ORDER BY a, c", "SELECT * FROM t ORDER BY a, c LIMIT 5", "SELECT b FROM t WHERE a = 1 ORDER BY b NULLS LAST", "SELECT b FROM t WHERE a IN (1, 2) ORDER BY b NULLS LAST LIMIT 2",
+			"SELECT min(a) FROM t", "SELECT max(a) FROM t", "SELECT min(b), c FROM t WHERE a = 1", "SELECT DISTINCT a FROM t", "SELECT a, count(*) FROM t GROUP BY a",
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			n := comparePlans(t, c.setup, c.stmts)
+			if n.plans > 0 || n.indexed == 0 {
+				t.Errorf("%+v", n)
+			}
+			t.Logf("%+v", n)
+		})
+	}
+}
+
 // TestIndexReaders steps searches of an index while other statements of
 // the connection write the table, and compares the rows with sqlite3's.
 func TestIndexReaders(t *testing.T) {
@@ -106,7 +193,8 @@ func TestIndexReaders(t *testing.T) {
 			}
 			var script []string
 			for i := range 3 {
-				script = append(script, fmt.Sprintf("prepare r%d SELECT %s FROM t WHERE %s", i, pick("a, b", "b", "d, c", "*", "rowid, d"), where()))
+				script = append(script, fmt.Sprintf("prepare r%d SELECT %s%s FROM t WHERE %s%s", i, pick("", "", "", "DISTINCT "), pick("a, b", "b", "d, c", "*", "rowid, d"), where(),
+					pick("", "", " ORDER BY b", " ORDER BY b DESC", " ORDER BY c, d", " ORDER BY c DESC, d DESC", " ORDER BY c, b", " ORDER BY c, b LIMIT 20", " ORDER BY b NULLS LAST", " ORDER BY c, d DESC NULLS FIRST", " ORDER BY d LIMIT 9")))
 			}
 			for range 40 {
 				switch rnd.Intn(5) {
@@ -187,6 +275,8 @@ func TestIndexDamaged(t *testing.T) {
 				data[at+o] = byte(rnd.Intn(256))
 			}
 			for _, q := range []string{"SELECT a FROM t WHERE b > '0050'", "SELECT rowid FROM t WHERE b = '01000'", "SELECT * FROM t WHERE c IN (1, 5) AND d > 50", "SELECT d FROM t WHERE c = 3",
+				"SELECT a FROM t WHERE b < '0100' ORDER BY b DESC", "SELECT a, c FROM t ORDER BY c DESC, b", "SELECT d FROM t WHERE c = 3 ORDER BY d NULLS LAST", "SELECT min(b) FROM t",
+				"SELECT a FROM t WHERE c IN (1, 5, 7) ORDER BY d DESC LIMIT 2",
 				"UPDATE t SET a = 0 WHERE b < '0100'", "DELETE FROM t WHERE c = 4", "UPDATE t SET c = c + 1 WHERE c = 2"} {
 				dir := t.TempDir()
 				x, y := filepath.Join(dir, "go.db"), filepath.Join(dir, "sqlite.db")

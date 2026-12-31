@@ -84,6 +84,7 @@ func TestIndexRefusalAfterErrors(t *testing.T) {
 		"INSERT INTO ix VALUES ((1 COLLATE x1) = 2, 2, 3)",
 		"INSERT INTO ix SELECT a, b, c FROM ix ORDER BY a COLLATE x1",
 		"INSERT INTO ix SELECT a, b, c FROM ix WHERE c COLLATE x1 = 1",
+		"INSERT INTO ix SELECT a, b, c FROM ix WHERE rowid COLLATE x1 < 'a' ORDER BY b",
 		"INSERT INTO ux SELECT a, b FROM ux WHERE b COLLATE x1 = 1",
 		"SELECT * FROM ix WHERE a COLLATE x3 >= 2 COLLATE x4 AND b COLLATE x2 >= 1",
 		"SELECT b FROM ix WHERE b COLLATE x1 = 'a' COLLATE X1",
@@ -99,10 +100,7 @@ func TestIndexRefusalAfterErrors(t *testing.T) {
 	}
 	// Refused, sqlite3 reporting an error or not.
 	for i, c := range []struct{ sql, why string }{
-		{"SELECT * FROM ix ORDER BY b", "no error"},
 		{"DELETE FROM ix WHERE b = 1 OR c = 2", "no error"},
-		{"INSERT INTO ix SELECT a, b, c FROM ix WHERE rowid COLLATE x1 < 'a' ORDER BY b",
-			"sqlite3 codes the rowid term only with the index plan"},
 	} {
 		t.Run(fmt.Sprintf("refused%02d", i), func(t *testing.T) {
 			t.Parallel()
