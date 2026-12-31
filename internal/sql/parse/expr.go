@@ -55,6 +55,8 @@ const (
 	OpColumn // a resolved column (set by name resolution)
 	OpLimit  // LIMIT Left [OFFSET Right] (sqlite3's TK_LIMIT)
 	OpVector // (List...): a row value, of two or more
+	OpSelect // (SELECT ...): Query
+	OpExists // EXISTS (SELECT ...): Query
 )
 
 // Flags on expression nodes.
@@ -85,6 +87,10 @@ const (
 	// expression of a subquery's column: it gives the collation, but is not
 	// an explicit COLLATE (sqlite3's TK_COLLATE without EP_Collate).
 	FlagSoftCollate
+	// FlagSubquery marks a subquery and the operators the parser put over it
+	// (sqlite3's EP_Subquery). An operator does not get it when name
+	// resolution or flattening replaces an operand by one with a subquery.
+	FlagSubquery
 )
 
 // Expr is an expression node.
@@ -113,8 +119,11 @@ type Expr struct {
 	// function call in the query's table of aggregates (sqlite3's pAggInfo
 	// and iAgg), or 0 outside of it.
 	Agg int
-	// Subrtn is the subroutine the compiler coded for the list of an IN
-	// (sqlite3's EP_Subrtn and y.sub), or nil. A copy keeps it.
+	// Query is the SELECT of an OpSelect or OpExists: a *Select, or what the
+	// compiler made of it.
+	Query Query
+	// Subrtn is the subroutine the compiler coded for the list of an IN or
+	// a subquery (sqlite3's EP_Subrtn and y.sub), or nil. A copy keeps it.
 	Subrtn any
 	// Truth fields of OpTruth: Right is the TRUE/FALSE, Not is IS NOT.
 	Not bool
@@ -127,6 +136,12 @@ type Expr struct {
 
 // Has reports whether all of flags are set.
 func (e *Expr) Has(flags int) bool { return e.Flags&flags == flags }
+
+// Query is the SELECT of a subquery in an expression.
+type Query interface {
+	// CopyQuery returns a deep copy.
+	CopyQuery() Query
+}
 
 // Copy returns a deep copy of e.
 func (e *Expr) Copy() *Expr {
@@ -143,7 +158,33 @@ func (e *Expr) Copy() *Expr {
 			c.List[i] = x.Copy()
 		}
 	}
+	if e.Query != nil {
+		c.Query = e.Query.CopyQuery()
+	}
 	return &c
+}
+
+// EachSubquery calls f with each subquery in e, but not with those inside of
+// it.
+func (e *Expr) EachSubquery(f func(e *Expr)) {
+	if e == nil {
+		return
+	}
+	if e.Query != nil {
+		f(e)
+	}
+	e.Left.EachSubquery(f)
+	e.Right.EachSubquery(f)
+	for _, x := range e.List {
+		x.EachSubquery(f)
+	}
+}
+
+// HasSubquery reports whether there is a subquery in e.
+func (e *Expr) HasSubquery() bool {
+	found := false
+	e.EachSubquery(func(*Expr) { found = true })
+	return found
 }
 
 // ResultColumn is one item of a SELECT's result list.
@@ -279,9 +320,16 @@ func (p *parser) need(k int) error {
 func (p *parser) node(e *Expr, check bool) *Expr {
 	h := 0
 	for _, x := range append([]*Expr{e.Left, e.Right}, e.List...) {
-		if x != nil && x.Height > h {
-			h = x.Height
+		if x == nil {
+			continue
 		}
+		h = max(h, x.Height)
+		if e.Op != OpCollate {
+			e.Flags |= x.Flags & FlagSubquery
+		}
+	}
+	if s, ok := e.Query.(*Select); ok {
+		h = s.height()
 	}
 	e.Height = h + 1
 	if check && e.Height > maxExprDepth && p.heightErr == nil {
@@ -625,7 +673,7 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 	p.pos++
 	if !p.peek().Is("(") {
 		if isIDLike(p.peek(), p.class(p.pos)) { // expr in_op nm dbnm
-			return nil, fmt.Errorf("unsupported: subqueries")
+			return nil, fmt.Errorf("unsupported: IN with a table")
 		}
 		return nil, p.syntaxError()
 	}
@@ -633,8 +681,8 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 		return nil, err
 	}
 	p.pos++
-	if p.peek().Keyword("SELECT") || p.peek().Keyword("VALUES") || p.peek().Keyword("WITH") {
-		return nil, fmt.Errorf("unsupported: subqueries")
+	if p.atSelect() {
+		return nil, fmt.Errorf("unsupported: IN with a subquery")
 	}
 	var list []*Expr
 	if p.peek().Is(")") {
@@ -673,6 +721,8 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 	end := p.prev().End
 	var e *Expr
 	switch {
+	case len(list) == 1 && list[0].Op == OpSelect: // expr IN (SELECT ...)
+		return nil, fmt.Errorf("unsupported: IN with a subquery")
 	case len(list) == 0:
 		// expr IN () is false, and expr NOT IN () true; the left operand
 		// stays, ANDed or ORed, if it has a function, which may be an
@@ -729,6 +779,9 @@ func parseConst(e *Expr) bool {
 			return true
 		}
 		switch e.Op {
+		case OpSelect, OpExists:
+			ok = false
+			return false
 		case OpFunction:
 			for _, a := range e.List {
 				if !walk(a) {
@@ -867,8 +920,9 @@ func (p *parser) primary() (*Expr, error) {
 			return nil, err
 		}
 		p.pos++
-		if p.peek().Keyword("SELECT") || p.peek().Keyword("VALUES") || p.peek().Keyword("WITH") {
-			return nil, fmt.Errorf("unsupported: subqueries")
+		if p.atSelect() {
+			// The numbers of selectStmt count the bottom entry, here the LP.
+			return p.subquery(OpSelect, t.Pos)
 		}
 		x, err := p.sub(1, func() (*Expr, error) { return p.expr(precOr) })
 		if err != nil {
@@ -904,7 +958,14 @@ func (p *parser) primary() (*Expr, error) {
 		case "CASE":
 			return p.caseExpr()
 		case "EXISTS":
-			return nil, fmt.Errorf("unsupported: subqueries")
+			p.pos++
+			if err := p.need(2); err != nil { // EXISTS LP
+				return nil, err
+			}
+			if !p.acceptPunct("(") || !p.atSelect() {
+				return nil, p.syntaxError()
+			}
+			return p.sub(1, func() (*Expr, error) { return p.subquery(OpExists, t.Pos) })
 		case "CURRENT_TIME", "CURRENT_DATE", "CURRENT_TIMESTAMP":
 			// A term by itself: what follows it cannot be ( or .
 			if n := p.toks[p.pos+1]; n.Is("(") || n.Is(".") {
@@ -931,10 +992,33 @@ func (p *parser) primary() (*Expr, error) {
 	return nil, p.syntaxError()
 }
 
+// atSelect reports whether a SELECT, VALUES or WITH starts at the next token.
+func (p *parser) atSelect() bool {
+	t := p.peek()
+	return t.Keyword("SELECT") || t.Keyword("VALUES") || t.Keyword("WITH")
+}
+
+// subquery parses select RP for a subquery op that starts at pos.
+func (p *parser) subquery(op Op, pos int) (*Expr, error) {
+	if t := p.peek(); !t.Keyword("SELECT") {
+		return nil, fmt.Errorf("unsupported: %s in an expression", UpperName(t.Text))
+	}
+	s, err := p.selectStmt()
+	if err != nil {
+		return nil, err
+	}
+	if !p.acceptPunct(")") {
+		return nil, p.syntaxError()
+	}
+	sel := s.(*Select)
+	e := &Expr{Op: op, Query: sel, Flags: FlagSubquery, Pos: pos, End: p.prev().End}
+	return p.node(e, true), nil
+}
+
 // vector parses the rest of LP nexprlist COMMA expr RP, a row value, from
 // the comma after its first element.
 func (p *parser) vector(pos int, first *Expr) (*Expr, error) {
-	list := []*Expr{first}
+	list, flags := []*Expr{first}, first.Flags
 	for p.peek().Is(",") {
 		if err := p.need(3); err != nil { // LP nexprlist COMMA
 			return nil, err
@@ -944,7 +1028,7 @@ func (p *parser) vector(pos int, first *Expr) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, x)
+		list, flags = append(list, x), flags|x.Flags
 	}
 	if !p.peek().Is(")") {
 		return nil, p.syntaxError()
@@ -954,7 +1038,7 @@ func (p *parser) vector(pos int, first *Expr) (*Expr, error) {
 	}
 	p.pos++
 	// sqlite3 does not count the height of the elements.
-	return &Expr{Op: OpVector, List: list, Pos: pos, End: p.prev().End, Height: 1}, nil
+	return &Expr{Op: OpVector, List: list, Flags: flags & FlagSubquery, Pos: pos, End: p.prev().End, Height: 1}, nil
 }
 
 // dequoteNumber is sqlite3DequoteNumber: removes digit separators, which

@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -209,6 +210,9 @@ func (r *resolver) walk(e *parse.Expr) error {
 		return nil
 	case parse.OpFunction:
 		return r.function(e)
+	case parse.OpSelect, parse.OpExists:
+		r.unsup = errors.New("unsupported: a subquery in an expression")
+		return r.unsup
 	}
 	switch n := vectorSize(e.Left); e.Op {
 	case parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNot:

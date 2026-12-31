@@ -141,7 +141,7 @@ func TestRowValueSet(t *testing.T) {
 		"UPDATE t SET () = (1, 2)", "UPDATE t SET (a, ) = (1, 2)", "UPDATE t SET (a b) = (1, 2)", "UPDATE t SET (a.b) = 1", "UPDATE t SET (a, b)", "UPDATE t SET (a, b) = 1 5", "UPDATE t SET (a, b) = 1, c 5", "UPDATE t SET (a, b) = 1, (a) = (1, 2)", "UPDATE t SET (a, b) = 1, !", "UPDATE t SET (select, b) = (1, 2)",
 		"UPDATE t SET (" + names(2000, "a") + ") = (" + names(2000, "1") + ")", "UPDATE t SET (" + names(2000, "a") + ") = (" + names(2000, "1") + "), b = 1",
 	}, func(s, err, want string) { t.Errorf("%s: %s", s, err) })
-	expectRefused(t, sqlitecli.NewDB(t, setup), "UPDATE t SET (a, b) = (SELECT 1, 2)", "subqueries")
+	expectRefused(t, sqlitecli.NewDB(t, setup), "UPDATE t SET (a, b) = (SELECT 1, 2)", "to a subquery")
 }
 
 var (

@@ -136,14 +136,11 @@ func (v *viewInfo) parse() *parse.Select {
 		return nil
 	}
 	v.list = list
-	for f := s.From; f != nil; f = f.Sub.From {
-		if f.Sub == nil {
-			if f.Schema == "" {
-				f.Schema = "main"
-			}
-			break
+	s.EachSelect(func(s *parse.Select) {
+		if f := s.From; f != nil && f.Sub == nil && f.Schema == "" {
+			f.Schema = "main"
 		}
-	}
+	})
 	return s
 }
 

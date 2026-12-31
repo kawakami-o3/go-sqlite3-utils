@@ -154,6 +154,8 @@ func parseConstant(row []*Expr, noIs bool) bool {
 			return true
 		}
 		switch e.Op {
+		case OpSelect, OpExists:
+			return false
 		case OpID:
 			return constantOrFunction(e)
 		case OpIs, OpIsNot:

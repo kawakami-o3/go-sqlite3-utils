@@ -482,14 +482,13 @@ func (p *parser) createViewStmt() (Stmt, error) {
 // FixSelect is sqlite3FixSelect for the view h with the SELECT sel: it may
 // read the main database only.
 func (h *ObjectHead) FixSelect(sel *Select) error {
-	from := sel.From
-	for from != nil && from.Sub != nil {
-		from = from.Sub.From
-	}
-	if from != nil && from.Schema != "" && !EqualName(from.Schema, "main") {
-		return fmt.Errorf("view %s cannot reference objects in database %s", h.NameToken, from.Schema)
-	}
-	return nil
+	var err error
+	sel.EachSelect(func(s *Select) {
+		if f := s.From; err == nil && f != nil && f.Schema != "" && !EqualName(f.Schema, "main") {
+			err = fmt.Errorf("view %s cannot reference objects in database %s", h.NameToken, f.Schema)
+		}
+	})
+	return err
 }
 
 // variables is what sqlite3ExprAssignVarNumber keeps of the bound parameters
@@ -802,6 +801,8 @@ func (r *selfResolver) walk(x *Expr) (stop, sure bool) {
 	switch x.Op {
 	case OpID:
 		return r.name(x), true
+	case OpSelect, OpExists:
+		r.err = fmt.Errorf("subqueries prohibited in %s", r.in)
 	case OpIsNull, OpNotNull:
 		// An error in the operand does not end the walk.
 		_, sure := r.walk(x.Left)
