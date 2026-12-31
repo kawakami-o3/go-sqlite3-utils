@@ -238,7 +238,8 @@ func (r *resolver) walk(e *parse.Expr) error {
 // lookup is lookupName for one table.
 func (r *resolver) lookup(e *parse.Expr) error {
 	c := r.c
-	schemaOK := e.Schema == "" || parse.EqualName(e.Schema, "main")
+	// A subquery in FROM (a table without a name) is in no schema.
+	schemaOK := e.Schema == "" || parse.EqualName(e.Schema, "main") && c.tab != nil && c.tab.Name != ""
 	if c.tab != nil && !r.noTable && schemaOK && (e.Table == "" || parse.EqualName(e.Table, c.tabName)) {
 		for i, col := range c.tab.Columns {
 			if parse.EqualName(col.Name, e.Column) {

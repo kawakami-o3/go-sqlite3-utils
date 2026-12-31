@@ -240,7 +240,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 
 	// What this package does not support yet, past the errors sqlite3
 	// reports first.
-	if ins.Select != nil && readsTable(ins.Select, t) {
+	if ins.Select != nil && c.tab != nil && parse.EqualName(c.tab.Name, t.Name) {
 		return nil, fmt.Errorf("unsupported: INSERT ... SELECT reading the table it inserts into")
 	}
 	if unionAll {
@@ -467,12 +467,6 @@ func tableAffinity(t *schema.Table) string {
 		b[i] = affinityChar[col.Affinity]
 	}
 	return strings.TrimRight(string(b), "A")
-}
-
-// readsTable reports whether the SELECT reads table t.
-func readsTable(s *parse.Select, t *schema.Table) bool {
-	return s.From != nil && parse.EqualName(s.From.Name, t.Name) &&
-		(s.From.Schema == "" || parse.EqualName(s.From.Schema, "main"))
 }
 
 // xferCandidate reports whether sqlite3's xferOptimization may copy the

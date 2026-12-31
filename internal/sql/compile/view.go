@@ -3,7 +3,6 @@ package compile
 import (
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -20,7 +19,7 @@ func errViewTriggers(verb string) error {
 // table returned has the view's columns, to look for that error.
 func writeView(t *schema.Table, sch *schema.Schema, verb string, changes []string) (*schema.Table, error) {
 	// sqlite3ViewGetColumnNames comes before sqlite3IsReadOnly.
-	v, err := newViewInfo(t, sch, nil)
+	v, err := newViewInfo(t, sch, map[*schema.Table]*viewInfo{})
 	if err != nil {
 		return nil, err
 	}
@@ -57,9 +56,15 @@ type viewInfo struct {
 // of resolving its SELECT, as sqlite3ResultSetOfSelect does. The result is
 // nil when the columns are not known: the SELECT is of a form this package
 // cannot resolve (sqlite3 may report an error in it), or sqlite3 gives a
-// column a random name. seen holds the views being resolved, to stop at a
-// view that reads itself.
-func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*viewInfo, error) {
+// column a random name. views holds the views resolved so far, with nil for
+// those being resolved.
+func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*viewInfo) (*viewInfo, error) {
+	if v, ok := views[t]; v != nil {
+		return v, nil
+	} else if ok {
+		return nil, fmt.Errorf("view %s is circularly defined", t.Name)
+	}
+	views[t] = nil
 	v := &viewInfo{sql: t.ViewSQL}
 	s := v.parse()
 	if s == nil {
@@ -68,10 +73,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*vi
 	if f := s.From; f != nil && parse.EqualName(f.Schema, "main") {
 		// selectExpander resolves a view in FROM first.
 		if ft, ok := sch.Table(f.Name); ok && ft.IsView {
-			if ft == t || slices.Contains(seen, ft) {
-				return nil, nil
-			}
-			from, err := newViewInfo(ft, sch, append(seen, t))
+			from, err := newViewInfo(ft, sch, views)
 			if from == nil || err != nil {
 				return nil, err
 			}
@@ -79,6 +81,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*vi
 		}
 	}
 	c := v.compiler(s)
+	c.views = views
 	q, err := c.resolveSelect(s, sch)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "unsupported:") {
@@ -105,17 +108,24 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, seen []*schema.Table) (*vi
 	if names == nil {
 		return nil, nil
 	}
-	v.tab = &schema.Table{Name: t.Name, RowidAlias: -1, IsView: true}
-	for _, n := range names {
-		v.tab.Columns = append(v.tab.Columns, schema.Column{Name: n})
-	}
+	v.tab = viewTable(t.Name, names)
+	views[t] = v
 	return v, nil
 }
 
-// errColumns is the error of reading a view whose column list does not
-// match its SELECT.
-func (v *viewInfo) errColumns() error {
-	return fmt.Errorf("expected %d columns for '%s' but got %d", len(v.tab.Columns), v.tab.Name, v.nSel)
+// viewTable is a view or subquery as a table with the columns names.
+func viewTable(name string, names []string) *schema.Table {
+	t := &schema.Table{Name: name, RowidAlias: -1, IsView: true}
+	for _, n := range names {
+		t.Columns = append(t.Columns, schema.Column{Name: n})
+	}
+	return t
+}
+
+// errViewColumns is the error of reading view t, whose column list does not
+// match its SELECT of n columns.
+func errViewColumns(t *schema.Table, n int) error {
+	return fmt.Errorf("expected %d columns for '%s' but got %d", len(t.Columns), t.Name, n)
 }
 
 // parse returns a new copy of the view's SELECT, or nil if this package
@@ -126,8 +136,13 @@ func (v *viewInfo) parse() *parse.Select {
 		return nil
 	}
 	v.list = list
-	if s.From != nil && s.From.Schema == "" {
-		s.From.Schema = "main"
+	for f := s.From; f != nil; f = f.Sub.From {
+		if f.Sub == nil {
+			if f.Schema == "" {
+				f.Schema = "main"
+			}
+			break
+		}
 	}
 	return s
 }
@@ -173,6 +188,9 @@ func (c *compiler) viewColumnNames(cols []parse.ResultColumn) []string {
 			rc.Expr = skipCollateAndLikely(rc.Expr)
 		}
 		name := c.columnName(rc)
+		if rc.Alias == "" && rc.Expr.Op == parse.OpID {
+			name = rc.Expr.Column // the names are not resolved yet
+		}
 		if parse.EqualName(name, "true") || parse.EqualName(name, "false") {
 			name = fmt.Sprintf("column%d", i+1)
 		}
@@ -212,7 +230,7 @@ func (c *compiler) materializeView(t *schema.Table, where *parse.Expr, sch *sche
 		return refusal
 	}
 	stored, _ := sch.Table(t.Name)
-	v, err := newViewInfo(stored, sch, nil)
+	v, err := newViewInfo(stored, sch, map[*schema.Table]*viewInfo{})
 	if err != nil {
 		return err
 	}
@@ -235,7 +253,7 @@ func (c *compiler) materializeView(t *schema.Table, where *parse.Expr, sch *sche
 		for ; v != nil; v = v.from {
 			s := v.parse()
 			if len(v.tab.Columns) != v.nSel && err == nil {
-				err = v.errColumns()
+				err = errViewColumns(v.tab, v.nSel)
 			}
 			unknownCollations(reflect.ValueOf(s), names)
 			if err == nil && len(names) > 0 {

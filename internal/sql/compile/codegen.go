@@ -79,6 +79,11 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 	for {
 		switch e.Op {
 		case parse.OpCollate, parse.OpUPlus:
+			if e.Flags&parse.FlagSoftCollate != 0 {
+				c.code(e.Left, target)
+				c.emit(vdbe.Op{Opcode: vdbe.OpClrSubtype, P1: target})
+				return target
+			}
 			e = e.Left
 			continue
 		}

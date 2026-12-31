@@ -271,9 +271,10 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// row until it moves.
 		orig := vm.cursors[op.P2]
 		vm.setCursor(op.P1, &cursor{index: &index{indexData: orig.index.indexData}, nullRow: true})
-	case OpNoop, OpExpire:
+	case OpNoop, OpExpire, OpClrSubtype:
 		// Expire: the schema cookie has changed, so the other statements
-		// are compiled again when they next start.
+		// are compiled again when they next start. ClrSubtype: no value has a
+		// subtype.
 	default:
 		return false, nil
 	}

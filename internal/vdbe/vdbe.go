@@ -97,6 +97,7 @@ const (
 	OpSorterNext
 	OpSorterCompare
 	OpSeekEnd
+	OpClrSubtype
 	OpExpire
 	OpOpenPseudo
 	OpIdxInsert
@@ -227,6 +228,7 @@ var opNames = [...]string{
 	OpSorterNext:    "SorterNext",
 	OpSorterCompare: "SorterCompare",
 	OpSeekEnd:       "SeekEnd",
+	OpClrSubtype:    "ClrSubtype",
 	OpExpire:        "Expire",
 	OpOpenPseudo:    "OpenPseudo",
 	OpIdxInsert:     "IdxInsert",

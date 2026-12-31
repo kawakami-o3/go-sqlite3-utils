@@ -218,6 +218,10 @@ const (
 	stkOffset   = 12
 	// The entries of INSERT below its SELECT.
 	stkInsertSelect = 5
+	// A whole SELECT and the bottom entry; clauses left out count.
+	stkSelect = 10
+	// The entries of a SELECT up to the "(" after FROM.
+	stkFromParen = 6
 )
 
 func (p *parser) parse() (Stmt, error) {
@@ -299,45 +303,9 @@ func (p *parser) selectStmt() (Stmt, error) {
 		}
 	}
 	if p.acceptKeyword("FROM") {
-		t := p.peek()
-		if t.Is("(") {
-			return nil, fmt.Errorf("unsupported: subqueries")
-		}
-		if !p.isNm(p.pos) {
-			return nil, p.syntaxError()
-		}
-		p.pos++
-		ref := &TableRef{Name: t.Text}
-		if p.acceptPunct(".") {
-			n := p.peek()
-			if !p.isNm(p.pos) {
-				return nil, p.syntaxError()
-			}
-			p.pos++
-			ref.Schema, ref.Name = ref.Name, n.Text
-		}
-		if p.peek().Is("(") {
-			return nil, fmt.Errorf("unsupported: table-valued functions")
-		}
-		if p.acceptKeyword("AS") {
-			n := p.peek()
-			if !p.isNm(p.pos) {
-				return nil, p.syntaxError()
-			}
-			p.pos++
-			ref.Alias = n.Text
-		} else if n := p.peek(); p.isIds(p.pos) {
-			p.pos++
-			ref.Alias = n.Text
-		}
-		if t := p.peek(); t.Is(",") || t.Keyword("JOIN") || p.class(p.pos) == kwJoin {
-			return nil, fmt.Errorf("unsupported: joins")
-		}
-		if t := p.peek(); t.Keyword("INDEXED") || t.Keyword("NOT") {
-			return nil, fmt.Errorf("unsupported: INDEXED BY")
-		}
-		if p.peek().Keyword("ON") || p.peek().Keyword("USING") {
-			return nil, fmt.Errorf("unsupported: joins")
+		ref, err := p.fromItem(stkFromParen)
+		if err != nil {
+			return nil, err
 		}
 		sel.From = ref
 	}
@@ -450,7 +418,89 @@ func (p *parser) selectStmt() (Stmt, error) {
 			return nil, fmt.Errorf("unsupported: %s", kw)
 		}
 	}
+	if err := p.need(stkSelect); err != nil {
+		return nil, err
+	}
 	return sel, nil
+}
+
+// fromItem parses what follows FROM: a table, or a SELECT or another fromItem
+// in parentheses. stk counts the stack entries up to and with a "(" here.
+func (p *parser) fromItem(stk int) (*TableRef, error) {
+	ref := &TableRef{}
+	t := p.peek()
+	if p.acceptPunct("(") {
+		if err := p.need(stk + 1); err != nil {
+			return nil, err
+		}
+		var err error
+		switch t := p.peek(); {
+		case t.Keyword("SELECT"):
+			var s Stmt
+			p.stk += stk
+			s, err = p.selectStmt()
+			p.stk -= stk
+			if err == nil {
+				ref.Sub = s.(*Select)
+			}
+		case t.Keyword("VALUES") || t.Keyword("WITH"):
+			err = fmt.Errorf("unsupported: %s in FROM", UpperName(t.Text))
+		default:
+			// stl_prefix LP
+			ref, err = p.fromItem(stk + 2)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !p.acceptPunct(")") {
+			return nil, p.syntaxError()
+		}
+	} else {
+		if !p.isNm(p.pos) {
+			return nil, p.syntaxError()
+		}
+		// The bottom entry, and nm dbnm as on_using in place of the "(".
+		if err := p.need(stk + 4); err != nil {
+			return nil, err
+		}
+		p.pos++
+		ref.Name = t.Text
+		if p.acceptPunct(".") {
+			n := p.peek()
+			if !p.isNm(p.pos) {
+				return nil, p.syntaxError()
+			}
+			p.pos++
+			ref.Schema, ref.Name = ref.Name, n.Text
+		}
+		if p.peek().Is("(") {
+			return nil, fmt.Errorf("unsupported: table-valued functions")
+		}
+	}
+	if p.acceptKeyword("AS") {
+		n := p.peek()
+		if !p.isNm(p.pos) {
+			return nil, p.syntaxError()
+		}
+		p.pos++
+		ref.Alias = n.Text
+	} else if n := p.peek(); p.isIds(p.pos) {
+		p.pos++
+		ref.Alias = n.Text
+	}
+	if t := p.peek(); t.Is(",") || t.Keyword("JOIN") || p.class(p.pos) == kwJoin {
+		return nil, fmt.Errorf("unsupported: joins")
+	}
+	if n := p.peek(); n.Keyword("INDEXED") || n.Keyword("NOT") {
+		if t.Is("(") {
+			return nil, p.syntaxError()
+		}
+		return nil, fmt.Errorf("unsupported: INDEXED BY")
+	}
+	if p.peek().Keyword("ON") || p.peek().Keyword("USING") {
+		return nil, fmt.Errorf("unsupported: joins")
+	}
+	return ref, nil
 }
 
 var ownAction = map[string]bool{

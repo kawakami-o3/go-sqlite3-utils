@@ -391,8 +391,15 @@ func load(p *pager.Pager, s *Schema) (*Schema, error) {
 				}
 			} else if !exists {
 				// sqlite3FixSelect.
-				if view != nil && view.From != nil && view.From.Schema != "" && !parse.EqualName(view.From.Schema, "main") {
-					fail("view " + head.NameToken + " cannot reference objects in database " + view.From.Schema)
+				var from *parse.TableRef
+				if view != nil {
+					from = view.From
+				}
+				for from != nil && from.Sub != nil {
+					from = from.Sub.From
+				}
+				if from != nil && from.Schema != "" && !parse.EqualName(from.Schema, "main") {
+					fail("view " + head.NameToken + " cannot reference objects in database " + from.Schema)
 					continue
 				}
 				if root != 0 {
