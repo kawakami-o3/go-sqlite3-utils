@@ -70,7 +70,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 	if s == nil {
 		return nil, nil
 	}
-	if f := s.From; f != nil && parse.EqualName(f.Schema, "main") {
+	if f := s.From; s.Prior == nil && f != nil && parse.EqualName(f.Schema, "main") {
 		// selectExpander resolves a view in FROM first.
 		if ft, ok := sch.Table(f.Name); ok && ft.IsView {
 			from, err := newViewInfo(ft, sch, views)
@@ -89,7 +89,8 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 		}
 		return nil, err
 	}
-	cols := q.cols
+	c.enter(q.first())
+	cols := q.first().cols
 	// sqlite3SubqueryColumnTypes looks up the collation of each column.
 	for _, rc := range cols {
 		c.collSeq(rc.Expr)
@@ -109,7 +110,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 		return nil, nil
 	}
 	v.tab = viewTable(t.Name, names)
-	c.setColumnTypes(v.tab, q.cols)
+	c.setColumnTypes(v.tab, q.first().cols)
 	views[t] = v
 	return v, nil
 }
@@ -189,7 +190,7 @@ func (c *compiler) viewColumnNames(cols []parse.ResultColumn) []string {
 		if rc.Alias == "" && rc.Expr.Op == parse.OpID {
 			name = rc.Expr.Column // the names are not resolved yet
 		}
-		if parse.EqualName(name, "true") || parse.EqualName(name, "false") {
+		if name == "" && rc.Alias == "" || parse.EqualName(name, "true") || parse.EqualName(name, "false") {
 			name = fmt.Sprintf("column%d", i+1)
 		}
 		for cnt := 1; taken[parse.FoldName(name)]; cnt++ {

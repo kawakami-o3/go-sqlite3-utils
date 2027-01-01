@@ -39,6 +39,9 @@ func (c *compiler) setColumnTypes(tab *schema.Table, cols []parse.ResultColumn) 
 // subqueries of q and of the queries in it, the innermost first. Those of a
 // view are known before.
 func (c *compiler) addTypes(q *query) {
+	if q.prior != nil {
+		defer c.addTypes(q.prior)
+	}
 	q.sel.EachExpr(func(e *parse.Expr) {
 		e.EachSubquery(func(e *parse.Expr) { c.addTypes(e.Query.(*query)) })
 	})
@@ -47,7 +50,7 @@ func (c *compiler) addTypes(q *query) {
 	}
 	c.addTypes(q.sub)
 	if q.tab.Name == "" {
-		c.setColumnTypes(q.tab, q.sub.cols)
+		c.setColumnTypes(q.tab, q.sub.first().cols)
 	}
 }
 

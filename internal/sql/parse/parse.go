@@ -1,6 +1,7 @@
 package parse
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,8 +14,15 @@ type Stmt interface{ stmt() }
 type Explain struct{ Stmt Stmt }
 
 // Select is `SELECT result-columns [FROM table] [WHERE expr] [GROUP BY
-// terms] [HAVING expr] [ORDER BY terms] [LIMIT ...]`.
+// terms] [HAVING expr] [ORDER BY terms] [LIMIT ...]`, or a row of VALUES. A
+// compound SELECT is its last one, with the ORDER BY and LIMIT of all of it.
 type Select struct {
+	// Prior is the SELECT to the left of the operator Op ("UNION ALL"), which
+	// may be a compound too, or nil.
+	Prior *Select
+	Op    string
+	// Values is set for VALUES (SF_Values).
+	Values bool
 	// Distinct is SELECT DISTINCT (SF_Distinct), All SELECT ALL (SF_All).
 	Distinct, All bool
 	Columns       []ResultColumn
@@ -71,6 +79,9 @@ func (s *Select) EachSelect(f func(s *Select)) {
 	if s.From != nil && s.From.Sub != nil {
 		s.From.Sub.EachSelect(f)
 	}
+	if s.Prior != nil {
+		s.Prior.EachSelect(f)
+	}
 }
 
 // height is sqlite3SelectExprHeight.
@@ -85,6 +96,9 @@ func (s *Select) height() int {
 		}
 	}
 	s.EachExpr(func(e *Expr) { h = max(h, e.Height) })
+	if s.Prior != nil {
+		h = max(h, s.Prior.height())
+	}
 	return h
 }
 
@@ -110,6 +124,9 @@ func (s *Select) CopyQuery() Query {
 	c.OrderBy = slices.Clone(s.OrderBy)
 	for i := range c.OrderBy {
 		c.OrderBy[i].Expr = c.OrderBy[i].Expr.Copy()
+	}
+	if s.Prior != nil {
+		c.Prior = s.Prior.CopyQuery().(*Select)
 	}
 	return &c
 }
@@ -351,7 +368,7 @@ func (p *parser) parseOne() (Stmt, error) {
 
 func (p *parser) statement() (Stmt, error) {
 	switch t := p.peek(); {
-	case t.Keyword("SELECT"):
+	case t.Keyword("SELECT") || t.Keyword("VALUES"):
 		return p.selectStmt()
 	case t.Keyword("CREATE"):
 		if n := p.toks[p.pos+1]; n.Keyword("INDEX") || n.Keyword("UNIQUE") {
@@ -379,8 +396,74 @@ func (p *parser) statement() (Stmt, error) {
 	}
 }
 
+// maxCompound is SQLITE_MAX_COMPOUND_SELECT.
+const maxCompound = 500
+
+// compoundOp is the operator of a compound SELECT at the next token, or "".
+func (p *parser) compoundOp() string {
+	for _, kw := range []string{"UNION", "INTERSECT", "EXCEPT"} {
+		if p.peek().Keyword(kw) {
+			if kw == "UNION" && p.toks[p.pos+1].Keyword("ALL") {
+				return "UNION ALL"
+			}
+			return kw
+		}
+	}
+	return ""
+}
+
+// selectStmt parses a SELECT or VALUES, simple or compound.
 func (p *parser) selectStmt() (Stmt, error) {
-	p.pos++ // SELECT
+	sel, err := p.oneSelect()
+	if err != nil {
+		return nil, err
+	}
+	return p.compound(sel)
+}
+
+// compound parses the rest of a compound SELECT after its first one, sel.
+func (p *parser) compound(sel *Select) (Stmt, error) {
+	for op := p.compoundOp(); op != ""; op = p.compoundOp() {
+		p.pos++
+		if op == "UNION ALL" {
+			p.pos++
+		}
+		p.stk += 2 // selectnowith multiselect_op
+		right, err := p.oneSelect()
+		p.stk -= 2
+		if err != nil {
+			return nil, err
+		}
+		right.Prior, right.Op = sel, op
+		sel = right
+	}
+	// parserDoubleLinkSelect, which counts up to the misplaced clause.
+	n := 1
+	for s := sel; s.Prior != nil; s = s.Prior {
+		n++
+		clause := "LIMIT"
+		if s.Prior.OrderBy != nil {
+			clause = "ORDER BY"
+		} else if s.Prior.Limit == nil {
+			continue
+		}
+		p.fail(fmt.Errorf("%s clause should come after %s not before", clause, s.Op))
+		break
+	}
+	if n > maxCompound && !sel.Values {
+		p.failOver(errors.New("too many terms in compound SELECT"))
+	}
+	return sel, nil
+}
+
+// oneSelect parses a SELECT, or a VALUES with one row, that is not compound.
+func (p *parser) oneSelect() (*Select, error) {
+	if p.acceptKeyword("VALUES") {
+		return p.valuesRow()
+	}
+	if !p.acceptKeyword("SELECT") {
+		return nil, p.syntaxError()
+	}
 	sel := &Select{}
 	if p.acceptKeyword("DISTINCT") {
 		sel.Distinct = true
@@ -507,14 +590,37 @@ func (p *parser) selectStmt() (Stmt, error) {
 		}
 		sel.Limit = p.node(lim, true)
 	}
-	t := p.peek()
-	for _, kw := range []string{"UNION", "INTERSECT", "EXCEPT"} {
-		if t.Keyword(kw) {
-			return nil, fmt.Errorf("unsupported: %s", kw)
-		}
-	}
 	if err := p.need(stkSelect); err != nil {
 		return nil, err
+	}
+	return p.number(sel), nil
+}
+
+// valuesRow parses LP nexprlist RP, the row of a VALUES.
+func (p *parser) valuesRow() (*Select, error) {
+	if !p.acceptPunct("(") {
+		return nil, p.syntaxError()
+	}
+	sel := &Select{Values: true}
+	for {
+		stk := 3 // VALUES LP and the bottom entry
+		if len(sel.Columns) > 0 {
+			stk = 5 // nexprlist COMMA
+		}
+		e, err := p.sub(stk, func() (*Expr, error) { return p.expr(precOr) })
+		if err != nil {
+			return nil, err
+		}
+		sel.Columns = append(sel.Columns, ResultColumn{Expr: e})
+		if p.acceptPunct(")") {
+			break
+		}
+		if !p.acceptPunct(",") {
+			return nil, p.syntaxError()
+		}
+	}
+	if p.peek().Is(",") {
+		return nil, errors.New("unsupported: VALUES with several rows")
 	}
 	return p.number(sel), nil
 }
@@ -530,7 +636,7 @@ func (p *parser) fromItem(stk int) (*TableRef, error) {
 		}
 		var err error
 		switch t := p.peek(); {
-		case t.Keyword("SELECT"):
+		case t.Keyword("SELECT") || t.Keyword("VALUES"):
 			var s Stmt
 			p.stk += stk
 			s, err = p.selectStmt()
@@ -538,7 +644,7 @@ func (p *parser) fromItem(stk int) (*TableRef, error) {
 			if err == nil {
 				ref.Sub = s.(*Select)
 			}
-		case t.Keyword("VALUES") || t.Keyword("WITH"):
+		case t.Keyword("WITH"):
 			err = fmt.Errorf("unsupported: %s in FROM", UpperName(t.Text))
 		default:
 			// stl_prefix LP

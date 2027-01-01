@@ -149,9 +149,9 @@ func eachNode(e *parse.Expr, nested bool, f func(e *parse.Expr) bool) bool {
 // queries in it.
 func (q *query) eachNode(f func(e *parse.Expr) bool) bool {
 	more := true
-	for ; q != nil; q = q.sub {
+	q.eachQuery(0, func(q *query, _ int) {
 		q.eachExpr(func(e *parse.Expr) { more = more && eachNode(e, true, f) })
-	}
+	})
 	return more
 }
 

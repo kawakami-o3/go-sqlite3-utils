@@ -801,7 +801,7 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 				}
 			}
 			if len(list) == 1 {
-				row := &Select{}
+				row := &Select{Values: true}
 				for _, x := range list[0].List {
 					row.Columns = append(row.Columns, ResultColumn{Expr: x})
 				}
@@ -1104,7 +1104,7 @@ func (p *parser) subquery(op Op, pos int) (*Expr, error) {
 
 // parenSelect parses select RP.
 func (p *parser) parenSelect() (*Select, error) {
-	if t := p.peek(); !t.Keyword("SELECT") {
+	if t := p.peek(); t.Keyword("WITH") {
 		return nil, fmt.Errorf("unsupported: %s in an expression", UpperName(t.Text))
 	}
 	s, err := p.selectStmt()

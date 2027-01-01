@@ -90,10 +90,9 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool)
 		c.analyzeAgg(a, x, depth, inArgs)
 	}
 	if q, ok := e.Query.(*query); ok {
-		for ; q != nil; q = q.sub {
-			depth++
+		q.eachQuery(depth+1, func(q *query, depth int) {
 			q.eachExpr(func(e *parse.Expr) { c.analyzeAgg(a, e, depth, inArgs) })
-		}
+		})
 	}
 }
 

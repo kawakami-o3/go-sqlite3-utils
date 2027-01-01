@@ -154,7 +154,7 @@ func (c *compiler) codeHasNull(iTab int, kind inKind, reg int) {
 // (isCandidateForInOpt). It returns inNoop if there is none. aiMap has the
 // column of the index for each column of q.
 func (c *compiler) inCandidate(e *parse.Expr, q *query, loop bool) (kind inKind, ix *schema.Index, aiMap []int) {
-	if c.err != nil || q.correlated || q.isAgg || q.limit != nil || q.where != nil || q.tab == nil || q.sub != nil ||
+	if c.err != nil || q.correlated || q.prior != nil || q.isAgg || q.limit != nil || q.where != nil || q.tab == nil || q.sub != nil ||
 		slices.ContainsFunc(q.cols, func(rc parse.ResultColumn) bool { return rc.Expr.Op != parse.OpColumn }) {
 		return inNoop, nil, nil
 	}

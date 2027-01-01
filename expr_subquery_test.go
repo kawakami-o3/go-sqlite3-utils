@@ -146,7 +146,6 @@ func TestExprSubqueryErrors(t *testing.T) {
 	for want, stmts := range map[string][]string{
 		"EXISTS as a term of WHERE":                           {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
 		"table-valued functions":                              {"SELECT 1 IN t(1)"},
-		"VALUES in an expression":                             {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))", "SELECT 1 NOT IN (VALUES (1))"},
 		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
 		"INSERT ... SELECT reading the table it inserts into": {"INSERT INTO e SELECT (SELECT max(x) FROM e), 1"},
 		"multi-row VALUES coded as a UNION ALL":               {"INSERT INTO e VALUES ((SELECT 1), 2), (3, 4)", "INSERT INTO e VALUES (3, 4), ((SELECT max(x) FROM e), 2)"},
@@ -273,7 +272,7 @@ func compareExprSubqueries(t *testing.T, g flattenGen, setup string) {
 	db := sqlitecli.NewDB(t, setup)
 	var stmts, wrong []string
 	for len(stmts) < 80 {
-		s, _ := g.query(g.Intn(3), true)
+		s, _ := g.subquery(g.Intn(3), true)
 		s = g.putSubqueries(s, 2)
 		// A column that is an EXISTS can end up as a term of WHERE.
 		ops, err := goExplain(db, s)
@@ -336,14 +335,14 @@ func (g flattenGen) putSubqueries(sql string, depth int) string {
 		case 0:
 			return " (SELECT " + g.correlate(lit, sql) + ")"
 		case 1:
-			sub, _ = g.query(g.Intn(2), false)
+			sub, _ = g.subquery(g.Intn(2), false)
 			return g.pick(" ", " NOT ") + "EXISTS (" + g.putSubqueries(g.correlate(sub, sql), depth-1) + ")"
 		case 2:
 			sub = "SELECT max(a) FROM " + g.pick("t", "u", "v1")
 		default:
 			for {
 				var names []string
-				if sub, names = g.query(g.Intn(2), false); len(names) == 1 {
+				if sub, names = g.subquery(g.Intn(2), false); len(names) == 1 {
 					break
 				}
 			}

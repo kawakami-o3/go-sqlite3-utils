@@ -75,6 +75,25 @@ func (p *parser) insertStmt() (Stmt, error) {
 		if err := p.values(ins); err != nil {
 			return nil, err
 		}
+		if p.compoundOp() == "" {
+			break
+		}
+		if len(ins.Values) > 1 {
+			return nil, unsupportedf("VALUES with several rows")
+		}
+		// The first SELECT of a compound one.
+		first := &Select{Values: true, ID: p.nSelect, NumSelects: &p.nSelect}
+		for _, e := range ins.Values[0] {
+			first.Columns = append(first.Columns, ResultColumn{Expr: e})
+		}
+		ins.Values, ins.ValuesCoroutine = nil, false
+		p.stk += stkInsertSelect
+		s, err := p.compound(first)
+		p.stk -= stkInsertSelect
+		if err != nil {
+			return nil, err
+		}
+		ins.Select = s.(*Select)
 	case t.Keyword("SELECT"):
 		// with insert_cmd INTO xfullname idlist_opt stay on the stack
 		// below the select.
@@ -132,7 +151,7 @@ func (p *parser) values(ins *Insert) error {
 			} else if ins.ValuesMixed = !ins.ValuesCoroutine; len(row) != len(ins.Values[n-1]) {
 				// The parser takes the row once it has seen a token that may
 				// follow it.
-				if t := p.peek(); !(t.Is(",") || t.Is(";") || p.pos == len(p.toks)-1 || t.Keyword("ON") || t.Keyword("RETURNING")) {
+				if t := p.peek(); !(t.Is(",") || t.Is(";") || p.pos == len(p.toks)-1 || t.Keyword("ON") || t.Keyword("RETURNING") || p.compoundOp() != "") {
 					return p.syntaxError()
 				}
 				ins.WrongTerms = true

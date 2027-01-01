@@ -3,6 +3,8 @@
 package compile
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -140,6 +142,13 @@ func (c *compiler) finishCoding(initAddr int) error {
 // them and resolveNames has resolved their names.
 type query struct {
 	sel *parse.Select
+	// prior is the query to the left of sel.Op in a compound SELECT, or nil.
+	// arm is SF_Compound: the query is one of a compound SELECT.
+	prior *query
+	arm   bool
+	// iLimit and iOffset are the LIMIT counters that the arms of a compound
+	// SELECT share, once the first one has set them, or 0.
+	iLimit, iOffset int
 	scope
 	sub  *query // the SELECT of a FROM view or subquery, or nil
 	nRow int    // nSelectRow: estimated rows, once coded
@@ -186,6 +195,25 @@ func (q *query) eachExpr(f func(e *parse.Expr)) {
 	}
 }
 
+// eachQuery calls f for q, for the query in its FROM and for those to the left
+// of it in a compound SELECT, in the order of sqlite3WalkSelect. depth is that
+// of q; the one in FROM is a level below.
+func (q *query) eachQuery(depth int, f func(q *query, depth int)) {
+	for ; q != nil; q = q.prior {
+		f(q, depth)
+		q.sub.eachQuery(depth+1, f)
+	}
+}
+
+// first is the first query of the compound SELECT q, whose result columns give
+// it its names.
+func (q *query) first() *query {
+	for q.prior != nil {
+		q = q.prior
+	}
+	return q
+}
+
 // resolveSelect is sqlite3SelectPrep: the names of a SELECT, and of the views
 // and subqueries it reads, are resolved. A FROM table already set in c.tab (a
 // view's, see viewInfo) is used as it is.
@@ -205,10 +233,27 @@ func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, e
 // enter makes q the SELECT that is resolved or coded.
 func (c *compiler) enter(q *query) { c.scope = q.scope }
 
-// expand is selectExpander: it finds the FROM table, after expanding a view's
+// expand is expandOne for s and the SELECTs to the left of it.
+func (c *compiler) expand(s *parse.Select) (*query, error) {
+	last, err := c.expandOne(s)
+	if err != nil || s.Prior == nil {
+		return last, err
+	}
+	last.arm = true
+	for q := last; q.sel.Prior != nil; q = q.prior {
+		c.scope = scope{inView: last.inView}
+		if q.prior, err = c.expandOne(q.sel.Prior); err != nil {
+			return nil, err
+		}
+		q.prior.arm = true
+	}
+	return last, nil
+}
+
+// expandOne is selectExpander: it finds the FROM table, after expanding a view's
 // SELECT or a subquery, and replaces * in the result by the columns. Then it
 // expands the subqueries in the expressions.
-func (c *compiler) expand(s *parse.Select) (*query, error) {
+func (c *compiler) expandOne(s *parse.Select) (*query, error) {
 	q := &query{sel: s, scope: c.scope, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
 	q.colsRead = map[int]bool{}
 	if q.id = s.ID; q.inView || s.NumSelects == nil {
@@ -271,7 +316,8 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
 		if err := expandSub(f.Sub, q.inView); err != nil {
 			return err
 		}
-		names := c.viewColumnNames(q.sub.cols)
+		c.enter(q.sub.first())
+		names := c.viewColumnNames(q.sub.first().cols)
 		if names == nil {
 			return fmt.Errorf("unsupported: a subquery with several columns of the same name")
 		}
@@ -319,10 +365,35 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
 	return t.Unsupported
 }
 
-// resolveNames is resolveSelectStep: LIMIT and OFFSET, the FROM subquery, the
+// resolveNames is resolveSelectStep: resolveOne for q and the queries to the
+// left of it.
+func (c *compiler) resolveNames(q *query) error {
+	for p, next := q, (*query)(nil); p != nil; p, next = p.prior, p {
+		if err := c.resolveOne(p); err != nil {
+			return err
+		}
+		if next != nil && len(p.cols) != len(next.cols) {
+			if next.sel.Values {
+				return parse.ErrValuesTerms
+			}
+			return fmt.Errorf("SELECTs to the left and right of %s do not have the same number of result columns", next.sel.Op)
+		}
+	}
+	for p := q; p.prior != nil; p = p.prior {
+		if p.sel.Op != "UNION ALL" {
+			return fmt.Errorf("unsupported: %s", p.sel.Op)
+		}
+	}
+	if q.prior != nil && q.sel.OrderBy != nil {
+		return errors.New("unsupported: ORDER BY of a compound SELECT")
+	}
+	return nil
+}
+
+// resolveOne resolves the names of q alone: LIMIT and OFFSET, the FROM subquery, the
 // result columns, HAVING and WHERE, which may refer to their aliases, then
 // ORDER BY and GROUP BY.
-func (c *compiler) resolveNames(q *query) error {
+func (c *compiler) resolveOne(q *query) error {
 	q.resolved = true
 	c.enter(q)
 	if err := c.resolveLimit(q.limit); err != nil {
@@ -366,7 +437,8 @@ func (c *compiler) resolveNames(q *query) error {
 		}
 	}
 	var err error
-	if len(q.sel.OrderBy) > 0 {
+	// The ORDER BY of a compound SELECT is not that of its last one.
+	if len(q.sel.OrderBy) > 0 && q.prior == nil {
 		if q.terms, err = c.resolveOrderBy(q.sel.OrderBy, q.cols); err != nil {
 			return err
 		}
@@ -388,8 +460,9 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, d *selDest) (
 	}
 	// sqlite3GenerateColumnNames.
 	var names []string
-	for _, rc := range q.cols {
-		names = append(names, c.columnName(rc))
+	c.enter(q.first())
+	for i, rc := range q.first().cols {
+		names = append(names, cmp.Or(c.columnName(rc), fmt.Sprintf("column%d", i+1)))
 	}
 	if err := c.codeQuery(q, d); err != nil {
 		return nil, err
@@ -402,6 +475,9 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, d *selDest) (
 func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if d.kind == destExists {
 		q.terms, q.distinct = nil, false // IgnorableDistinct
+	}
+	if q.prior != nil {
+		return c.codeCompound(q, d)
 	}
 	if err := c.flatten(q); err != nil {
 		return err
@@ -452,12 +528,17 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	}
 	iEnd := c.newLabel()
 	q.nRow = 320
-	if n, ok := fixedLimit(q.limit); ok {
+	limit := q.limit
+	if q.iLimit != 0 {
+		limit = nil // no SF_FixedLimit
+	}
+	if n, ok := fixedLimit(limit); ok {
 		q.nRow = n
 	}
-	if q.limit != nil {
-		o.iLimit, o.iOffset = c.computeLimit(q.limit, iEnd)
+	if limit != nil {
+		q.iLimit, q.iOffset = c.computeLimit(limit, iEnd)
 	}
+	o.iLimit, o.iOffset = q.iLimit, q.iOffset
 	if o.sort != nil && o.iLimit == 0 {
 		c.ops[o.sort.addrIndex].Opcode = vdbe.OpSorterOpen
 		o.sort.useSorter = true
@@ -488,7 +569,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		}
 		ok = c.aggregate(q, o, nColUsed, distinctGroup)
 	} else {
-		ok = c.plainSelect(q, o, nColUsed, q.limit, dterms)
+		ok = c.plainSelect(q, o, nColUsed, limit, dterms)
 	}
 	if !ok {
 		return c.err
@@ -498,6 +579,45 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	}
 	c.resolveLabel(iEnd)
 	return c.err
+}
+
+// codeCompound is multiSelect for UNION ALL: the rows of the queries to the
+// left of q, then those of q.
+func (c *compiler) codeCompound(q *query, to *selDest) error {
+	// sqlite3 works on a copy of the destination, and hands back all but where
+	// a query that sorts its rows has left the value of a scalar subquery
+	// (iSDParm): the value is then lost, as it is in sqlite3.
+	dest := *to
+	d := &dest
+	defer func() { to.base, to.bloom = d.base, d.bloom }()
+	prior := q.prior
+	prior.iLimit, prior.iOffset = q.iLimit, q.iOffset
+	prior.limit = q.limit.Copy()
+	if err := c.codeQuery(prior, d); err != nil {
+		return err
+	}
+	q.iLimit, q.iOffset = prior.iLimit, prior.iOffset
+	addr := -1
+	if q.iLimit != 0 {
+		addr = c.emit(vdbe.Op{Opcode: vdbe.OpIfNot, P1: q.iLimit})
+		if q.iOffset != 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpOffsetLimit, P1: q.iLimit, P2: q.iOffset + 1, P3: q.iOffset})
+		}
+	}
+	q.prior = nil
+	err := c.codeQuery(q, d)
+	q.prior = prior
+	if err != nil {
+		return err
+	}
+	q.nRow = logEstAdd(q.nRow, prior.nRow)
+	if n, ok := fixedLimit(q.limit); ok {
+		q.nRow = min(q.nRow, n)
+	}
+	if addr >= 0 {
+		c.jumpHere(addr)
+	}
+	return nil
 }
 
 // beginWhere is the first part of sqlite3WhereBegin: the clause split and
