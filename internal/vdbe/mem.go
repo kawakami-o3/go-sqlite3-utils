@@ -32,6 +32,9 @@ const (
 	AffMask    = 0x47
 	JumpIfNull = 0x10
 	NullEq     = 0x80
+	// Permute (OPFLAG_PERMUTE) makes Compare take the fields of the
+	// Permutation before it.
+	Permute = 0x01
 )
 
 var (

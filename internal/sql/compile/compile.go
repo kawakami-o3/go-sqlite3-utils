@@ -4,7 +4,6 @@ package compile
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -379,13 +378,8 @@ func (c *compiler) resolveNames(q *query) error {
 			return fmt.Errorf("SELECTs to the left and right of %s do not have the same number of result columns", next.sel.Op)
 		}
 	}
-	for p := q; p.prior != nil; p = p.prior {
-		if p.sel.Op != "UNION ALL" {
-			return fmt.Errorf("unsupported: %s", p.sel.Op)
-		}
-	}
 	if q.prior != nil && q.sel.OrderBy != nil {
-		return errors.New("unsupported: ORDER BY of a compound SELECT")
+		return c.resolveCompoundOrderBy(q)
 	}
 	return nil
 }
@@ -579,45 +573,6 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	}
 	c.resolveLabel(iEnd)
 	return c.err
-}
-
-// codeCompound is multiSelect for UNION ALL: the rows of the queries to the
-// left of q, then those of q.
-func (c *compiler) codeCompound(q *query, to *selDest) error {
-	// sqlite3 works on a copy of the destination, and hands back all but where
-	// a query that sorts its rows has left the value of a scalar subquery
-	// (iSDParm): the value is then lost, as it is in sqlite3.
-	dest := *to
-	d := &dest
-	defer func() { to.base, to.bloom = d.base, d.bloom }()
-	prior := q.prior
-	prior.iLimit, prior.iOffset = q.iLimit, q.iOffset
-	prior.limit = q.limit.Copy()
-	if err := c.codeQuery(prior, d); err != nil {
-		return err
-	}
-	q.iLimit, q.iOffset = prior.iLimit, prior.iOffset
-	addr := -1
-	if q.iLimit != 0 {
-		addr = c.emit(vdbe.Op{Opcode: vdbe.OpIfNot, P1: q.iLimit})
-		if q.iOffset != 0 {
-			c.emit(vdbe.Op{Opcode: vdbe.OpOffsetLimit, P1: q.iLimit, P2: q.iOffset + 1, P3: q.iOffset})
-		}
-	}
-	q.prior = nil
-	err := c.codeQuery(q, d)
-	q.prior = prior
-	if err != nil {
-		return err
-	}
-	q.nRow = logEstAdd(q.nRow, prior.nRow)
-	if n, ok := fixedLimit(q.limit); ok {
-		q.nRow = min(q.nRow, n)
-	}
-	if addr >= 0 {
-		c.jumpHere(addr)
-	}
-	return nil
 }
 
 // beginWhere is the first part of sqlite3WhereBegin: the clause split and

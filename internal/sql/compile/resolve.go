@@ -99,6 +99,11 @@ func (s *scope) bindColumn(e *parse.Expr, i int) {
 	if i < 0 {
 		return
 	}
+	s.markRead(i)
+}
+
+// markRead sets the bit of column i in colUsed.
+func (s *scope) markRead(i int) {
 	if s.colsRead == nil {
 		s.colsRead = map[int]bool{}
 	}
@@ -350,11 +355,16 @@ func (c *compiler) resolveSubquery(e *parse.Expr) error {
 	return c.err
 }
 
+// hasTable reports whether e may be a column of the table.
+func (s *scope) hasTable(e *parse.Expr) bool {
+	// A subquery in FROM (a table without a name) is in no schema.
+	return s.tab != nil && (e.Schema == "" || parse.EqualName(e.Schema, "main") && s.tab.Name != "") &&
+		(e.Table == "" || parse.EqualName(e.Table, s.tabName))
+}
+
 // column finds the column of the table that e names, -1 for the rowid.
 func (s *scope) column(e *parse.Expr) (int, bool) {
-	// A subquery in FROM (a table without a name) is in no schema.
-	if s.tab == nil || e.Schema != "" && (!parse.EqualName(e.Schema, "main") || s.tab.Name == "") ||
-		e.Table != "" && !parse.EqualName(e.Table, s.tabName) {
+	if !s.hasTable(e) {
 		return 0, false
 	}
 	for i, col := range s.tab.Columns {
@@ -431,6 +441,11 @@ func (r *resolver) lookup(e *parse.Expr) error {
 				return nil
 			}
 		}
+	}
+	if !r.noTable && c.hasTable(e) && !c.tab.IsView {
+		// The table could have had it as its rowid, and its first column counts
+		// as read. This matters where the error does not (see orderColumn).
+		c.markRead(0)
 	}
 	switch {
 	case e.Schema != "":

@@ -67,22 +67,10 @@ func (c *compiler) resolveOrderGroupBy(items []parse.OrderTerm, cols []parse.Res
 	for i, it := range items {
 		t := &terms[i]
 		t.e = it.Expr
-		if it.Desc {
-			t.flags |= vdbe.OrderDesc
-		}
-		if it.BigNull {
-			t.flags |= vdbe.OrderBigNull
-		}
+		t.flags = orderFlags(it)
 		e2 := skipCollate(t.e)
-		// resolveAsName: an unqualified name matching an AS name.
-		if clause == "ORDER" && e2.Op == parse.OpID && e2.Table == "" && e2.Schema == "" {
-			for j, rc := range cols {
-				if rc.Alias != "" && parse.EqualName(rc.Alias, e2.Column) {
-					t.col = j + 1
-					break
-				}
-			}
-			if t.col > 0 {
+		if clause == "ORDER" {
+			if t.col = asName(e2, cols); t.col > 0 {
 				continue
 			}
 		}
@@ -117,11 +105,33 @@ func (c *compiler) resolveOrderGroupBy(items []parse.OrderTerm, cols []parse.Res
 		// outer COLLATE.
 		dup := cols[t.col-1].Expr.Copy()
 		if t.e.Op == parse.OpCollate {
-			dup = &parse.Expr{Op: parse.OpCollate, Text: t.e.Text, Left: dup, Flags: parse.FlagCollate, Pos: t.e.Pos, End: t.e.End}
+			dup = withCollate(dup, t.e.Text)
 		}
 		t.e = dup
 	}
 	return terms, nil
+}
+
+// orderFlags are the flags of an ORDER BY term.
+func orderFlags(t parse.OrderTerm) (flags uint8) {
+	if t.Desc {
+		flags |= vdbe.OrderDesc
+	}
+	if t.BigNull {
+		flags |= vdbe.OrderBigNull
+	}
+	return flags
+}
+
+// asName is resolveAsName: the one of cols, from 1, whose AS name is the
+// unqualified name e, or 0.
+func asName(e *parse.Expr, cols []parse.ResultColumn) int {
+	if e.Op != parse.OpID || e.Table != "" || e.Schema != "" {
+		return 0
+	}
+	return 1 + slices.IndexFunc(cols, func(rc parse.ResultColumn) bool {
+		return rc.Alias != "" && parse.EqualName(rc.Alias, e.Column)
+	})
 }
 
 func outOfRange(clause string, i, n int) error {

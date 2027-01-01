@@ -151,6 +151,7 @@ const (
 	OpResetSorter
 	OpReopenIdx
 	OpElseEq
+	OpPermutation
 )
 
 var opNames = [...]string{
@@ -288,6 +289,7 @@ var opNames = [...]string{
 	OpResetSorter:   "ResetSorter",
 	OpReopenIdx:     "ReopenIdx",
 	OpElseEq:        "ElseEq",
+	OpPermutation:   "Permutation",
 }
 
 func (o Opcode) String() string {
