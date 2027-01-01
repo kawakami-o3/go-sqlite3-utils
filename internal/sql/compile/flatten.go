@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"cmp"
 	"errors"
 	"slices"
 
@@ -17,9 +18,6 @@ func (c *compiler) flatten(q *query) error {
 		if len(q.tab.Columns) != len(sub.cols) {
 			return errViewColumns(q.tab, len(sub.cols))
 		}
-		if sub.prior != nil {
-			return errors.New("unsupported: a compound SELECT in FROM")
-		}
 		if sub.isAgg {
 			break
 		}
@@ -29,6 +27,9 @@ func (c *compiler) flatten(q *query) error {
 		}
 		if sub.terms != nil && q.complex || !canFlatten(q, sub) {
 			break
+		}
+		if sub.prior != nil {
+			return errors.New("unsupported: a UNION ALL in FROM that is merged with the query around it")
 		}
 		c.flattenSubquery(q, sub)
 		if c.err != nil {
@@ -59,7 +60,45 @@ func canFlatten(q, sub *query) bool {
 		return q.limit == nil && // (13)
 			sub.limit.Right == nil && // (14)
 			!q.arm && // (15)
-			!q.isAgg && q.where == nil && !q.distinct // (9) (19) (21)
+			!q.isAgg && q.where == nil && !q.distinct && // (9) (19) (21)
+			(sub.prior == nil || canFlattenCompound(q, sub))
+	}
+	return sub.prior == nil || canFlattenCompound(q, sub)
+}
+
+// canFlattenCompound is the restrictions on a compound subquery.
+func canFlattenCompound(q, sub *query) bool {
+	if sub.terms != nil || q.isAgg || q.distinct || sub.merged() || // (20) (17d) (17a)
+		slices.ContainsFunc(q.terms, func(t orderTerm) bool { return t.col == 0 }) { // (18)
+		return false
+	}
+	for p := sub; p != nil; p = p.prior {
+		if p.distinct || p.isAgg || p.tab == nil { // (17b) (17c)
+			return false
+		}
+		for i, rc := range p.cols { // (17h)
+			if affinity(rc.Expr) != affinity(sub.cols[i].Expr) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// countOfView reports whether countOfViewOptimization applies: q is a count(*)
+// of a UNION ALL, which becomes the sum of the counts of its queries.
+func countOfView(q *query) bool {
+	if !q.isAgg || len(q.cols) != 1 || q.where != nil || q.having != nil || q.group != nil || q.terms != nil ||
+		q.correlated || q.sub == nil || q.sub.prior == nil || q.sub.merged() {
+		return false
+	}
+	if e := q.cols[0].Expr; e.Op != parse.OpFunction || !e.Has(parse.FlagAgg) || parse.FoldName(e.Text) != "count" || len(e.List) != 0 {
+		return false
+	}
+	for p := q.sub; p != nil; p = p.prior {
+		if p.where != nil || p.limit != nil || p.isAgg || p.distinct {
+			return false
+		}
 	}
 	return true
 }
@@ -67,7 +106,7 @@ func canFlatten(q, sub *query) bool {
 // flattenSubquery is the rest of flattenSubquery: sub, in the FROM of q, becomes
 // part of q.
 func (c *compiler) flattenSubquery(q, sub *query) {
-	c.substQuery(q, q.cur, sub.cols, 0)
+	c.substQuery(q, substitution{q.cur, sub.cols, sub.cols}, 0)
 	if sub.where != nil {
 		if q.where == nil {
 			q.where = sub.where
@@ -88,24 +127,32 @@ func (c *compiler) flattenSubquery(q, sub *query) {
 	q.subCorrelated = sub.subCorrelated
 }
 
+// substitution is SubstContext: the columns of the table of cursor cur are
+// replaced by cols. Their collations are those of lead, the results of the
+// first query of a compound SELECT.
+type substitution struct {
+	cur        int
+	cols, lead []parse.ResultColumn
+}
+
 // substQuery is substSelect, without the subquery in FROM: subst for each
 // expression of q. depth counts the SELECTs entered (nSelDepth).
-func (c *compiler) substQuery(q *query, cur int, cols []parse.ResultColumn, depth int) {
+func (c *compiler) substQuery(q *query, s substitution, depth int) {
 	depth++
 	for i := range q.cols {
-		q.cols[i].Expr = c.subst(q.cols[i].Expr, cur, cols, depth)
+		q.cols[i].Expr = c.subst(q.cols[i].Expr, s, depth)
 	}
 	for _, t := range slices.Concat(q.group, q.terms) {
 		// The terms are shared with the slices of q.
-		*t.e = *c.subst(t.e, cur, cols, depth)
+		*t.e = *c.subst(t.e, s, depth)
 	}
-	q.having = c.subst(q.having, cur, cols, depth)
-	q.where = c.subst(q.where, cur, cols, depth)
+	q.having = c.subst(q.having, s, depth)
+	q.where = c.subst(q.where, s, depth)
 }
 
-// subst is substExpr: e with each column of the table of cursor cur replaced by
-// the expression of cols it stands for, in its subqueries too.
-func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn, depth int) *parse.Expr {
+// subst is substExpr: e with each column that s is for replaced by the
+// expression it stands for, in its subqueries too.
+func (c *compiler) subst(e *parse.Expr, s substitution, depth int) *parse.Expr {
 	if e == nil {
 		return nil
 	}
@@ -116,19 +163,19 @@ func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn, dept
 			// may take it for one of this query.
 			e.AggDepth--
 		}
-		e.Left, e.Right = c.subst(e.Left, cur, cols, depth), c.subst(e.Right, cur, cols, depth)
+		e.Left, e.Right = c.subst(e.Left, s, depth), c.subst(e.Right, s, depth)
 		for i, x := range e.List {
-			e.List[i] = c.subst(x, cur, cols, depth)
+			e.List[i] = c.subst(x, s, depth)
 		}
 		if q, ok := e.Query.(*query); ok {
-			q.eachQuery(depth, func(q *query, depth int) { c.substQuery(q, cur, cols, depth) })
+			q.eachQuery(depth, func(q *query, depth int) { c.substQuery(q, s, depth) })
 		}
 		return e
 	}
-	if e.Fixed != nil || e.Cursor != cur {
+	if e.Fixed != nil || e.Cursor != s.cur {
 		return e
 	}
-	n := cols[e.ColIdx].Expr.Copy()
+	n := s.cols[e.ColIdx].Expr.Copy()
 	if vectorSize(n) > 1 {
 		c.failRow(n)
 		return e
@@ -140,17 +187,10 @@ func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn, dept
 		}
 		n = &parse.Expr{Op: parse.OpInteger, Text: v, Flags: n.Flags, Pos: n.Pos, End: n.End, Height: n.Height}
 	}
-	switch n.Op {
-	case parse.OpColumn:
-		return n
-	case parse.OpCollate:
-	default:
-		// The collation the column had, which is no COLLATE of the query.
-		coll := c.collSeq(n).name
-		if coll == "" {
-			coll = "BINARY"
-		}
-		n = c.newNode(parse.Expr{Op: parse.OpCollate, Text: coll, Left: n, Pos: n.Pos, End: n.End})
+	// The collation the column had, which is no COLLATE of the query.
+	coll := c.collSeq(s.lead[e.ColIdx].Expr).name
+	if !parse.EqualName(c.collSeq(n).name, coll) || n.Op != parse.OpColumn && n.Op != parse.OpCollate {
+		n = c.newNode(parse.Expr{Op: parse.OpCollate, Text: cmp.Or(coll, "BINARY"), Left: n, Pos: n.Pos, End: n.End})
 	}
 	n.Flags &^= parse.FlagCollate
 	return n

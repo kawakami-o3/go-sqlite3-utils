@@ -175,6 +175,8 @@ type query struct {
 	group    []orderTerm // GROUP BY, or nil
 	having   *parse.Expr
 	resolved bool // SF_Resolved
+	// converted is SF_Converted: q is the SELECT * of selectAll.
+	converted bool
 	// isAgg is SF_Aggregate: a GROUP BY, or an aggregate in the result.
 	isAgg bool
 	// needsOrder is SF_OrderByReqd: the result has an aggregate that may
@@ -239,7 +241,14 @@ func (c *compiler) enter(q *query) { c.scope = q.scope }
 
 // expand is expandOne for s and the SELECTs to the left of it.
 func (c *compiler) expand(s *parse.Select) (*query, error) {
+	converted := !c.inView && orderedByCollate(s)
+	if converted {
+		s = selectAll(s)
+	}
 	last, err := c.expandOne(s)
+	if err == nil {
+		last.converted = converted
+	}
 	if err != nil || s.Prior == nil {
 		return last, err
 	}
@@ -406,8 +415,19 @@ func (c *compiler) resolveOne(q *query) error {
 		if c.outer != nil {
 			c.outer.nested++
 		}
+		if q.converted {
+			q.sub.sel.OrderBy = q.sel.OrderBy
+		}
 		if err := c.resolveNames(q.sub); err != nil {
 			return err
+		}
+		if q.converted {
+			// The terms are column numbers now.
+			q.sel.OrderBy = slices.Clone(q.sel.OrderBy)
+			for i, t := range q.sub.terms {
+				q.sel.OrderBy[i].Expr = t.e
+			}
+			q.sub.terms, q.sub.sel.OrderBy = nil, nil
 		}
 		if c.outer != nil {
 			c.outer.nested--
@@ -499,6 +519,9 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	}
 	if q.where != nil && q.where.Op == parse.OpAnd {
 		c.propagateConstants(q.where)
+	}
+	if countOfView(q) {
+		return fmt.Errorf("unsupported: count(*) of a UNION ALL in FROM")
 	}
 	if q.sub != nil && q.co == nil {
 		if err := c.codeSub(q); err != nil {

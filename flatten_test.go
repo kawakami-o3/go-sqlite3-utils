@@ -153,7 +153,7 @@ func TestFlattenRandom(t *testing.T) {
 type flattenGen struct {
 	*rand.Rand
 	in       bool // IN with a subquery
-	compound bool // compound SELECTs, see subquery
+	compound bool // compound SELECTs, see subquery, and the views of compoundSetup
 	arm      bool // no ORDER BY or LIMIT, for a part of a compound SELECT
 }
 
@@ -218,10 +218,14 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 	if depth == 0 && !top && g.Intn(8) == 0 {
 		from, cols = "(SELECT 1 AS a, 'B' AS b)", []string{"a", "b"}
 	} else if depth == 0 {
-		src := [][]string{{"t", "a", "b", "c"}, {"u", "a", "b"}, {"w", "a", "c"}, {"v1", "a", "b"}, {"v2", "p", "q"}, {"v3", "a", "m"}, {"nested", "y"}, {"agg", "c", "n"}}[g.Intn(8)]
+		tables := [][]string{{"t", "a", "b", "c"}, {"u", "a", "b"}, {"w", "a", "c"}, {"v1", "a", "b"}, {"v2", "p", "q"}, {"v3", "a", "m"}, {"nested", "y"}, {"agg", "c", "n"}}
+		if g.compound && g.Intn(4) == 0 {
+			tables = [][]string{{"m1", "a", "b"}, {"m2", "p", "q"}, {"m3", "column1", "column2"}, {"m4", "a", "b"}, {"m5", "a", "q"}}
+		}
+		src := tables[g.Intn(len(tables))]
 		from, cols = src[0], src[1:]
 	} else {
-		from, cols = g.query(depth-1, false)
+		from, cols = g.subquery(depth-1, false)
 		from = "(" + from + ")"
 		if g.Intn(2) == 0 {
 			from += g.pick(" s", " AS s")

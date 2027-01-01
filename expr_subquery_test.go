@@ -282,7 +282,7 @@ func compareExprSubqueries(t *testing.T, g flattenGen, setup string) {
 			if len(wrong) < 8 {
 				wrong = append(wrong, s)
 			}
-		case !strings.HasSuffix(got, "EXISTS as a term of WHERE"):
+		case !strings.HasSuffix(got, "EXISTS as a term of WHERE") && !strings.Contains(got, "UNION ALL in FROM"):
 			stmts = append(stmts, s)
 		}
 	}

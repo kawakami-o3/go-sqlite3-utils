@@ -110,7 +110,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 		return nil, nil
 	}
 	v.tab = viewTable(t.Name, names)
-	c.setColumnTypes(v.tab, q.first().cols)
+	c.setColumnTypes(v.tab, q)
 	views[t] = v
 	return v, nil
 }
