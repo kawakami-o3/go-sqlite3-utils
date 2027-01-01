@@ -163,8 +163,9 @@ type resolver struct {
 	// allowAgg is whether an aggregate function may be called (NC_AllowAgg).
 	allowAgg bool
 	// hasAgg is set when an aggregate belongs to this query (NC_HasAgg), and
-	// orderAgg when it depends on the order of the rows (NC_OrderAgg).
-	hasAgg, orderAgg bool
+	// orderAgg when it depends on the order of the rows (NC_OrderAgg), and
+	// minMaxAgg when it is min() or max() (NC_MinMaxAgg).
+	hasAgg, orderAgg, minMaxAgg bool
 	// laterRow is set for the rows after the first of a co-routine VALUES,
 	// which sqlite3 codes without resolving them: likelihood() is not
 	// checked.

@@ -285,7 +285,7 @@ func (w *whereClause) eqTerm(col int, withIN bool) *term {
 			if e == nil || !t.leftCol {
 				continue
 			}
-			left := skipCollate(e.Left)
+			left := skipCollate(t.left())
 			if !isColumn(left, equiv[k].cur, equiv[k].col) {
 				continue
 			}

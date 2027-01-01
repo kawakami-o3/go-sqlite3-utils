@@ -86,7 +86,9 @@ func (r *resolver) ownAgg(e *parse.Expr) {
 	}
 	owner.hasAgg = true
 	switch parse.FoldName(e.Text) {
-	case "count", "min", "max":
+	case "count":
+	case "min", "max":
+		owner.minMaxAgg = true
 	default:
 		owner.orderAgg = true
 	}

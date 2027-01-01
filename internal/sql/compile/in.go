@@ -77,26 +77,33 @@ func fieldExpr(e *parse.Expr, i int) *parse.Expr {
 // right of the IN e, or puts them in an ephemeral index. loop is for a loop
 // over the values, which are to be unique, and not for a search among them.
 // With nulls, hasNull is a register that is NULL if one of the values is, or
-// 0 if none can be.
-func (c *compiler) findInIndex(e *parse.Expr, loop, nulls bool) (kind inKind, iTab, hasNull int) {
+// 0 if none can be; for row values it says nothing. aiMap has the column of
+// the cursor for each element of the left side.
+func (c *compiler) findInIndex(e *parse.Expr, loop, nulls bool) (kind inKind, iTab, hasNull int, aiMap []int) {
+	for i := range vectorSize(e.Left) {
+		aiMap = append(aiMap, i)
+	}
 	iTab = c.nTab
 	c.nTab++
 	q, _ := e.Query.(*query)
 	if q != nil {
 		nulls = nulls && slices.ContainsFunc(q.cols, func(rc parse.ResultColumn) bool { return canBeNull(rc.Expr) })
-		if kind, ix := c.inCandidate(e, q, loop); kind != inNoop {
+		if kind, ix, m := c.inCandidate(e, q, loop); kind != inNoop {
+			if m != nil {
+				aiMap = m
+			}
 			c.readsDB = true
 			once := c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
 			if kind == inRowid {
 				c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: iTab, P2: int(q.tab.Root), P4: len(q.tab.Columns), Comment: q.tab.Name})
 			} else {
 				c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: iTab, P2: int(ix.Root), P4: c.indexKeyInfo(ix)})
-				if nulls {
+				if nulls && len(aiMap) == 1 {
 					hasNull = c.setHasNull(iTab, kind)
 				}
 			}
 			c.jumpHere(once)
-			return kind, iTab, hasNull
+			return kind, iTab, hasNull, aiMap
 		}
 	} else if !loop {
 		noop := len(e.List) <= 2
@@ -105,7 +112,7 @@ func (c *compiler) findInIndex(e *parse.Expr, loop, nulls bool) (kind inKind, iT
 		}
 		if noop {
 			c.nTab--
-			return inNoop, -1, 0
+			return inNoop, -1, 0, aiMap
 		}
 	}
 	queryLoop := c.queryLoop
@@ -120,7 +127,7 @@ func (c *compiler) findInIndex(e *parse.Expr, loop, nulls bool) (kind inKind, iT
 		c.codeHasNull(iTab, inEph, hasNull)
 	}
 	c.queryLoop = queryLoop
-	return inEph, iTab, hasNull
+	return inEph, iTab, hasNull, aiMap
 }
 
 func (c *compiler) setHasNull(iTab int, kind inKind) int {
@@ -143,40 +150,108 @@ func (c *compiler) codeHasNull(iTab int, kind inKind, reg int) {
 }
 
 // inCandidate finds the table or the index that holds the values of q, the
-// right side of the IN e, already: q is to be SELECT column FROM table
-// (isCandidateForInOpt). It returns inNoop if there is none.
-func (c *compiler) inCandidate(e *parse.Expr, q *query, loop bool) (inKind, *schema.Index) {
-	if c.err != nil || q.correlated || q.isAgg || q.limit != nil || q.where != nil || q.tab == nil || q.sub != nil || len(q.cols) != 1 {
-		return inNoop, nil
+// right side of the IN e, already: q is to be SELECT columns FROM table
+// (isCandidateForInOpt). It returns inNoop if there is none. aiMap has the
+// column of the index for each column of q.
+func (c *compiler) inCandidate(e *parse.Expr, q *query, loop bool) (kind inKind, ix *schema.Index, aiMap []int) {
+	if c.err != nil || q.correlated || q.isAgg || q.limit != nil || q.where != nil || q.tab == nil || q.sub != nil ||
+		slices.ContainsFunc(q.cols, func(rc parse.ResultColumn) bool { return rc.Expr.Op != parse.OpColumn }) {
+		return inNoop, nil, nil
 	}
-	x := q.cols[0].Expr
-	if x.Op != parse.OpColumn {
-		return inNoop, nil
+	n := len(q.cols)
+	if n == 1 && q.cols[0].Expr.ColIdx < 0 {
+		return inRowid, nil, nil
 	}
-	if x.ColIdx < 0 {
-		return inRowid, nil
+	// The index has the values with the affinities of the columns.
+	for i, rc := range q.cols {
+		aff := affinity(rc.Expr)
+		if cmp := compareAffinity(vectorField(e.Left, i), aff); cmp > byte(vdbe.AffText) && aff < byte(vdbe.AffNumeric) {
+			return inNoop, nil, nil
+		}
 	}
-	// The index has the values with the affinity of the column.
-	aff := colAffinity(q.tab.Columns[x.ColIdx].Affinity)
-	if cmp := compareAffinity(e.Left, aff); cmp > byte(vdbe.AffText) && aff < byte(vdbe.AffNumeric) {
-		return inNoop, nil
-	}
-	coll := c.binaryCompareCollSeq(e.Left, x)
 	for _, ix := range q.tab.Indexes {
 		if ix.Opaque {
 			c.unsupported = fmt.Errorf("unsupported: IN with table %s, which has an index on expressions or a partial index", q.tab.Name)
-			return inNoop, nil
+			return inNoop, nil, nil
 		}
-		if len(ix.Cols)+1 >= bms-1 || loop && (len(ix.Cols) > 1 || !ix.Unique) ||
-			ix.Cols[0] != x.ColIdx || coll.name != "" && !parse.EqualName(coll.name, ix.Colls[0]) {
+		// The rowid is the last column.
+		nKey := len(ix.Cols)
+		if nKey+1 < n || nKey+1 >= bms-1 || loop && (nKey > n || nKey+1 > n && !ix.Unique) {
 			continue
 		}
-		if ix.Desc[0] {
-			return inIndexDesc, ix
+		if aiMap := c.indexMap(e, q, ix); aiMap != nil {
+			if ix.Desc[0] {
+				return inIndexDesc, ix, aiMap
+			}
+			return inIndex, ix, aiMap
 		}
-		return inIndex, ix
 	}
-	return inNoop, nil
+	return inNoop, nil, nil
+}
+
+// indexMap finds the columns of q, the right side of the IN e, among as many
+// at the start of ix, compared as e does. It returns nil if they are not those.
+func (c *compiler) indexMap(e *parse.Expr, q *query, ix *schema.Index) []int {
+	n := len(q.cols)
+	aiMap := make([]int, 0, n)
+	for i, rc := range q.cols {
+		coll := c.binaryCompareCollSeq(vectorField(e.Left, i), rc.Expr)
+		at := -1
+		for j := 0; j < n && at < 0; j++ {
+			col, name := -1, "BINARY" // the rowid
+			if j < len(ix.Cols) {
+				col, name = ix.Cols[j], ix.Colls[j]
+			}
+			if col == rc.Expr.ColIdx && (coll.name == "" || parse.EqualName(coll.name, name)) {
+				at = j
+			}
+		}
+		if at < 0 || slices.Contains(aiMap, at) {
+			return nil
+		}
+		aiMap = append(aiMap, at)
+	}
+	return aiMap
+}
+
+// reducedIN is removeUnindexableInClauseTerms: for the IN e of row values, one
+// with only the elements that the terms use, in their order. Another IN is
+// returned as it is.
+func (c *compiler) reducedIN(terms []lterm, e *parse.Expr) *parse.Expr {
+	if vectorSize(e.Left) == 1 {
+		return e
+	}
+	x := *e
+	q := e.Query.CopyQuery().(*query)
+	x.Query = q
+	cols := q.cols
+	q.cols = nil
+	var left []*parse.Expr
+	moved := make([]int, len(cols)+1) // the number of each column now, from 1
+	for _, t := range terms {
+		if t.t.e != e {
+			continue
+		}
+		i := t.t.field - 1
+		if i != len(left) {
+			x.Subrtn = nil
+		}
+		left, q.cols = append(left, e.Left.List[i]), append(q.cols, cols[i])
+		moved[i+1] = len(left)
+	}
+	if x.Left = left[0]; len(left) > 1 {
+		v := *e.Left
+		v.List = left
+		x.Left = &v
+	}
+	for _, terms := range [][]orderTerm{q.terms, q.group} {
+		for i := range terms {
+			terms[i].col = moved[terms[i].col]
+		}
+	}
+	c.numSelects++
+	q.id = c.numSelects
+	return &x
 }
 
 // codeIN is sqlite3ExprCodeIN: it jumps to destIfFalse when the left side of
@@ -186,85 +261,65 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 	if !c.checkIN(e) {
 		return
 	}
-	if e.Query == nil && e.Left.Op == parse.OpSelect && vectorSize(e.Left) > 1 {
-		c.failRow(e.Left) // sqlite3ExprCheckIN
-		return
-	}
-	if vectorSize(e.Left) > 1 {
-		if e.Query != nil {
-			c.findInIndex(e, false, destIfFalse != destIfNull)
+	left := e.Left
+	n := vectorSize(left)
+	if e.Query == nil && n > 1 {
+		if left.Op == parse.OpSelect {
+			c.failRow(left) // sqlite3ExprCheckIN
+			return
 		}
-		// sqlite3 makes a list a subquery (VALUES).
-		c.codeVector(e.Left)
+		// sqlite3 makes the list a subquery (VALUES).
+		c.codeVector(left)
 		for _, x := range e.List {
 			c.codeVector(x)
 		}
-		for _, x := range e.Left.List {
+		for _, x := range left.List {
 			c.collSeq(x)
 		}
-		c.unsupported = errors.New("unsupported: row values in IN")
+		c.unsupported = errors.New("unsupported: a list of row values in IN")
 		return
 	}
-	left := e.Left
 	// VdbeNoopComment "begin IN expr": an OP_Noop in a build with EXPLAIN
 	// comments.
 	c.emit(vdbe.Op{Opcode: vdbe.OpNoop})
 	aff := inAffinity(e)
-	kind, iTab, rRhsHasNull := c.findInIndex(e, false, destIfFalse != destIfNull)
-	coll := func() vdbe.Collation {
+	kind, iTab, rRhsHasNull, aiMap := c.findInIndex(e, false, destIfFalse != destIfNull)
+	coll := func(i int) vdbe.Collation {
+		x := vectorField(left, i)
 		if q, ok := e.Query.(*query); ok {
-			return c.compareCollation(c.binaryCompareCollSeq(left, q.cols[0].Expr))
+			return c.compareCollation(c.binaryCompareCollSeq(x, q.cols[i].Expr))
 		}
-		return c.compareCollation(c.collSeq(left))
+		return c.compareCollation(c.collSeq(x))
 	}
 	// The left operand, without factoring out a constant.
 	saved := c.okConstFactor
 	c.okConstFactor = false
-	rLhs := c.codeTemp(left)
+	rLhs := c.codeVector(left)
 	c.okConstFactor = saved
 
 	if kind == inNoop {
-		coll := coll()
-		labelOk := c.newLabel()
-		regCkNull := 0
-		if destIfNull != destIfFalse {
-			regCkNull = c.newReg()
-			c.emit(vdbe.Op{Opcode: vdbe.OpBitAnd, P1: rLhs, P2: rLhs, P3: regCkNull})
-		}
-		for i, x := range e.List {
-			r2 := c.codeTemp(x)
-			if regCkNull != 0 && canBeNull(x) {
-				c.emit(vdbe.Op{Opcode: vdbe.OpBitAnd, P1: regCkNull, P2: r2, P3: regCkNull})
-			}
-			if i < len(e.List)-1 || destIfNull != destIfFalse {
-				op := vdbe.OpEq
-				if rLhs == r2 {
-					op = vdbe.OpNotNull
-				}
-				c.emit(vdbe.Op{Opcode: op, P1: rLhs, P2: labelOk, P3: r2, P4: coll, P5: uint16(aff[0])})
-			} else {
-				op := vdbe.OpNe
-				if rLhs == r2 {
-					op = vdbe.OpIsNull
-				}
-				c.emit(vdbe.Op{Opcode: op, P1: rLhs, P2: destIfFalse, P3: r2, P4: coll, P5: uint16(aff[0]) | vdbe.JumpIfNull})
-			}
-		}
-		if regCkNull != 0 {
-			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regCkNull, P2: destIfNull})
-			c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfFalse})
-		}
-		c.resolveLabel(labelOk)
+		c.codeINCompare(e, rLhs, coll(0), aff[0], destIfFalse, destIfNull)
 		return
 	}
 
-	if a := aff[0]; kind != inRowid && a >= byte(vdbe.AffText) && a != affinity(left) {
+	if n > 1 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: rLhs, P2: n, P4: aff})
+		if !slices.IsSorted(aiMap) {
+			// In the order of the index.
+			orig := rLhs
+			rLhs = c.nMem + 1
+			c.nMem += n
+			for i, j := range aiMap {
+				c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: orig + i, P2: rLhs + j})
+			}
+		}
+	} else if a := aff[0]; kind != inRowid && a >= byte(vdbe.AffText) && a != affinity(left) {
 		r := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: rLhs, P2: r})
 		rLhs = r
 		c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: rLhs, P2: 1, P4: aff})
 	}
-	// Step 2: a NULL left operand.
+	// Step 2: a NULL in the left operand.
 	if c.err != nil {
 		return
 	}
@@ -273,8 +328,10 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 		destStep6 = c.newLabel()
 		destStep2 = destStep6
 	}
-	if canBeNull(left) {
-		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: rLhs, P2: destStep2})
+	for i, j := range aiMap {
+		if canBeNull(vectorField(left, i)) {
+			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: rLhs + j, P2: destStep2})
+		}
 	}
 	// Step 3: the search.
 	addrTruthOp := 0
@@ -283,22 +340,23 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 		addrTruthOp = c.emit(vdbe.Op{Opcode: vdbe.OpGoto})
 	} else if destIfFalse == destIfNull {
 		if s, ok := e.Subrtn.(*inSub); ok && s.c == c && s.bloom != 0 {
-			c.emit(vdbe.Op{Opcode: vdbe.OpFilter, P1: s.bloom, P2: destIfFalse, P3: rLhs, P4: 1})
+			c.emit(vdbe.Op{Opcode: vdbe.OpFilter, P1: s.bloom, P2: destIfFalse, P3: rLhs, P4: n})
 		}
-		c.emit(vdbe.Op{Opcode: vdbe.OpNotFound, P1: iTab, P2: destIfFalse, P3: rLhs, P4: 1})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNotFound, P1: iTab, P2: destIfFalse, P3: rLhs, P4: n})
 		return
 	} else {
-		addrTruthOp = c.emit(vdbe.Op{Opcode: vdbe.OpFound, P1: iTab, P3: rLhs, P4: 1})
+		addrTruthOp = c.emit(vdbe.Op{Opcode: vdbe.OpFound, P1: iTab, P3: rLhs, P4: n})
 	}
 	// Step 4: not found, and no NULL in the list: false.
-	if rRhsHasNull != 0 {
+	if rRhsHasNull != 0 && n == 1 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpNotNull, P1: rRhsHasNull, P2: destIfFalse})
 	}
 	// Step 5.
 	if destIfFalse == destIfNull {
 		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfFalse})
 	}
-	// Step 6: NULL if the first entry compares as NULL, else false.
+	// Step 6: NULL if an entry compares as NULL, else false. The first entry
+	// is enough for a single value.
 	if destStep6 != 0 {
 		c.resolveLabel(destStep6)
 	}
@@ -306,12 +364,58 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 	if kind == inIndexDesc {
 		first = vdbe.OpLast
 	}
-	c.emit(vdbe.Op{Opcode: first, P1: iTab, P2: destIfFalse})
-	r3 := c.newReg()
-	c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: 0, P3: r3})
-	c.emit(vdbe.Op{Opcode: vdbe.OpNe, P1: rLhs, P2: destIfFalse, P3: r3, P4: coll()})
+	top := c.emit(vdbe.Op{Opcode: first, P1: iTab, P2: destIfFalse})
+	notNull := destIfFalse
+	if n > 1 {
+		notNull = c.newLabel()
+	}
+	for i, j := range aiMap {
+		r3 := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: j, P3: r3})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNe, P1: rLhs + j, P2: notNull, P3: r3, P4: coll(i)})
+	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfNull})
+	if n > 1 {
+		c.resolveLabel(notNull)
+		c.emit(vdbe.Op{Opcode: vdbe.OpNext, P1: iTab, P2: top + 1})
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfFalse})
+	}
 	c.jumpHere(addrTruthOp)
+}
+
+// codeINCompare compares the register rLhs with each value of the list of e
+// (step 1 of sqlite3ExprCodeIN), and jumps as codeIN does.
+func (c *compiler) codeINCompare(e *parse.Expr, rLhs int, coll vdbe.Collation, aff byte, destIfFalse, destIfNull int) {
+	labelOk := c.newLabel()
+	regCkNull := 0
+	if destIfNull != destIfFalse {
+		regCkNull = c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpBitAnd, P1: rLhs, P2: rLhs, P3: regCkNull})
+	}
+	for i, x := range e.List {
+		r2 := c.codeTemp(x)
+		if regCkNull != 0 && canBeNull(x) {
+			c.emit(vdbe.Op{Opcode: vdbe.OpBitAnd, P1: regCkNull, P2: r2, P3: regCkNull})
+		}
+		if i < len(e.List)-1 || destIfNull != destIfFalse {
+			op := vdbe.OpEq
+			if rLhs == r2 {
+				op = vdbe.OpNotNull
+			}
+			c.emit(vdbe.Op{Opcode: op, P1: rLhs, P2: labelOk, P3: r2, P4: coll, P5: uint16(aff)})
+		} else {
+			op := vdbe.OpNe
+			if rLhs == r2 {
+				op = vdbe.OpIsNull
+			}
+			c.emit(vdbe.Op{Opcode: op, P1: rLhs, P2: destIfFalse, P3: r2, P4: coll, P5: uint16(aff) | vdbe.JumpIfNull})
+		}
+	}
+	if regCkNull != 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regCkNull, P2: destIfNull})
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: destIfFalse})
+	}
+	c.resolveLabel(labelOk)
 }
 
 // codeRhsOfIN is sqlite3CodeRhsOfIN: a subroutine, run once, that fills the

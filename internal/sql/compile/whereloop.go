@@ -446,7 +446,7 @@ func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target
 	if lp.ix != nil && iEq < len(lp.ix.Cols) && lp.ix.Desc[iEq] {
 		rev = !rev
 	}
-	kind, iTab, _ := c.findInIndex(e, true, false)
+	kind, iTab, _, aiMap := c.findInIndex(c.reducedIN(lp.terms[iEq:], e), true, false)
 	if kind == inIndexDesc {
 		rev = !rev
 	}
@@ -467,7 +467,10 @@ func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target
 		if kind == inRowid {
 			in.top = c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: iTab, P2: reg})
 		} else {
-			in.top = c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P3: reg})
+			in.top = c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iTab, P2: aiMap[0], P3: reg})
+			if len(aiMap) > 1 {
+				aiMap = aiMap[1:]
+			}
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: reg})
 		if i == iEq {

@@ -167,6 +167,8 @@ type query struct {
 	// needsOrder is SF_OrderByReqd: the result has an aggregate that may
 	// depend on the order of the rows.
 	needsOrder bool
+	// minMaxAgg is SF_MinMaxAgg: the result has a min() or max().
+	minMaxAgg bool
 }
 
 // eachExpr calls f for each expression of the query.
@@ -350,7 +352,7 @@ func (c *compiler) resolveNames(q *query) error {
 		}
 	}
 	q.isAgg = q.sel.GroupBy != nil || res.hasAgg
-	q.needsOrder = res.orderAgg
+	q.needsOrder, q.minMaxAgg = res.orderAgg, res.minMaxAgg
 	if q.having != nil && !q.isAgg {
 		return fmt.Errorf("HAVING clause on a non-aggregate query")
 	}

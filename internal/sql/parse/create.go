@@ -713,7 +713,7 @@ func constantOrFunction(e *Expr) bool {
 		return e.Table == "" && e.Schema == "" && e.Flags&FlagQuoted == 0 &&
 			(EqualName(e.Column, "true") || EqualName(e.Column, "false"))
 	}
-	if e.Query != nil || !constantOrFunction(e.Left) || !constantOrFunction(e.Right) {
+	if e.hasQuery() || !constantOrFunction(e.Left) || !constantOrFunction(e.Right) {
 		return false
 	}
 	for _, x := range e.List {
