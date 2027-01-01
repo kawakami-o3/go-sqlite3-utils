@@ -131,6 +131,21 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		// The table opens on the cursor after those of the subqueries.
 		cur = c.nTab
 	}
+	// useTempTable: a SELECT that reads the table runs to its end first, its
+	// rows kept in the ephemeral table of srcTab.
+	srcTab := -1
+	if ins.Select != nil && c.readsTable(t) {
+		srcTab = cur
+		cur++
+		regRec, regTempRowid := c.newReg(), c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: srcTab, P2: nColumn})
+		addrL := c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
+		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regFromSelect, P2: nColumn, P3: regRec})
+		c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: srcTab, P2: regTempRowid})
+		c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: srcTab, P2: regRec, P3: regTempRowid})
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: addrL})
+		c.jumpHere(addrL)
+	}
 	if ins.Columns == nil && nColumn > 0 {
 		ipkColumn = t.RowidAlias
 		if nColumn != nCol {
@@ -143,9 +158,6 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 
 	// What this package does not support yet, past the errors sqlite3
 	// reports first.
-	if ins.Select != nil && c.readsTable(t) {
-		return nil, fmt.Errorf("unsupported: INSERT ... SELECT reading the table it inserts into")
-	}
 	if t.IsView {
 		c.refuseAfterErrors(errViewTriggers("INSERT into"))
 	} else if err := insertUnsupported(t, ins, colMap, nColumn); err != nil {
@@ -169,8 +181,11 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	}
 	regRec := c.newReg()
 
-	addrCont := 0
-	if yield != 0 {
+	addrInsTop, addrCont := 0, 0
+	if srcTab >= 0 {
+		addrInsTop = c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: srcTab})
+		addrCont = c.addr()
+	} else if yield != 0 {
 		addrCont = c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: yield})
 		if ipkColumn >= 0 {
 			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: regFromSelect + ipkColumn, P2: regRowid})
@@ -193,7 +208,9 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 			c.codeDefault(&t.Columns[i], reg)
 			continue
 		}
-		if yield != 0 {
+		if srcTab >= 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: srcTab, P2: k, P3: reg})
+		} else if yield != 0 {
 			if regFromSelect != regData {
 				c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: regFromSelect + k, P2: reg})
 			}
@@ -211,7 +228,9 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	appendFlag := false
 	if ipkColumn >= 0 {
 		appendRow := false
-		if yield == 0 {
+		if srcTab >= 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: srcTab, P2: ipkColumn, P3: regRowid})
+		} else if yield == 0 {
 			if ipk := list[ipkColumn]; ipk.Op == parse.OpNull {
 				c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: cur, P2: regRowid})
 				appendRow, appendFlag = true, true
@@ -260,7 +279,11 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		p5 |= vdbe.FlagAppend
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: cur, P2: regRec, P3: regRowid, P4: t.Name, P5: p5})
-	if yield != 0 {
+	if srcTab >= 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNext, P1: srcTab, P2: addrCont})
+		c.jumpHere(addrInsTop)
+		c.emit(vdbe.Op{Opcode: vdbe.OpClose, P1: srcTab})
+	} else if yield != 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: addrCont})
 		c.jumpHere(addrCont)
 	}
@@ -367,8 +390,8 @@ func tableAffinity(t *schema.Table) string {
 }
 
 // xferCandidate reports whether sqlite3's xferOptimization may copy the
-// rows of the SELECT directly: SELECT * from one ordinary table with as
-// many columns as the target and no WHERE. The test is wider than
+// rows of the SELECT directly: SELECT * from one ordinary table other than
+// the target, with as many columns, and no WHERE. The test is wider than
 // xferOptimization's, so as never to code an INSERT it would transfer.
 func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
 	if s.Prior != nil || len(s.From) != 1 || s.Where != nil || s.GroupBy != nil || s.Having != nil || s.Distinct || s.OrderBy != nil || s.Limit != nil ||
@@ -376,7 +399,7 @@ func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
 		return false
 	}
 	src, ok := sch.Table(s.From[0].Name)
-	return ok && !src.IsView && src.Unsupported == nil && len(src.Columns) == len(t.Columns)
+	return ok && !src.IsView && src.Unsupported == nil && src.Root != t.Root && len(src.Columns) == len(t.Columns)
 }
 
 // writeTable finds the table a writing statement names

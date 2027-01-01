@@ -68,6 +68,7 @@ func TestFlatten(t *testing.T) {
 		"SELECT count(*) FROM (SELECT a FROM t LIMIT 2)", "SELECT DISTINCT a FROM (SELECT a FROM t LIMIT 2)", "SELECT count(*) FROM (SELECT a FROM t ORDER BY b)", "SELECT group_concat(a) FROM (SELECT a FROM t ORDER BY b)", "SELECT group_concat(a) FROM (SELECT a FROM t ORDER BY b) ORDER BY 1", "SELECT a LIKE 'x' FROM (SELECT a FROM t ORDER BY b)",
 		"SELECT * FROM (SELECT * FROM (SELECT DISTINCT a FROM t))",
 		"INSERT INTO e SELECT * FROM v1", "INSERT INTO e SELECT y, y FROM nested", "INSERT INTO e(y) SELECT a FROM (SELECT a FROM t ORDER BY b)", "INSERT INTO e(x) SELECT count(*) FROM v3",
+		"INSERT INTO t SELECT a + 20, b, 1 FROM v1", "INSERT INTO t SELECT * FROM (SELECT a + 40, b, c FROM (SELECT * FROM t))",
 	}
 	comparePlans(t, flattenSetup, stmts)
 	db := sqlitecli.NewDB(t, flattenSetup)
@@ -77,9 +78,6 @@ func TestFlatten(t *testing.T) {
 		"SELECT * FROM (SELECT a, a, a FROM t)", "SELECT A FROM (SELECT a FROM t)", "SELECT * FROM (SELECT A, a+1, rowid, t.b, c COLLATE nocase FROM t)",
 		`SELECT * FROM (SELECT a AS "true" FROM t)`, `SELECT true FROM (SELECT a AS "true" FROM t)`, "SELECT rowid FROM (SELECT rowid FROM t)", "SELECT \"a:1\" FROM (SELECT a, a FROM t)",
 	})
-	for _, s := range []string{"INSERT INTO t SELECT a + 20, b, 1 FROM v1", "INSERT INTO t SELECT * FROM (SELECT a + 20, b, c FROM (SELECT * FROM t))"} {
-		expectRefused(t, db, s, "reading the table it inserts into")
-	}
 	for s, want := range map[string]string{
 		"SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q)": "WITH",
 	} {

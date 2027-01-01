@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
 )
 
 // TestCoroutine compares SELECTs of views and subqueries that sqlite3 runs as
@@ -69,12 +67,9 @@ func TestCoroutine(t *testing.T) {
 	// With statistics.
 	comparePlans(t, "CREATE TABLE t(a, b, c); CREATE INDEX tc ON t(c); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2); ANALYZE;",
 		[]string{"SELECT * FROM (SELECT DISTINCT a, b FROM t) WHERE b = 1 AND b <= a", "SELECT * FROM (SELECT DISTINCT a, b FROM t ORDER BY b) ORDER BY b"})
-	db := sqlitecli.NewDB(t, flattenSetup)
-	for _, s := range []string{
+	comparePlans(t, flattenSetup, []string{
 		"INSERT INTO w SELECT * FROM (SELECT DISTINCT a || 'z', c FROM w)", "INSERT INTO w SELECT * FROM (SELECT count(*), 1 FROM (SELECT a FROM w LIMIT 1))",
-	} {
-		expectRefused(t, db, s, "reading the table it inserts into")
-	}
+	})
 }
 
 // TestCoroutineErrors compares the errors found while coding a subquery and the
