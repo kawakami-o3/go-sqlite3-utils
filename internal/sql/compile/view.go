@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"cmp"
 	"fmt"
 	"reflect"
 	"strings"
@@ -70,9 +71,9 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 	if s == nil {
 		return nil, nil
 	}
-	if f := s.From; s.Prior == nil && f != nil && parse.EqualName(f.Schema, "main") {
+	if s.Prior == nil && len(s.From) == 1 && parse.EqualName(s.From[0].Schema, "main") {
 		// selectExpander resolves a view in FROM first.
-		if ft, ok := sch.Table(f.Name); ok && ft.IsView {
+		if ft, ok := sch.Table(s.From[0].Name); ok && ft.IsView {
 			from, err := newViewInfo(ft, sch, views)
 			if from == nil || err != nil {
 				return nil, err
@@ -89,7 +90,6 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 		}
 		return nil, err
 	}
-	c.enter(q.first())
 	cols := q.first().cols
 	// sqlite3SubqueryColumnTypes looks up the collation of each column.
 	for _, rc := range cols {
@@ -105,7 +105,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 			cols = append(cols, parse.ResultColumn{Alias: n})
 		}
 	}
-	names := c.viewColumnNames(cols)
+	names := viewColumnNames(cols)
 	if names == nil {
 		return nil, nil
 	}
@@ -139,8 +139,10 @@ func (v *viewInfo) parse() *parse.Select {
 	}
 	v.list = list
 	s.EachSelect(func(s *parse.Select) {
-		if f := s.From; f != nil && f.Sub == nil && f.Schema == "" {
-			f.Schema = "main"
+		for _, f := range s.From {
+			if f.Sub == nil && f.Schema == "" {
+				f.Schema = "main"
+			}
 		}
 	})
 	return s
@@ -151,10 +153,7 @@ func (v *viewInfo) parse() *parse.Select {
 func (v *viewInfo) compiler(s *parse.Select) *compiler {
 	c := &compiler{okConstFactor: true, scope: scope{inView: true}}
 	if v.from != nil {
-		c.tab, c.tabName = v.from.tab, v.from.tab.Name
-		if s.From.Alias != "" {
-			c.tabName = s.From.Alias
-		}
+		c.tab, c.tabName = v.from.tab, cmp.Or(s.From[0].Alias, v.from.tab.Name)
 	}
 	return c
 }
@@ -179,14 +178,14 @@ func skipCollateAndLikely(e *parse.Expr) *parse.Expr {
 // viewColumnNames names the columns of a view as sqlite3ColumnsFromExprList
 // does. It returns nil if sqlite3 would make a name with a random number,
 // as it does after three that are taken.
-func (c *compiler) viewColumnNames(cols []parse.ResultColumn) []string {
+func viewColumnNames(cols []parse.ResultColumn) []string {
 	var names []string
 	taken := map[string]bool{}
 	for i, rc := range cols {
 		if rc.Alias == "" {
 			rc.Expr = skipCollateAndLikely(rc.Expr)
 		}
-		name := c.columnName(rc)
+		name := columnName(rc)
 		if rc.Alias == "" && rc.Expr.Op == parse.OpID {
 			name = rc.Expr.Column // the names are not resolved yet
 		}
@@ -237,7 +236,7 @@ func (c *compiler) materializeView(t *schema.Table, where *parse.Expr, sch *sche
 	// The unknown collations of the SELECT, before coding rewrites it.
 	names := map[string]bool{}
 	unknownCollations(reflect.ValueOf(sel), names)
-	vc := &compiler{okConstFactor: true, sch: sch, scope: scope{tab: t, tabName: t.Name}}
+	vc := &compiler{okConstFactor: true, sch: sch, scope: scope{source: source{tab: t, tabName: t.Name}}}
 	if where != nil {
 		// sqlite3SelectPrep resolves all names before anything is coded.
 		err = (&resolver{c: vc, inWhere: true}).resolve(where.Copy())

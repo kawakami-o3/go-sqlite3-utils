@@ -110,7 +110,7 @@ func (c *compiler) refuseExistsJoin(where *parse.Expr) {
 		c.refuseExistsJoin(where.Left)
 		c.refuseExistsJoin(where.Right)
 	case where.Op == parse.OpExists:
-		if q := where.Query.(*query); q.tab != nil && q.prior == nil && q.sub == nil && !q.isAgg && q.limit == nil {
+		if q := where.Query.(*query); q.tab != nil && q.rest == nil && q.prior == nil && q.sub == nil && !q.isAgg && q.limit == nil {
 			c.unsupported = errors.New("unsupported: EXISTS as a term of WHERE")
 		}
 	}
@@ -129,6 +129,15 @@ func (q *query) CopyQuery() parse.Query {
 	c.terms, c.group = copyTerms(q.terms), copyTerms(q.group)
 	if q.sub != nil {
 		c.sub = q.sub.CopyQuery().(*query)
+	}
+	c.rest = slices.Clone(q.rest)
+	for i, src := range c.rest {
+		n := *src
+		n.colsRead = maps.Clone(src.colsRead)
+		if src.sub != nil {
+			n.sub = src.sub.CopyQuery().(*query)
+		}
+		c.rest[i] = &n
 	}
 	if q.prior != nil {
 		c.prior = q.prior.CopyQuery().(*query)

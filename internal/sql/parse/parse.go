@@ -27,7 +27,7 @@ type Select struct {
 	// Distinct is SELECT DISTINCT (SF_Distinct), All SELECT ALL (SF_All).
 	Distinct, All bool
 	Columns       []ResultColumn
-	From          *TableRef // nil without FROM
+	From          []*TableRef // nil without FROM
 	Where         *Expr
 	GroupBy       []*Expr
 	Having        *Expr
@@ -76,11 +76,17 @@ func (s *Select) EachExpr(f func(e *Expr)) {
 // sqlite3WalkSelect.
 func (s *Select) EachSelect(f func(s *Select)) {
 	f(s)
-	s.EachExpr(func(e *Expr) {
+	each := func(e *Expr) {
 		e.EachSubquery(func(e *Expr) { e.Query.(*Select).EachSelect(f) })
-	})
-	if s.From != nil && s.From.Sub != nil {
-		s.From.Sub.EachSelect(f)
+	}
+	for _, t := range s.From {
+		each(t.On)
+	}
+	s.EachExpr(each)
+	for _, t := range s.From {
+		if t.Sub != nil {
+			t.Sub.EachSelect(f)
+		}
 	}
 	if s.Prior != nil {
 		s.Prior.EachSelect(f)
@@ -112,12 +118,14 @@ func (s *Select) CopyQuery() Query {
 	for i := range c.Columns {
 		c.Columns[i].Expr = c.Columns[i].Expr.Copy()
 	}
-	if s.From != nil {
-		from := *s.From
+	c.From = slices.Clone(s.From)
+	for i, t := range c.From {
+		from := *t
 		if from.Sub != nil {
 			from.Sub = from.Sub.CopyQuery().(*Select)
 		}
-		c.From = &from
+		from.On = from.On.Copy()
+		c.From[i] = &from
 	}
 	c.Where, c.Having, c.Limit = s.Where.Copy(), s.Having.Copy(), s.Limit.Copy()
 	c.GroupBy = slices.Clone(s.GroupBy)
@@ -443,7 +451,7 @@ func (p *parser) compound(sel *Select) (Stmt, error) {
 			return nil, err
 		}
 		if right.Prior != nil {
-			right = p.number(&Select{Columns: []ResultColumn{{Star: true}}, From: &TableRef{Sub: right}})
+			right = p.number(&Select{Columns: []ResultColumn{{Star: true}}, From: []*TableRef{{Sub: right}}})
 		}
 		sel.MultiValue = false
 		right.Prior, right.Op = sel, op
@@ -493,11 +501,10 @@ func (p *parser) oneSelect() (*Select, error) {
 		}
 	}
 	if p.acceptKeyword("FROM") {
-		ref, err := p.fromItem(stkFromParen)
-		if err != nil {
+		var err error
+		if sel.From, err = p.from(); err != nil {
 			return nil, err
 		}
-		sel.From = ref
 	}
 	if p.acceptKeyword("WHERE") {
 		p.stk += stkWhere
@@ -606,85 +613,6 @@ func (p *parser) oneSelect() (*Select, error) {
 		return nil, err
 	}
 	return p.number(sel), nil
-}
-
-// fromItem parses what follows FROM: a table, or a SELECT or another fromItem
-// in parentheses. stk counts the stack entries up to and with a "(" here.
-func (p *parser) fromItem(stk int) (*TableRef, error) {
-	ref := &TableRef{}
-	t := p.peek()
-	if p.acceptPunct("(") {
-		if err := p.need(stk + 1); err != nil {
-			return nil, err
-		}
-		var err error
-		switch t := p.peek(); {
-		case t.Keyword("SELECT") || t.Keyword("VALUES"):
-			var s Stmt
-			p.stk += stk
-			s, err = p.selectStmt()
-			p.stk -= stk
-			if err == nil {
-				ref.Sub = s.(*Select)
-			}
-		case t.Keyword("WITH"):
-			err = fmt.Errorf("unsupported: %s in FROM", UpperName(t.Text))
-		default:
-			// stl_prefix LP
-			ref, err = p.fromItem(stk + 2)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if !p.acceptPunct(")") {
-			return nil, p.syntaxError()
-		}
-	} else {
-		if !p.isNm(p.pos) {
-			return nil, p.syntaxError()
-		}
-		// The bottom entry, and nm dbnm as on_using in place of the "(".
-		if err := p.need(stk + 4); err != nil {
-			return nil, err
-		}
-		p.pos++
-		ref.Name = t.Text
-		if p.acceptPunct(".") {
-			n := p.peek()
-			if !p.isNm(p.pos) {
-				return nil, p.syntaxError()
-			}
-			p.pos++
-			ref.Schema, ref.Name = ref.Name, n.Text
-		}
-		if p.peek().Is("(") {
-			return nil, fmt.Errorf("unsupported: table-valued functions")
-		}
-	}
-	if p.acceptKeyword("AS") {
-		n := p.peek()
-		if !p.isNm(p.pos) {
-			return nil, p.syntaxError()
-		}
-		p.pos++
-		ref.Alias = n.Text
-	} else if n := p.peek(); p.isIds(p.pos) {
-		p.pos++
-		ref.Alias = n.Text
-	}
-	if t := p.peek(); t.Is(",") || t.Keyword("JOIN") || p.class(p.pos) == kwJoin {
-		return nil, fmt.Errorf("unsupported: joins")
-	}
-	if n := p.peek(); n.Keyword("INDEXED") || n.Keyword("NOT") {
-		if t.Is("(") {
-			return nil, p.syntaxError()
-		}
-		return nil, fmt.Errorf("unsupported: INDEXED BY")
-	}
-	if p.peek().Keyword("ON") || p.peek().Keyword("USING") {
-		return nil, fmt.Errorf("unsupported: joins")
-	}
-	return ref, nil
 }
 
 var ownAction = map[string]bool{

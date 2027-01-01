@@ -90,14 +90,14 @@ func (p *parser) addRow(sel *Select, cols []ResultColumn) *Select {
 	}
 	if !started {
 		first := sel
-		sel = &Select{Columns: []ResultColumn{{Star: true}}, From: &TableRef{Sub: first, Coroutine: true},
+		sel = &Select{Columns: []ResultColumn{{Star: true}}, From: []*TableRef{{Sub: first, Coroutine: true}},
 			Prior: first.Prior, Op: first.Op, Values: first.Prior != nil}
 		first.Prior, first.Op = nil, ""
 		p.number(sel)
-		p.coroutines = append(p.coroutines, sel.From)
+		p.coroutines = append(p.coroutines, sel.From[0])
 		p.codeRow(exprsOf(first.Columns), true)
 	}
-	from := sel.From
+	from := sel.From[0]
 	if len(row) != len(from.Sub.Columns) {
 		p.fail(ErrValuesTerms)
 		return sel

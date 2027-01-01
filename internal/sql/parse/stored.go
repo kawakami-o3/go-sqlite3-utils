@@ -484,8 +484,10 @@ func (p *parser) createViewStmt() (Stmt, error) {
 func (h *ObjectHead) FixSelect(sel *Select) error {
 	var err error
 	sel.EachSelect(func(s *Select) {
-		if f := s.From; err == nil && f != nil && f.Schema != "" && !EqualName(f.Schema, "main") {
-			err = fmt.Errorf("view %s cannot reference objects in database %s", h.NameToken, f.Schema)
+		for _, f := range s.From {
+			if err == nil && f.Schema != "" && !EqualName(f.Schema, "main") {
+				err = fmt.Errorf("view %s cannot reference objects in database %s", h.NameToken, f.Schema)
+			}
 		}
 	})
 	return err

@@ -100,6 +100,11 @@ const (
 	// (sqlite3's EP_Subquery). An operator does not get it when name
 	// resolution or flattening replaces an operand by one with a subquery.
 	FlagSubquery
+	// FlagOuterON marks the nodes of an ON clause of an outer join, and its
+	// USING terms, and FlagInnerON those of another join (sqlite3's EP_OuterON
+	// and EP_InnerON). Expr.Join is the cursor of the table on the right.
+	FlagOuterON
+	FlagInnerON
 
 	// FlagPropagate are the flags an operator takes from its operands
 	// (EP_Propagate).
@@ -121,6 +126,7 @@ type Expr struct {
 	// Set by name resolution for OpColumn: the FROM item and column index
 	// (-1 for the rowid).
 	Cursor, ColIdx int
+	Join           int // see FlagOuterON
 	// Tab is the table of an OpColumn (y.pTab), a *schema.Table.
 	Tab any
 	// Aff is the affinity the compiler gave an OpInteger, or 0.
@@ -226,16 +232,6 @@ type ResultColumn struct {
 	// Span is the text of the expression as written, used as the column
 	// name when there is no alias.
 	Span string
-}
-
-// TableRef is the table of a FROM clause.
-type TableRef struct {
-	Schema, Name, Alias string
-	Sub                 *Select // a subquery, in place of a name, or nil
-	// Coroutine is set for rows of VALUES that are coded ahead of the
-	// statement: Sub is the first one, and Rows are the others.
-	Coroutine bool
-	Rows      [][]*Expr
 }
 
 // int32Value reports the value of an integer literal that fits in 32 bits
@@ -854,7 +850,7 @@ func (p *parser) inTable() (*Select, error) {
 			return nil, fmt.Errorf("unsupported: table-valued functions")
 		}
 	}
-	return p.number(&Select{Columns: []ResultColumn{{Star: true}}, From: ref}), nil
+	return p.number(&Select{Columns: []ResultColumn{{Star: true}}, From: []*TableRef{ref}}), nil
 }
 
 // inSelect makes left [NOT] IN (sel).
