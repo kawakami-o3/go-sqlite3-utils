@@ -14,10 +14,9 @@ a file it cannot write read-only.
 Views and subqueries in `FROM` can be read, merged with the query around them
 or run as co-routines as `sqlite3` would. `(SELECT ...)` and `EXISTS` work in
 expressions, `IN (SELECT ...)` and `IN table` too, and may read the query
-around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`, except for a
-`UNION ALL` in `FROM` that `sqlite3` would merge with the query around it.
-What is not implemented yet (joins, that `UNION ALL`, indexes on expressions,
-`WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
+around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`.
+What is not implemented yet (joins, `WITH`, indexes on expressions, `WITHOUT
+ROWID` tables, WAL databases, ...) returns an error starting with
 "unsupported:" and leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement

@@ -148,7 +148,7 @@ func (c *compiler) codeSub(q *query) error {
 // tested in q.sub too.
 func (c *compiler) pushDown(q *query, where *parse.Expr) {
 	sub := q.sub
-	if where == nil || sub.limit != nil || sub.merged() && !c.binaryColumns(sub) {
+	if where == nil || sub.merged() && !c.binaryColumns(sub) || sub.limit != nil {
 		return
 	}
 	for ; where.Op == parse.OpAnd; where = where.Left {

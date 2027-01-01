@@ -344,12 +344,15 @@ func (c *compiler) codeMerge(q *query, d *selDest) error {
 	return c.err
 }
 
-// resultTerms is sqlite3ResolveOrderGroupBy for the terms of a merge, each a
-// column number with a COLLATE: they become the expressions of cols.
+// resultTerms is sqlite3ResolveOrderGroupBy for the terms of a merge: they
+// become the expressions of cols, with the COLLATE they have.
 func resultTerms(terms []orderTerm, cols []parse.ResultColumn) []orderTerm {
 	terms = slices.Clone(terms)
 	for i, t := range terms {
-		terms[i].e = withCollate(cols[t.col-1].Expr.Copy(), t.e.Text)
+		terms[i].e = cols[t.col-1].Expr.Copy()
+		if t.e.Op == parse.OpCollate {
+			terms[i].e = withCollate(terms[i].e, t.e.Text)
+		}
 	}
 	return terms
 }

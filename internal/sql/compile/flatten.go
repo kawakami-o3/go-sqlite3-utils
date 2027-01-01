@@ -2,7 +2,6 @@ package compile
 
 import (
 	"cmp"
-	"errors"
 	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -12,8 +11,7 @@ import (
 // for as long as sqlite3 does: the loop over the FROM terms in sqlite3Select
 // (tag-select-0200) for one term.
 func (c *compiler) flatten(q *query) error {
-	merged := false
-	for ; q.sub != nil; merged = true {
+	for q.sub != nil && q.prior == nil {
 		sub := q.sub
 		if len(q.tab.Columns) != len(sub.cols) {
 			return errViewColumns(q.tab, len(sub.cols))
@@ -28,20 +26,10 @@ func (c *compiler) flatten(q *query) error {
 		if sub.terms != nil && q.complex || !canFlatten(q, sub) {
 			break
 		}
-		if sub.prior != nil {
-			return errors.New("unsupported: a UNION ALL in FROM that is merged with the query around it")
-		}
 		c.flattenSubquery(q, sub)
 		if c.err != nil {
 			return c.err
 		}
-	}
-	if merged {
-		// recomputeColumnsUsed.
-		q.colsRead = map[int]bool{}
-		q.eachExpr(func(e *parse.Expr) {
-			eachColumn(e, q.cur, true, func(col int) { q.colsRead[col] = true })
-		})
 	}
 	c.enter(q)
 	return nil
@@ -85,28 +73,73 @@ func canFlattenCompound(q, sub *query) bool {
 	return true
 }
 
-// countOfView reports whether countOfViewOptimization applies: q is a count(*)
-// of a UNION ALL, which becomes the sum of the counts of its queries.
-func countOfView(q *query) bool {
+// countOfView is countOfViewOptimization: if q is a count(*) of a UNION ALL, it
+// becomes the sum of the counts of its queries.
+func (c *compiler) countOfView(q *query) {
 	if !q.isAgg || len(q.cols) != 1 || q.where != nil || q.having != nil || q.group != nil || q.terms != nil ||
 		q.correlated || q.sub == nil || q.sub.prior == nil || q.sub.merged() {
-		return false
+		return
 	}
 	if e := q.cols[0].Expr; e.Op != parse.OpFunction || !e.Has(parse.FlagAgg) || parse.FoldName(e.Text) != "count" || len(e.List) != 0 {
-		return false
+		return
 	}
 	for p := q.sub; p != nil; p = p.prior {
 		if p.where != nil || p.limit != nil || p.isAgg || p.distinct {
-			return false
+			return
 		}
 	}
-	return true
+	count, sub := q.cols[0].Expr, q.sub
+	var sum *parse.Expr
+	for sub != nil {
+		p := sub
+		sub, p.prior = p.prior, nil
+		p.arm, p.isAgg = false, true
+		p.cols = []parse.ResultColumn{{Expr: count.Copy()}}
+		n := &parse.Expr{Op: parse.OpSelect, Query: p, Flags: parse.FlagSubquery, Height: 2}
+		if sum == nil {
+			sum = n
+		} else {
+			sum = c.newNode(parse.Expr{Op: parse.OpPlus, Left: n, Right: sum})
+		}
+	}
+	// sqlite3Select goes on as for an aggregate query (isAgg).
+	q.cols[0].Expr = sum
+	q.tab, q.sub, q.co, q.cur = nil, nil, nil, -1
+	c.enter(q)
 }
 
 // flattenSubquery is the rest of flattenSubquery: sub, in the FROM of q, becomes
-// part of q.
+// part of q. For a UNION ALL, q becomes one too, of a copy of q for each query
+// of sub. Only the last one has the ORDER BY and LIMIT of q.
 func (c *compiler) flattenSubquery(q, sub *query) {
-	c.substQuery(q, substitution{q.cur, sub.cols, sub.cols}, 0)
+	lead := sub.first().cols
+	if sub.prior != nil {
+		sel := *q.sel
+		sel.Op = unionAll
+		one := *q
+		one.sel, one.sub, one.terms, one.limit = &sel, nil, nil, nil
+		last := q
+		for p := sub.prior; p != nil; p = p.prior {
+			last.prior = one.CopyQuery().(*query)
+			last = last.prior
+		}
+		q.sel = &sel
+	}
+	for ; sub != nil; q, sub = q.prior, sub.prior {
+		c.mergeSubquery(q, sub, lead)
+		q.arm = q.arm || sub.arm
+		// recomputeColumnsUsed.
+		q.colsRead = map[int]bool{}
+		q.eachExpr(func(e *parse.Expr) {
+			eachColumn(e, q.cur, true, func(col int) { q.colsRead[col] = true })
+		})
+	}
+}
+
+// mergeSubquery puts sub, a single query, in the place of the FROM of q. lead are
+// the results of the first query of the compound SELECT that sub is part of.
+func (c *compiler) mergeSubquery(q, sub *query, lead []parse.ResultColumn) {
+	c.substQuery(q, substitution{q.cur, sub.cols, lead}, 0)
 	if sub.where != nil {
 		if q.where == nil {
 			q.where = sub.where
