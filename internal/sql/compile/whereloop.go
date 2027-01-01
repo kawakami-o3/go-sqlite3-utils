@@ -15,26 +15,56 @@ const (
 	onePassMulti
 )
 
-// whereLoop is what sqlite3WhereBegin leaves for the loop body and
-// sqlite3WhereEnd: the table cursor, the labels to leave the loop (brk) and
-// to go on to the next row (cont), and the loop's Next.
-type whereLoop struct {
-	cur, brk, cont int
-	// stop is the label at the end of the loop (addrBrk), which the second
-	// pass of a LIKE range follows; brk is after that (WhereInfo.iBreak). nxt
-	// is addrNxt: where to go on to the next value of the innermost IN loop,
-	// stop without one.
-	stop, nxt int
+// whereInfo is what sqlite3WhereBegin leaves for the loop body and
+// sqlite3WhereEnd (WhereInfo): the loops, from the outermost to the innermost,
+// and the labels to leave them all (brk) and to go on to the next row (cont).
+type whereInfo struct {
+	levels    []*whereLevel
+	brk, cont int
+	// onePass is set when the loop opens the table for writing
+	// (WHERE_ONEPASS_DESIRED): onePassSingle for a rowid lookup
+	// (WHERE_ONEROW), else onePassMulti.
+	onePass int
+	// bodyEnd is iEndWhere: the code of whereBegin ends there.
+	bodyEnd int
+	// deferred is WhereInfo.bDeferredSeek.
+	deferred bool
+	// orSub is whereFlags.orSub.
+	orSub     bool
+	queryLoop int // that of the compiler outside of the loops
+}
+
+// inner is the innermost loop.
+func (wi *whereInfo) inner() *whereLevel { return wi.levels[len(wi.levels)-1] }
+
+// earlyOut is sqlite3WhereMinMaxOptEarlyOut: where a min() or max() goes on when
+// the first row has the result, or with IN the first of each value.
+func (wi *whereInfo) earlyOut() int {
+	for _, l := range slices.Backward(wi.levels) {
+		if l.in != nil {
+			return l.nxt
+		}
+	}
+	return wi.brk
+}
+
+// whereLevel is a WhereLevel: one of the loops, its labels, and its Next.
+type whereLevel struct {
+	pathLoop
+	// cont is the label that goes on to the next row (addrCont), and halt the
+	// one to go to when the table has no row at all (addrHalt). stop is the
+	// label at the end of the loop (addrBrk), which the second pass of a LIKE
+	// range follows. nxt is addrNxt: where to go on to the next value of the
+	// innermost IN loop, stop without one.
+	cont, halt, stop, nxt int
+	// notReady are the tables whose loops are inside this one.
+	notReady uint64
 	// The loop's end: Next or Prev on the table (P5 1) or the index, or for
 	// an OR loop Return to the body's start.
 	loopOp    vdbe.Opcode
 	loopP1    int
 	loopStart int
 	loopP5    uint16
-	// onePass is set when the loop opens the table for writing
-	// (WHERE_ONEPASS_DESIRED): onePassSingle for a rowid lookup
-	// (WHERE_ONEROW), else onePassMulti.
-	onePass int
 	// in are the IN loops around the seek, the outermost first.
 	in []inLoop
 
@@ -43,18 +73,14 @@ type whereLoop struct {
 	// (aiCurOnePass[1]), else -1.
 	ix           *schema.Index
 	idxCur, atIx int
-	// The code of whereBegin for the loop is from body to bodyEnd.
-	body, bodyEnd int
+	// The code that reads the row of the loop starts at body (addrBody).
+	body int
 	// filter is the register of the Bloom filter on the keys of ix (regFilter),
 	// or 0.
 	filter int
 	// earlyOut is WHERE_IN_EARLYOUT: an IN loop on a column that is not the
 	// first ends when no entry has the values of the columns before it.
 	earlyOut bool
-	// deferred is WhereInfo.bDeferredSeek.
-	deferred bool
-	// orSub is whereFlags.orSub.
-	orSub bool
 	// The two passes of a LIKE range (iLikeRepCntr and addrLikeRep): the
 	// counter's register, its value on the pass over the BLOBs, and the
 	// address the second pass starts from.
@@ -64,7 +90,6 @@ type whereLoop struct {
 	// the first pass (regBignull), the label where a pass ends (addrBignull),
 	// and the address of the seek the second pass starts from.
 	nullReg, nullEnd, nullTop int
-	queryLoop                 int // that of the compiler outside of the loop
 }
 
 // inLoop is an InLoop: the values of an IN list. top is the address that
@@ -92,195 +117,216 @@ type whereFlags struct {
 	covCur int
 }
 
-// whereBegin codes the WHERE loop over c.tab (if any) after the terms of w
-// were analyzed and pl planned: the terms that read no table, the table
-// opened, the loop pl chose, and the other terms.
+// whereBegin codes the WHERE loops over the tables of w (if any) after its terms
+// were analyzed and pl planned: the terms that read no table, the tables
+// opened, and the loops pl chose, each with the terms that can be tested in it.
 //
 // A one-pass loop opens the table with OP_OpenWrite (P4 nColWrite),
-// others with OP_OpenRead (P4 nColRead), and a loop on an index opens that
-// the same way, without the table when the index has all columns read.
+// others with OP_OpenRead, and a loop on an index opens that the same way,
+// without the table when the index has all columns read.
 //
 // It returns nil after an error in the terms that read no table (or before
 // it, in a branch of an OR loop); an error in the loop itself does not stop
 // the coding of its body.
-func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColRead, nColWrite int) *whereLoop {
-	cur := c.cur
-	l := &whereLoop{cur: cur, atIx: -1, orSub: f.orSub}
-	desire := f.desire
-	brk, cont := c.newLabel(), c.newLabel()
-	l.brk, l.cont, l.stop = brk, cont, c.newLabel()
-	l.nxt = l.stop
+func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColWrite int) *whereInfo {
+	wi := &whereInfo{brk: c.newLabel(), orSub: f.orSub}
+	wi.cont = wi.brk
 
 	// The False-WHERE-Term-Bypass: terms that read no table are tested once.
-	nBase := len(w.terms)
-	for i := 0; i < nBase; i++ {
+	for i := range w.terms {
 		t := &w.terms[i]
-		if !t.virtual && !t.usesTab && (c.tab == nil || !t.e.HasSubquery()) {
-			c.ifFalse(t.e, brk, vdbe.JumpIfNull)
+		if !t.virtual && t.prereqAll == 0 && (len(w.tabs) == 0 || !t.e.HasSubquery()) {
+			c.ifFalse(t.e, wi.brk, vdbe.JumpIfNull)
 			t.coded = true
 		}
 	}
 	if c.err != nil {
 		return nil
 	}
-	l.queryLoop = c.queryLoop
+	wi.queryLoop = c.queryLoop
 	c.queryLoop += pl.nRowOut
 
-	loopOp, loopStart := vdbe.Opcode(0), 0
-	var orIx *schema.Index
-	if c.tab != nil {
-		lp := pl.loop
+	// Open the tables and indexes.
+	for _, lp := range pl.loops {
+		l := &whereLevel{pathLoop: lp, halt: wi.brk, stop: c.newLabel(), atIx: -1}
+		l.nxt = l.stop
+		wi.levels = append(wi.levels, l)
 		// An OR loop is one pass only when it may visit a row twice.
 		switch {
-		case lp.flags&flagOneRow != 0 && desire != onePassOff:
-			l.onePass = onePassSingle
-		case desire == onePassMulti && (lp.kind != loopOr || f.dupOK):
-			l.onePass = onePassMulti
+		case l.flags&flagOneRow != 0 && f.desire != onePassOff:
+			wi.onePass = onePassSingle
+		case f.desire == onePassMulti && (l.kind != loopOr || f.dupOK):
+			wi.onePass = onePassMulti
 		}
-		covering := lp.flags&flagCovering != 0 && l.onePass == onePassOff && !f.orSub
+		src := l.src
 		switch {
-		case f.orSub || covering || c.co != nil:
-		case l.onePass != onePassOff:
-			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(c.tab.Root), P4: nColWrite, Comment: c.tab.Name})
+		case f.orSub || wi.covering(l) || src.co != nil:
+		case wi.onePass != onePassOff:
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: src.cur, P2: int(src.tab.Root), P4: nColWrite, Comment: src.tab.Name})
 		default:
-			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: cur, P2: int(c.tab.Root), P4: nColRead, Comment: c.tab.Name})
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: src.cur, P2: int(src.tab.Root), P4: src.nColUsed, Comment: src.tab.Name})
 		}
-		switch lp.kind {
-		case loopIndex:
-			c.openLoopIndex(l, pl, f.covCur)
-		case loopAuto:
-			lp = c.autoIndex(w, l)
-			pl.loop, covering = lp, true
-		}
-		l.body = c.addr()
-		switch lp.kind {
-		case loopEq, loopIN:
-			// A single-row lookup, of each value for an IN (wherecode.c
-			// Case 2).
-			r := c.codeEqualityTerm(w, l, lp, 0, pl.rev, c.newReg())
-			c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: l.nxt, P3: r})
-		case loopIndex:
-			c.indexLoop(w, l, pl, covering)
-		case loopOr:
-			orIx = c.orLoop(w, lp.eq.i, f.dupOK, brk, l)
-		case loopScan:
-			if c.co != nil {
-				loopOp, loopStart = vdbe.OpGoto, c.resumeSub(brk)
-				break
-			}
-			fallthrough
-		default:
-			// A rowid range (wherecode.c Case 3) or a full scan (Case 6);
-			// backwards, the bounds swap.
-			start, end := -1, -1
-			if lp.kind == loopRange {
-				if lp.btm.t != nil {
-					start = lp.btm.i
-				}
-				if lp.top.t != nil {
-					end = lp.top.i
-				}
-			}
-			if pl.rev {
-				start, end = end, start
-			}
-			if start >= 0 {
-				x := w.terms[start].e
-				op, r := moveOps[x.Op], 0
-				if vectorSize(x.Right) > 1 {
-					// The row at the bound may be in the range by the
-					// elements after the rowid: the term stays.
-					r = c.newReg()
-					c.codeFields(x.Right, r, 1)
-					if op == vdbe.OpSeekGT {
-						op = vdbe.OpSeekGE
-					} else if op == vdbe.OpSeekLT {
-						op = vdbe.OpSeekLE
-					}
-				} else {
-					r = c.codeTemp(x.Right)
-					w.disable(start)
-				}
-				c.emit(vdbe.Op{Opcode: op, P1: cur, P2: brk, P3: r})
-			} else if pl.rev {
-				c.emit(vdbe.Op{Opcode: vdbe.OpLast, P1: cur, P2: brk})
-			} else {
-				c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: cur, P2: brk})
-			}
-			var testOp vdbe.Opcode
-			endReg := 0
-			if end >= 0 {
-				x := w.terms[end].e
-				endReg = c.newReg()
-				strict := x.Op == parse.OpLt || x.Op == parse.OpGt
-				if vectorSize(x.Right) > 1 {
-					c.codeFields(x.Right, endReg, 1)
-					strict = false
-				} else {
-					c.code(x.Right, endReg)
-					w.disable(end)
-				}
-				switch {
-				case strict && pl.rev:
-					testOp = vdbe.OpLe
-				case strict:
-					testOp = vdbe.OpGe
-				case pl.rev:
-					testOp = vdbe.OpLt
-				default:
-					testOp = vdbe.OpGt
-				}
-			}
-			loopOp, loopStart = vdbe.OpNext, c.addr()
-			if pl.rev {
-				loopOp = vdbe.OpPrev
-			}
-			if testOp != 0 {
-				r := c.newReg()
-				c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: r})
-				c.emit(vdbe.Op{Opcode: testOp, P1: endReg, P2: brk, P3: r,
-					P5: uint16(vdbe.AffNumeric) | vdbe.JumpIfNull})
-			}
-		}
-		// The other terms: first those that need only the index, before the
-		// row of the table is sought, and last those with a correlated
-		// subquery.
-		for pass := 1; pass <= 3; pass++ {
-			if pass == 1 && (l.ix == nil || covering) {
-				continue
-			}
-			for i := range w.terms {
-				t := &w.terms[i]
-				if t.virtual || t.coded || pass == 1 && !c.coveredBy(t.e, l.ix) || pass < 3 && t.varSelect {
-					continue
-				}
-				skip := -1
-				if t.likeCond && l.likeReg != 0 {
-					op := vdbe.OpIf
-					if l.likeBlob != 0 {
-						op = vdbe.OpIfNot
-					}
-					skip = c.emit(vdbe.Op{Opcode: op, P1: l.likeReg})
-				}
-				c.ifFalse(t.e, cont, vdbe.JumpIfNull)
-				if skip >= 0 {
-					c.jumpHere(skip)
-				}
-				t.coded = true
-			}
+		if l.kind == loopIndex {
+			c.openLoopIndex(wi, l, f.covCur)
 		}
 	}
-	l.bodyEnd = c.addr()
+
+	notReady := ^uint64(0)
+	for _, l := range wi.levels {
+		if l.kind == loopAuto {
+			c.autoIndex(w, l, notReady)
+		}
+		notReady &^= l.self
+		l.notReady = notReady
+		l.body = c.addr()
+		l.cont = c.newLabel()
+		wi.cont = l.cont
+		c.codeLoop(w, wi, l, f.dupOK)
+	}
+	wi.bodyEnd = c.addr()
+	return wi
+}
+
+// covering reports whether the table of l is not read, as its index has every
+// column.
+func (wi *whereInfo) covering(l *whereLevel) bool {
+	return l.flags&flagCovering != 0 && wi.onePass == onePassOff && !wi.orSub
+}
+
+// codeLoop is sqlite3WhereCodeOneLoopStart: the start of the loop l, and the
+// terms that read no table inside of it.
+func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bool) {
+	cur := l.src.cur
+	var orIx *schema.Index
+	switch l.kind {
+	case loopEq, loopIN:
+		// A single-row lookup, of each value for an IN (wherecode.c
+		// Case 2).
+		r := c.codeEqualityTerm(w, l, 0, c.newReg())
+		c.emit(vdbe.Op{Opcode: vdbe.OpSeekRowid, P1: cur, P2: l.nxt, P3: r})
+	case loopIndex:
+		c.indexLoop(w, wi, l)
+	case loopOr:
+		orIx = c.orLoop(w, wi, l, dupOK)
+	case loopScan:
+		if l.src.co != nil {
+			l.loopOp, l.loopStart = vdbe.OpGoto, c.resumeSub(l.src.co, l.halt)
+			l.loopP1, l.loopP5 = cur, 1
+			break
+		}
+		fallthrough
+	default:
+		c.rowidLoop(w, l)
+	}
+	// The other terms: first those that need only the index, before the
+	// row of the table is sought, and last those with a correlated
+	// subquery.
+	for pass := 1; pass <= 3; pass++ {
+		if pass == 1 && (l.ix == nil || wi.covering(l)) {
+			continue
+		}
+		for i := range w.terms {
+			t := &w.terms[i]
+			if t.virtual || t.coded || t.prereqAll&l.notReady != 0 ||
+				pass == 1 && !coveredBy(t.e, cur, l.ix) || pass < 3 && t.varSelect {
+				continue
+			}
+			skip := -1
+			if t.likeCond && l.likeReg != 0 {
+				op := vdbe.OpIf
+				if l.likeBlob != 0 {
+					op = vdbe.OpIfNot
+				}
+				skip = c.emit(vdbe.Op{Opcode: op, P1: l.likeReg})
+			}
+			c.ifFalse(t.e, l.cont, vdbe.JumpIfNull)
+			if skip >= 0 {
+				c.jumpHere(skip)
+			}
+			t.coded = true
+		}
+	}
 	if orIx != nil {
 		l.ix = orIx // for whereEnd
 	}
-	if loopOp != 0 {
-		l.loopOp, l.loopP1, l.loopStart, l.loopP5 = loopOp, cur, loopStart, 1
-	}
-	return l
 }
 
-// orLoop is wherecode.c Case 5 for the OR term i of w: each branch of the
+// rowidLoop is a loop over a range of rowids (wherecode.c Case 3) or a full scan
+// (Case 6); backwards, the bounds swap.
+func (c *compiler) rowidLoop(w *whereClause, l *whereLevel) {
+	cur := l.src.cur
+	start, end := -1, -1
+	if l.kind == loopRange {
+		if l.btm.t != nil {
+			start = l.btm.i
+		}
+		if l.top.t != nil {
+			end = l.top.i
+		}
+	}
+	if l.rev {
+		start, end = end, start
+	}
+	if start >= 0 {
+		x := w.terms[start].e
+		op, r := moveOps[x.Op], 0
+		if vectorSize(x.Right) > 1 {
+			// The row at the bound may be in the range by the
+			// elements after the rowid: the term stays.
+			r = c.newReg()
+			c.codeFields(x.Right, r, 1)
+			if op == vdbe.OpSeekGT {
+				op = vdbe.OpSeekGE
+			} else if op == vdbe.OpSeekLT {
+				op = vdbe.OpSeekLE
+			}
+		} else {
+			r = c.codeTemp(x.Right)
+			w.disable(start)
+		}
+		c.emit(vdbe.Op{Opcode: op, P1: cur, P2: l.halt, P3: r})
+	} else if l.rev {
+		c.emit(vdbe.Op{Opcode: vdbe.OpLast, P1: cur, P2: l.halt})
+	} else {
+		c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: cur, P2: l.halt})
+	}
+	var testOp vdbe.Opcode
+	endReg := 0
+	if end >= 0 {
+		x := w.terms[end].e
+		endReg = c.newReg()
+		strict := x.Op == parse.OpLt || x.Op == parse.OpGt
+		if vectorSize(x.Right) > 1 {
+			c.codeFields(x.Right, endReg, 1)
+			strict = false
+		} else {
+			c.code(x.Right, endReg)
+			w.disable(end)
+		}
+		switch {
+		case strict && l.rev:
+			testOp = vdbe.OpLe
+		case strict:
+			testOp = vdbe.OpGe
+		case l.rev:
+			testOp = vdbe.OpLt
+		default:
+			testOp = vdbe.OpGt
+		}
+	}
+	l.loopOp, l.loopP1, l.loopStart, l.loopP5 = vdbe.OpNext, cur, c.addr(), 1
+	if l.rev {
+		l.loopOp = vdbe.OpPrev
+	}
+	if testOp != 0 {
+		r := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: r})
+		c.emit(vdbe.Op{Opcode: testOp, P1: endReg, P2: l.halt, P3: r,
+			P5: uint16(vdbe.AffNumeric) | vdbe.JumpIfNull})
+	}
+}
+
+// orLoop is wherecode.c Case 5 for the OR term of l: each branch of the
 // OR (its alternative, with the other terms of w that a loop may use) is a
 // WHERE of its own (WHERE_OR_SUBCLAUSE), whose rows call the loop body as
 // a subroutine. Unless dupOK, a RowSet keeps a row found by an earlier
@@ -289,8 +335,8 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 //
 // The branches on an index share a cursor. If they all are on the same index,
 // orLoop returns it (pCoveringIdx): the body can read its columns from there.
-func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLoop) *schema.Index {
-	cur := c.cur
+func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bool) *schema.Index {
+	i, cur := l.eq.i, l.src.cur
 	orWc := w.terms[i].orWc
 	var cov *schema.Index
 	covCur := c.nTab // iCovCur
@@ -332,7 +378,7 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 		if and != nil {
 			e = &parse.Expr{Op: parse.OpAnd, Left: e, Right: and}
 		}
-		sub := &whereClause{c: c, top: true}
+		sub := &whereClause{c: c, tabs: w.tabs, top: true}
 		sub.split(e)
 		if err := sub.analyzeAll(); err != nil {
 			c.fail(err)
@@ -342,7 +388,7 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 			continue // the next branch is still analyzed
 		}
 		pl := c.plan(sub, planReq{orSub: true})
-		sl := c.whereBegin(sub, pl, whereFlags{orSub: true, covCur: covCur}, 0, 0)
+		sl := c.whereBegin(sub, pl, whereFlags{orSub: true, covCur: covCur}, 0)
 		if sl == nil {
 			continue
 		}
@@ -359,16 +405,16 @@ func (c *compiler) orLoop(w *whereClause, i int, dupOK bool, brk int, l *whereLo
 		if jmp1 >= 0 {
 			c.jumpHere(jmp1)
 		}
-		if ix := pl.loop.ix; k == 0 || ix == cov {
+		if ix := pl.loops[0].ix; k == 0 || ix == cov {
 			cov = ix // nil for a branch on the rowid
 		} else {
 			cov = nil
 		}
-		l.deferred = l.deferred || sl.deferred
+		wi.deferred = wi.deferred || sl.deferred
 		c.whereEnd(sl)
 	}
 	c.ops[iRetInit].P1 = c.addr()
-	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: brk})
+	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: l.halt})
 	c.resolveLabel(iLoopBody)
 	l.loopOp, l.loopP1, l.loopStart = vdbe.OpReturn, regReturn, c.addr()
 	w.disable(i)
@@ -383,39 +429,40 @@ var moveOps = map[parse.Op]vdbe.Opcode{
 	parse.OpLt: vdbe.OpSeekLT, parse.OpGe: vdbe.OpSeekGE,
 }
 
-// openLoopIndex opens the index of the loop pl: for writing in a one-pass
+// openLoopIndex opens the index of the loop l: for writing in a one-pass
 // loop, on the cursor the statement writes the index with; in a branch of an
 // OR, on the cursor covCur, which may be open.
-func (c *compiler) openLoopIndex(l *whereLoop, pl *wherePlan, covCur int) {
-	l.ix = pl.loop.ix
+func (c *compiler) openLoopIndex(wi *whereInfo, l *whereLevel, covCur int) {
+	l.ix = l.wloop.ix
 	op := vdbe.Op{Opcode: vdbe.OpOpenRead, P2: int(l.ix.Root), P4: c.indexKeyInfo(l.ix)}
-	if l.onePass != onePassOff {
-		l.atIx = slices.Index(c.tab.Indexes, l.ix)
-		op.Opcode, op.P1 = vdbe.OpOpenWrite, l.cur+1+l.atIx
-	} else if l.orSub {
+	if wi.onePass != onePassOff {
+		l.atIx = slices.Index(l.src.tab.Indexes, l.ix)
+		op.Opcode, op.P1 = vdbe.OpOpenWrite, l.src.cur+1+l.atIx
+	} else if wi.orSub {
 		op.Opcode, op.P1 = vdbe.OpReopenIdx, covCur
 	} else {
 		op.P1 = c.nTab
 		c.nTab++
 	}
-	if pl.seekEq {
+	if l.seekEq {
 		op.P5 = vdbe.FlagSeekEq
 	}
 	l.idxCur = op.P1
 	c.emit(op)
 }
 
-// coveredBy is sqlite3ExprCoveredByIndex: e reads no column that is not in ix.
-func (c *compiler) coveredBy(e *parse.Expr, ix *schema.Index) bool {
+// coveredBy is sqlite3ExprCoveredByIndex: e reads no column of the table of
+// cursor cur that is not in ix.
+func coveredBy(e *parse.Expr, cur int, ix *schema.Index) bool {
 	covered := true
-	eachColumn(e, c.cur, false, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
+	eachColumn(e, cur, false, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
 	return covered
 }
 
-// codeEqualityTerm is codeEqualityTerm for the term iEq of lp, whose value
+// codeEqualityTerm is codeEqualityTerm for the term iEq of l, whose value
 // goes to the register returned, target if possible.
-func (c *compiler) codeEqualityTerm(w *whereClause, l *whereLoop, lp *wloop, iEq int, rev bool, target int) int {
-	lt := lp.terms[iEq]
+func (c *compiler) codeEqualityTerm(w *whereClause, l *whereLevel, iEq, target int) int {
+	lt := l.terms[iEq]
 	reg := target
 	switch e := lt.t.e; e.Op {
 	case parse.OpEq, parse.OpIs:
@@ -423,20 +470,21 @@ func (c *compiler) codeEqualityTerm(w *whereClause, l *whereLoop, lp *wloop, iEq
 	case parse.OpIsNull:
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
 	default:
-		c.codeINTerm(l, lp, iEq, rev, target)
+		c.codeINTerm(l, iEq, target)
 	}
 	// A term found through an equivalence stays when it is itself one
 	// (WHERE_TRANSCONS).
-	if !lp.transcons || !w.isEquivalence(lt.i) {
+	if !l.transcons || !w.isEquivalence(lt.i) {
 		w.disable(lt.i)
 	}
 	return reg
 }
 
 // codeINTerm is codeINTerm: a loop over the values on the right of the IN of
-// term iEq of lp, from where findInIndex finds them. The term may be that of
+// term iEq of l, from where findInIndex finds them. The term may be that of
 // later columns of the index too.
-func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target int) {
+func (c *compiler) codeINTerm(l *whereLevel, iEq, target int) {
+	lp, rev := l.wloop, l.rev
 	e := lp.terms[iEq].t.e
 	for _, x := range lp.terms[:iEq] {
 		if x.t.e == e {
@@ -500,10 +548,10 @@ func (c *compiler) codeFields(e *parse.Expr, reg, n int) {
 }
 
 // indexAffinity is sqlite3IndexAffinityStr.
-func (c *compiler) indexAffinity(ix *schema.Index) []byte {
+func indexAffinity(tab *schema.Table, ix *schema.Index) []byte {
 	var aff []byte
 	for _, col := range ix.Cols {
-		a := colAffinity(c.tab.Columns[col].Affinity)
+		a := colAffinity(tab.Columns[col].Affinity)
 		aff = append(aff, min(max(a, byte(vdbe.AffBlob)), byte(vdbe.AffNumeric)))
 	}
 	return append(aff, byte(vdbe.AffNumeric)) // the rowid
@@ -552,8 +600,8 @@ func (c *compiler) applyAffinity(base int, aff []byte) {
 // whose first columns have the values of the =, IS, IN and IS NULL terms and
 // whose next column is in a range. A NULL in a range is not one of its
 // values. With a covering index the table is not read.
-func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, covering bool) {
-	lp, ix, cur, rev := pl.loop, l.ix, l.idxCur, pl.rev
+func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
+	lp, ix, cur, rev := l.wloop, l.ix, l.idxCur, l.rev
 	nEq, nKey := lp.nEq, len(ix.Cols)
 	desc := nEq < nKey && ix.Desc[nEq]
 	start, end := lp.btm, lp.top
@@ -567,7 +615,7 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	}
 	pastNull, stopAtNull := false, false
 	if start.t == nil && end.t != nil && nEq < nKey {
-		pastNull = !c.tab.Columns[ix.Cols[nEq]].NotNull
+		pastNull = !l.src.tab.Columns[ix.Cols[nEq]].NotNull
 	}
 	bigNull := lp.bigNull && nRange == 0
 	if bigNull {
@@ -583,9 +631,9 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	// codeAllEqualityTerms.
 	base := c.nMem + 1
 	c.nMem += nEq + nRange
-	aff := c.indexAffinity(ix)
+	aff := indexAffinity(l.src.tab, ix)
 	for j := range nEq {
-		if r := c.codeEqualityTerm(w, l, lp, j, rev, base+j); r != base+j {
+		if r := c.codeEqualityTerm(w, l, j, base+j); r != base+j {
 			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: r, P2: base + j})
 		}
 		switch e := lp.terms[j].t.e; e.Op {
@@ -731,13 +779,13 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	if l.earlyOut {
 		c.emit(vdbe.Op{Opcode: vdbe.OpSeekHit, P1: cur, P2: nEq, P3: nEq})
 	}
-	if !covering {
-		l.deferred = true
-		seek := vdbe.Op{Opcode: vdbe.OpDeferredSeek, P1: cur, P3: l.cur}
-		if l.orSub && !c.writes {
+	if !wi.covering(l) {
+		wi.deferred = true
+		seek := vdbe.Op{Opcode: vdbe.OpDeferredSeek, P1: cur, P3: l.src.cur}
+		if wi.orSub && !c.writes {
 			// The body serves all branches: only at run time is it known
 			// which index has its columns.
-			inIndex := make([]int, len(c.tab.Columns))
+			inIndex := make([]int, len(l.src.tab.Columns))
 			for i, col := range ix.Cols {
 				inIndex[col] = i + 1
 			}
@@ -763,13 +811,34 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	}
 }
 
-// whereEnd is sqlite3WhereEnd: the continue label, Next (or the OR
-// loop's Return), the next value of each IN loop, the break label, and the
-// second pass of a LIKE range. The body then reads the columns that an index
-// has from it.
-func (c *compiler) whereEnd(l *whereLoop) {
-	c.queryLoop = l.queryLoop
+// whereEnd is sqlite3WhereEnd: the ends of the loops, from the innermost to the
+// outermost. The body then reads the columns that an index has from it, and
+// those of a co-routine from its registers.
+func (c *compiler) whereEnd(wi *whereInfo) {
+	c.queryLoop = wi.queryLoop
 	end := c.addr()
+	for _, l := range slices.Backward(wi.levels) {
+		c.endLoop(l)
+	}
+	if wi.onePass != onePassOff {
+		// What follows writes the entry.
+		end = wi.bodyEnd
+	}
+	for _, l := range wi.levels {
+		switch {
+		case l.src.co != nil:
+			c.columnsToCopies(l.src, l.body)
+		case l.ix != nil:
+			c.columnsToIndex(l, end)
+		}
+	}
+	c.resolveLabel(wi.brk)
+}
+
+// endLoop is the end of the loop l: the continue label, Next (or the OR
+// loop's Return), the next value of each IN loop, the break label, and the
+// second pass of a LIKE range.
+func (c *compiler) endLoop(l *whereLevel) {
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {
 		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.loopP1, P2: l.loopStart, P5: l.loopP5})
@@ -799,21 +868,14 @@ func (c *compiler) whereEnd(l *whereLoop) {
 	if l.likeReg != 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: l.likeReg, P2: l.likeTop})
 	}
-	c.resolveLabel(l.brk)
-	if c.co != nil {
-		c.columnsToCopies(l.body)
-		return
-	}
-	if l.ix == nil {
-		return
-	}
-	if l.onePass != onePassOff {
-		// What follows writes the entry.
-		end = l.bodyEnd
-	}
+}
+
+// columnsToIndex makes the code of the loop l up to address end read the
+// columns that its index has from there.
+func (c *compiler) columnsToIndex(l *whereLevel, end int) {
 	for i := l.body; i < end; i++ {
 		op := &c.ops[i]
-		if op.P1 != l.cur {
+		if op.P1 != l.src.cur {
 			continue
 		}
 		switch op.Opcode {

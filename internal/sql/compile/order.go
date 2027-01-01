@@ -277,16 +277,16 @@ func nnColl(k collation) string {
 	return k.name
 }
 
-// eqTerm is what sqlite3WhereFindTerm finds for column col of the table
-// (-1 for the rowid) with WO_EQ|WO_IS|WO_ISNULL and every other table not
+// eqTerm is what sqlite3WhereFindTerm finds for column col of the table of
+// cursor cur (-1 for the rowid) with WO_EQ|WO_IS|WO_ISNULL and every other table not
 // ready: a term col = X, col IS X or col IS NULL whose X reads no table,
 // following equivalences (whereScanNext with WO_EQUIV terms). An = or IS
 // term comes first; otherwise the first IS NULL; nil if none.
 //
 // With withIN (WO_IN too), col IN (list) counts as IS NULL does: the first
 // of either is found.
-func (w *whereClause) eqTerm(col int, withIN bool) *term {
-	equiv := []tabCol{{w.c.cur, col}}
+func (w *whereClause) eqTerm(cur, col int, withIN bool) *term {
+	equiv := []tabCol{{cur, col}}
 	var other *term
 	for k := 0; k < len(equiv); k++ {
 		for i := range w.terms {
@@ -308,22 +308,22 @@ func (w *whereClause) eqTerm(col int, withIN bool) *term {
 			switch e.Op {
 			case parse.OpEq, parse.OpIs, parse.OpIsNull:
 			case parse.OpIn:
-				if withIN && other == nil && !w.c.rhsUsesTable(e) {
+				if withIN && other == nil && t.prereqRight == 0 {
 					other = t
 				}
 				continue
 			default:
 				continue
 			}
-			if e.Op != parse.OpIsNull && w.c.usesTable(e.Left) && w.c.usesTable(e.Right) {
+			if e.Op != parse.OpIsNull && !t.single {
 				continue // eOperator holds only WO_EQUIV
 			}
 			if e.Op != parse.OpIsNull {
-				if r := skipCollate(e.Right); isColumn(r, w.c.cur, col) {
+				if r := skipCollate(e.Right); isColumn(r, cur, col) {
 					continue
 				}
 			}
-			if w.c.usesTable(e.Right) {
+			if t.prereqRight != 0 {
 				continue
 			}
 			if e.Op != parse.OpIsNull {

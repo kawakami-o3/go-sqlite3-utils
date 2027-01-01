@@ -246,18 +246,18 @@ func (q *query) disableUnused() {
 
 // matchSubOrder is wherePathMatchSubqueryOB: it sets sat for the terms that
 // the ORDER BY of the subquery satisfies.
-func (p *planner) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) {
+func (s *source) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) {
 	i := 0
 	for i < len(sat) && sat[i] {
 		i++
 	}
-	for _, s := range p.c.query.sub.terms {
+	for _, o := range s.sub.terms {
 		if i == len(terms) {
 			return
 		}
 		// A co-routine cannot run backwards.
 		t := terms[i]
-		if !isTableColumn(t.e, p.c.cur, s.col-1) || mode&groupByMode == 0 && t.flags != s.flags {
+		if !isTableColumn(t.e, s.cur, o.col-1) || mode&groupByMode == 0 && t.flags != o.flags {
 			return
 		}
 		sat[i] = true
@@ -265,19 +265,19 @@ func (p *planner) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) {
 	}
 }
 
-// resumeSub starts the loop over the rows of the co-routine c.co, which goes to
+// resumeSub starts the loop over the rows of the co-routine co, which goes to
 // brk after the last, and returns the address that gets the next row.
-func (c *compiler) resumeSub(brk int) int {
-	c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: c.co.yield, P3: c.co.start})
-	return c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: c.co.yield, P2: brk})
+func (c *compiler) resumeSub(co *coroutine, brk int) int {
+	c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: co.yield, P3: co.start})
+	return c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: co.yield, P2: brk})
 }
 
 // columnsToCopies is translateColumnToCopy for the code from address start on:
-// the columns of the co-routine c.co are in registers.
-func (c *compiler) columnsToCopies(start int) {
+// the columns of the co-routine of src are in registers.
+func (c *compiler) columnsToCopies(src *source, start int) {
 	for i := start; i < c.addr(); i++ {
-		if op := &c.ops[i]; op.Opcode == vdbe.OpColumn && op.P1 == c.cur {
-			*op = vdbe.Op{Opcode: vdbe.OpCopy, P1: c.co.base + op.P2, P2: op.P3}
+		if op := &c.ops[i]; op.Opcode == vdbe.OpColumn && op.P1 == src.cur {
+			*op = vdbe.Op{Opcode: vdbe.OpCopy, P1: src.co.base + op.P2, P2: op.P3}
 		}
 	}
 }

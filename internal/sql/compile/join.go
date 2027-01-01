@@ -26,6 +26,8 @@ type source struct {
 	// colsRead are the columns of tab the names resolved so far read, the
 	// rowid aside (colUsed).
 	colsRead map[int]bool
+	// nColUsed is the P4 of OpenRead (colUsed).
+	nColUsed int
 	sub      *query // the SELECT of a view or subquery, or nil
 	// subCorrelated is fg.isCorrelated: sub reads a query around this one.
 	subCorrelated bool

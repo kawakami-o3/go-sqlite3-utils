@@ -528,8 +528,10 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if d.kind == destExists {
 		q.terms = nil // IgnorableOrderby
 	}
-	if err := c.checkIndexes(q, q.distinct); err != nil {
-		return err
+	for _, src := range q.sources() {
+		if err := c.checkIndexes(q, src, q.distinct); err != nil {
+			return err
+		}
 	}
 	if q.limit == nil || q.limit.Right == nil {
 		c.refuseExistsJoin(q.where)
@@ -541,12 +543,15 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if q.tab != nil && q.tab.Name != "" {
 		c.readsDB = true
 	}
-	nColUsed := colUsed(q)
+	for _, src := range q.sources() {
+		src.nColUsed = colUsed(q, src.cur)
+	}
 	if q.sub != nil && q.co == nil {
 		if err := c.codeSub(q); err != nil {
 			return err
 		}
 	}
+	c.enter(q)
 	c.query = q
 
 	o := &selOut{cols: q.cols, dest: d}
@@ -611,9 +616,9 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		if q.group == nil {
 			q.nRow = 0
 		}
-		ok = c.aggregate(q, o, nColUsed, distinctGroup)
+		ok = c.aggregate(q, o, distinctGroup)
 	} else {
-		ok = c.plainSelect(q, o, nColUsed, limit, dterms)
+		ok = c.plainSelect(q, o, limit, dterms)
 	}
 	if !ok {
 		return c.err
@@ -629,7 +634,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 // analyzed. It returns nil if the statement has an error so far, with
 // which sqlite3WhereBegin gives up.
 func (c *compiler) beginWhere(where *parse.Expr) *whereClause {
-	w := &whereClause{c: c, top: true}
+	w := c.newWhere()
 	if where != nil {
 		w.split(where)
 		if err := w.analyzeAll(); err != nil {
@@ -644,7 +649,7 @@ func (c *compiler) beginWhere(where *parse.Expr) *whereClause {
 
 // plainSelect codes the loop of a query without aggregates and GROUP BY
 // (tag-select-0700). It reports false if sqlite3 stops at an error.
-func (c *compiler) plainSelect(q *query, o *selOut, nColUsed int, limit *parse.Expr, dterms []orderTerm) bool {
+func (c *compiler) plainSelect(q *query, o *selOut, limit *parse.Expr, dterms []orderTerm) bool {
 	w := c.beginWhere(q.where)
 	if w == nil {
 		return false
@@ -662,12 +667,12 @@ func (c *compiler) plainSelect(q *query, o *selOut, nColUsed int, limit *parse.E
 			o.sort.nOBSat = pl.nOBSat
 		}
 	}
-	l := c.whereBegin(w, pl, whereFlags{}, nColUsed, 0)
+	l := c.whereBegin(w, pl, whereFlags{}, 0)
 	if l == nil {
 		return false
 	}
 	if o.sort != nil && pl.inner {
-		o.sort.full = l.nxt // sqlite3WhereOrderByLimitOptLabel
+		o.sort.full = l.inner().nxt // sqlite3WhereOrderByLimitOptLabel
 	}
 	c.innerLoop(o, l.cont, l.brk)
 	c.whereEnd(l)
@@ -828,30 +833,30 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	}
 }
 
-// colUsed is the P4 of OpenRead, from the table's colUsed mask (set as
-// names are resolved): one more than the highest column read, the rowid
-// not counting.
-func colUsed(q *query) int {
+// colUsed is the P4 of OpenRead for the table of cursor cur, from its colUsed
+// mask (set as names are resolved): one more than the highest column read, the
+// rowid not counting.
+func colUsed(q *query, cur int) int {
 	n := 0
 	q.eachExpr(func(e *parse.Expr) {
-		eachColumn(e, q.cur, true, func(col int) { n = max(n, col+1) })
+		eachColumn(e, cur, true, func(col int) { n = max(n, col+1) })
 	})
 	return n
 }
 
-// checkIndexes refuses a query on a table with an index on expressions or a
-// partial one, and with statistics, whose costs plan does not know, one for
-// which sqlite3 might use an index: one that holds every column the query
+// checkIndexes refuses the query q, which reads src, if src has an index on
+// expressions or a partial one, and with statistics, whose costs plan does not
+// know, if sqlite3 might use an index: one that holds every column the query
 // reads (a covering index scan), one with a column the WHERE clause mentions
 // (maybe a skip-scan over the columns before it), or one with a column that
 // orders the rows.
-func (c *compiler) checkIndexes(q *query, distinct bool) error {
-	if c.tab == nil || len(c.tab.Indexes) == 0 {
+func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
+	if len(src.tab.Indexes) == 0 {
 		return nil
 	}
-	for _, ix := range c.tab.Indexes {
+	for _, ix := range src.tab.Indexes {
 		if ix.Opaque {
-			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or a partial index", c.tab.Name)
+			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or a partial index", src.tab.Name)
 		}
 	}
 	if !c.analyzed {
@@ -863,17 +868,17 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 	walk = func(e *parse.Expr, inWhere bool) {
 		eachNode(e, true, func(e *parse.Expr) bool {
 			switch {
-			case e.Op != parse.OpColumn || e.Cursor != q.cur:
+			case e.Op != parse.OpColumn || e.Cursor != src.cur:
 			case e.ColIdx >= 0:
-				n := parse.FoldName(c.tab.Columns[e.ColIdx].Name)
+				n := parse.FoldName(src.tab.Columns[e.ColIdx].Name)
 				used[n] = true
 				if inWhere {
 					whereCols[n] = true
 				}
-			case inWhere && c.tab.RowidAlias >= 0:
+			case inWhere && src.tab.RowidAlias >= 0:
 				// The rowid is the INTEGER PRIMARY KEY column, which an index
 				// may name.
-				whereCols[parse.FoldName(c.tab.Columns[c.tab.RowidAlias].Name)] = true
+				whereCols[parse.FoldName(src.tab.Columns[src.tab.RowidAlias].Name)] = true
 			}
 			return true
 		})
@@ -888,8 +893,8 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 	// any index may let sqlite3 scan that index in order.
 	orderCols := map[string]bool{}
 	ordered := func(e *parse.Expr) {
-		if x := skipCollate(e); x.Op == parse.OpColumn && x.Cursor == q.cur && x.ColIdx >= 0 {
-			orderCols[parse.FoldName(c.tab.Columns[x.ColIdx].Name)] = true
+		if x := skipCollate(e); x.Op == parse.OpColumn && x.Cursor == src.cur && x.ColIdx >= 0 {
+			orderCols[parse.FoldName(src.tab.Columns[x.ColIdx].Name)] = true
 		}
 	}
 	for _, t := range slices.Concat(q.terms, q.group) {
@@ -915,7 +920,7 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 			ordered(rc.Expr)
 		}
 	}
-	for _, ix := range c.tab.Indexes {
+	for _, ix := range src.tab.Indexes {
 		in := map[string]bool{}
 		for _, n := range ix.Columns {
 			in[parse.FoldName(n)] = true
@@ -935,7 +940,7 @@ func (c *compiler) checkIndexes(q *query, distinct bool) error {
 			ordered = ordered || orderCols[parse.FoldName(n)]
 		}
 		if covering || mentioned || ordered {
-			c.refuseAfterErrors(fmt.Errorf("unsupported: query on table %s that could use one of its indexes", c.tab.Name))
+			c.refuseAfterErrors(fmt.Errorf("unsupported: query on table %s that could use one of its indexes", src.tab.Name))
 			return nil
 		}
 	}

@@ -176,10 +176,6 @@ func isTableColumn(e *parse.Expr, cur, col int) bool {
 	return (e.Op == parse.OpColumn || e.Op == opAggColumn) && e.Cursor == cur && e.ColIdx == col
 }
 
-// usesTable is sqlite3WhereExprUsage for the single table: whether e reads
-// a column (a fixed column reads only its constant).
-func (c *compiler) usesTable(e *parse.Expr) bool { return c.tab != nil && readsCursor(e, c.cur) }
-
 // canBeNull is sqlite3ExprCanBeNull.
 func canBeNull(e *parse.Expr) bool {
 	for e.Op == parse.OpUPlus || e.Op == parse.OpUMinus || e.Op == opRegister {

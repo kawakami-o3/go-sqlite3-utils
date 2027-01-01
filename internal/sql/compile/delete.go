@@ -97,7 +97,8 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if where.HasSubquery() {
 			desire = onePassSingle
 		}
-		w := &whereClause{c: c, top: true}
+		c.nColUsed = colUsed(&query{where: where}, c.cur)
+		w := c.newWhere()
 		w.split(where)
 		if err := w.analyzeAll(); err != nil {
 			return nil, err
@@ -105,44 +106,45 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		if c.err != nil {
 			return nil, c.err
 		}
-		l := c.whereBegin(w, c.plan(w, planReq{desire: desire}), whereFlags{desire: desire, dupOK: true}, colUsed(&query{where: where}), len(t.Columns))
-		if l == nil {
+		wi := c.whereBegin(w, c.plan(w, planReq{desire: desire}), whereFlags{desire: desire, dupOK: true}, len(t.Columns))
+		if wi == nil {
 			return nil, c.err
 		}
-		if l.onePass != onePassSingle {
+		l, cur := wi.inner(), c.cur
+		if wi.onePass != onePassSingle {
 			c.multiWrite = true // sqlite3MultiWrite (delete.c 532)
 		}
-		if l.deferred {
-			c.emit(vdbe.Op{Opcode: vdbe.OpFinishSeek, P1: l.cur})
+		if wi.deferred {
+			c.emit(vdbe.Op{Opcode: vdbe.OpFinishSeek, P1: cur})
 		}
 		iKey := c.newReg()
-		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: l.cur, P2: iKey})
+		c.emit(vdbe.Op{Opcode: vdbe.OpRowid, P1: cur, P2: iKey})
 		loop, next := 0, 0
-		switch l.onePass {
+		switch wi.onePass {
 		case onePassMulti:
-			c.openIndexesOnce(t, l.cur, nil, l.atIx)
+			c.openIndexesOnce(t, cur, nil, l.atIx)
 		case onePassSingle:
-			c.openIndexes(t, l.cur, nil, l.atIx)
+			c.openIndexes(t, cur, nil, l.atIx)
 		default:
 			c.emit(vdbe.Op{Opcode: vdbe.OpRowSetAdd, P1: iRowSet, P2: iKey})
-			c.whereEnd(l)
-			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: l.cur, P2: int(t.Root), P4: len(t.Columns), Comment: t.Name})
-			c.openIndexes(t, l.cur, nil, -1)
+			c.whereEnd(wi)
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: cur, P2: int(t.Root), P4: len(t.Columns), Comment: t.Name})
+			c.openIndexes(t, cur, nil, -1)
 			loop = c.emit(vdbe.Op{Opcode: vdbe.OpRowSetRead, P1: iRowSet, P3: iKey})
 			next = c.newLabel()
-			c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: l.cur, P2: next, P3: iKey})
+			c.emit(vdbe.Op{Opcode: vdbe.OpNotExists, P1: cur, P2: next, P3: iKey})
 		}
-		c.deleteIndexes(t, l.cur, nil, l.atIx)
-		last := c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: l.cur, P2: vdbe.FlagNChange, P4: t.Name})
+		c.deleteIndexes(t, cur, nil, l.atIx)
+		last := c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: cur, P2: vdbe.FlagNChange, P4: t.Name})
 		if l.atIx >= 0 {
 			last = c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: l.idxCur})
 		}
-		if l.onePass == onePassMulti {
+		if wi.onePass == onePassMulti {
 			// The cursor of the loop goes on from the row deleted.
 			c.ops[last].P5 = vdbe.FlagSavePosition
 		}
-		if l.onePass != onePassOff {
-			c.whereEnd(l)
+		if wi.onePass != onePassOff {
+			c.whereEnd(wi)
 		} else {
 			c.resolveLabel(next)
 			c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: loop})
