@@ -64,6 +64,15 @@ func vectorField(e *parse.Expr, i int) *parse.Expr {
 	return e.List[i]
 }
 
+// fieldExpr is sqlite3ExprForVectorField: an expression for element i of the
+// row value e.
+func fieldExpr(e *parse.Expr, i int) *parse.Expr {
+	if e.Op == parse.OpSelect {
+		return parse.SelectColumn(e, i, vectorSize(e))
+	}
+	return e.List[i].Copy()
+}
+
 // findInIndex is sqlite3FindInIndex: it opens a cursor on the values on the
 // right of the IN e, or puts them in an ephemeral index. loop is for a loop
 // over the values, which are to be unique, and not for a search among them.

@@ -14,7 +14,7 @@ const rowValueSetup = "CREATE TABLE t(a INT, b, c TEXT COLLATE nocase, d REAL); 
 	"INSERT INTO t VALUES(1, 2, 'x', 1.5), (3, 1, 'Y', 3), (3, NULL, '3', 3), (NULL, 2, NULL, 2), (5, '5', 'X', NULL), (2, x'32', '2', 2);" +
 	"CREATE TABLE u(x, y); INSERT INTO u VALUES(1, 2);"
 
-// TestRowValues compares row values in each place of a statement that takes
+// TestRowValues compares lists of values in each place of a statement that takes
 // one, but for SET.
 func TestRowValues(t *testing.T) {
 	t.Parallel()
@@ -81,6 +81,44 @@ func TestRowValueErrors(t *testing.T) {
 	}
 }
 
+// rowValueIndexed is a copy of the table t of rowValueSetup with indexes.
+const rowValueIndexed = "CREATE TABLE ti(k INTEGER PRIMARY KEY, a INT, b, c TEXT COLLATE nocase, d REAL); INSERT INTO ti SELECT rowid, a, b, c, d FROM t;" +
+	"CREATE INDEX i1 ON ti(a, b, c); CREATE INDEX i2 ON ti(b DESC, a DESC); CREATE INDEX i3 ON ti(c, d); INSERT INTO u VALUES(3, 1); CREATE TABLE r(x, y);"
+
+// TestRowValueSubqueries compares subqueries in the place of row values.
+func TestRowValueSubqueries(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	// The values, and the operators with each.
+	subs := []string{"(SELECT x, y FROM u)", "(SELECT * FROM u ORDER BY x DESC)", "(SELECT y, x FROM u WHERE x > ti.a)", "(SELECT 3, NULL)", "(SELECT 1, 2 WHERE 0)", "(SELECT x COLLATE nocase, y || '' FROM u)"}
+	var stmts []string
+	for i, left := range []string{"(a, b)", "(b, a)", "(k, a)", "(c, d)", "(a, 1)"} {
+		for j, op := range []string{"=", "IS", "<", "<=", ">", ">=", "<>", "IS NOT"} {
+			s := subs[(i+j)%len(subs)]
+			stmts = append(stmts, fmt.Sprintf("SELECT %s %s %s FROM ti", left, op, s), fmt.Sprintf("SELECT * FROM ti WHERE %s %s %s", left, op, s), fmt.Sprintf("SELECT * FROM ti WHERE %s %s %s", subs[(i+j+3)%len(subs)], op, left))
+		}
+	}
+	comparePlans(t, rowValueSetup+rowValueIndexed, append(stmts,
+		// The collation of a column of the subquery counts in BETWEEN and CASE only.
+		"SELECT ('x', 1) = (SELECT c, 1 FROM t LIMIT 1 OFFSET 4), (SELECT c, 1 FROM t LIMIT 1 OFFSET 4) BETWEEN ('x', 1) AND ('x', 1), CASE (SELECT c, 1 FROM t LIMIT 1 OFFSET 4) WHEN ('x', 1) THEN 'y' END",
+		"SELECT (SELECT 1, 2) = (SELECT 1, 2), (SELECT 1, 2) < (SELECT 1, 3), (SELECT * FROM u) = (SELECT * FROM u)", "SELECT a FROM ti WHERE (SELECT 1, 2) = (SELECT 1, 2)", "SELECT (1, 2, 3) > (SELECT *, 2 FROM u), (1, 2) = ((SELECT 1, 2))",
+		"SELECT a, b FROM ti WHERE (a, b) BETWEEN (SELECT 1, 2) AND (SELECT 3, 4)", "SELECT a, b FROM ti WHERE a = 3 AND (b, c) > (SELECT 0, 'a')", "SELECT a, b FROM ti WHERE a = 3 AND (b, c) > (SELECT 1, 'a') ORDER BY b DESC", "SELECT k FROM ti WHERE (k, a) > (SELECT 2, 2) AND (k, a) < (SELECT 5, 9) ORDER BY k DESC",
+		"SELECT k FROM ti WHERE (a, b) = (SELECT 3, 1) OR (b, c) < (SELECT 2, 'y')", "SELECT k FROM ti WHERE (a, b) = (SELECT x, y FROM u WHERE x = ti.k + 1)", "SELECT k FROM ti WHERE (a = 3 OR b = 2) AND (a, b) = (SELECT a, b)", "SELECT count(*), max(a) FROM ti WHERE (a, b) >= (SELECT 2, 0)",
+		"SELECT b, (max(a), b) = (SELECT 3, 1) FROM t GROUP BY b", "SELECT a FROM t GROUP BY a HAVING (a, count(*)) = (SELECT 3, 2)", "SELECT p FROM (SELECT a AS p, b AS q FROM ti) WHERE (p, q) = (SELECT 3, 1)", "SELECT (SELECT x FROM u WHERE (x, y) = (SELECT t.a, t.b)) FROM t",
+		"INSERT INTO u SELECT (a, b) = (SELECT 1, 2), a FROM t", "DELETE FROM ti WHERE (a, b) = (SELECT 3, 1)", "UPDATE ti SET c = 'q' WHERE (b, a) > (SELECT 1, 1)",
+	))
+
+	compareWrites(t, rowValueSetup+rowValueIndexed, []string{
+		"UPDATE t SET (a, b) = (SELECT x, y FROM u)", "UPDATE t SET (b, a) = (SELECT a, b)", "UPDATE t SET (a, b) = (SELECT x, y FROM u WHERE x = t.a)", "UPDATE t SET (a) = (SELECT 7)", "UPDATE t SET (a, b) = (SELECT 1, 2), (c, d) = (SELECT a, b), b = (SELECT max(a) FROM t)", "UPDATE t SET (a, b, a) = (SELECT 1, 2, 3)", "UPDATE t SET (a, b) = ((SELECT 5, 6)) WHERE rowid = 2",
+		"UPDATE ti SET (k, a) = (SELECT k + 10, b)", "UPDATE ti SET (a, k) = (SELECT 1, 99) WHERE k = 11", "UPDATE ti SET (a, b) = (SELECT a + 1, a FROM t WHERE t.a = ti.a) WHERE (a, b) > (SELECT 1, 1)", "UPDATE ti SET (k, a) = (SELECT 'x', 1)", "UPDATE t SET (a, b) = (SELECT * FROM u)",
+		// The number of columns is known after the names.
+		"UPDATE t SET (a, b) = (SELECT 1)", "UPDATE t SET (a) = (SELECT 1, 2)", "UPDATE t SET (a) = (SELECT * FROM u)", "UPDATE t SET (a, b) = (SELECT 1), c = zz", "UPDATE t SET (a, zz) = (SELECT 1)", "UPDATE t SET (zz, a) = (SELECT yy, 1)", "UPDATE t SET (a, b) = (SELECT 1 FROM nosuch), c = zz", "UPDATE t SET (a, b) = (SELECT 1, 2), (c) = (1, 2)", "UPDATE t SET (a, b) = (SELECT 1, 2) + 1",
+		// A subquery with an error counts as one value.
+		"UPDATE t SET (a, b) = (SELECT x COLLATE nosuch = 1, 2 FROM u)", "UPDATE t SET (a) = (SELECT x COLLATE nosuch = 1 FROM u)", "UPDATE t SET c = (SELECT x COLLATE nosuch = 1 FROM u), (a, b) = (SELECT 1, 2)", "UPDATE t SET (a, b) = (SELECT (1, 2), 2)", "DELETE FROM ti WHERE (a, b) = (SELECT (1, 2), 2)", "DELETE FROM ti WHERE (a, b) > (SELECT (1, 2), 2)",
+		"DELETE FROM t WHERE (a, b) = (SELECT 1)", "DELETE FROM t WHERE (a, b, c) = (SELECT *, 1, 2 FROM u)", "DELETE FROM ti WHERE a > (SELECT * FROM u)", "DELETE FROM ti WHERE k > (SELECT * FROM u)", "DELETE FROM ti WHERE k < (SELECT * FROM u)", "DELETE FROM ti WHERE a = (SELECT * FROM u)", "DELETE FROM ti WHERE (a, b) = (SELECT x, y COLLATE nosuch FROM u)", "DELETE FROM t WHERE CASE (a, b) WHEN (SELECT 1) THEN 1 END", "DELETE FROM t WHERE (SELECT * FROM u) = (SELECT * FROM t)",
+	}, func(s, err, want string) { t.Errorf("%s: %s, want %s", s, err, want) })
+}
+
 // rowValueGen writes random expressions with row values.
 type rowValueGen struct{ *rand.Rand }
 
@@ -91,7 +129,11 @@ func (g rowValueGen) vector(n, depth int) string {
 	for i := range s {
 		s[i] = g.scalar(depth)
 	}
-	return "(" + strings.Join(s, ", ") + ")"
+	list := strings.Join(s, ", ")
+	if g.Intn(4) == 0 {
+		return "(SELECT " + list + g.pick("", " FROM u", " FROM u WHERE x = a", " FROM t ORDER BY a DESC", " FROM (SELECT 1 AS a, x AS b, y AS c, 2 AS d, 3 AS rowid FROM u)", " WHERE 0") + ")"
+	}
+	return "(" + list + ")"
 }
 
 func (g rowValueGen) scalar(depth int) string {
@@ -141,7 +183,6 @@ func TestRowValueSet(t *testing.T) {
 		"UPDATE t SET () = (1, 2)", "UPDATE t SET (a, ) = (1, 2)", "UPDATE t SET (a b) = (1, 2)", "UPDATE t SET (a.b) = 1", "UPDATE t SET (a, b)", "UPDATE t SET (a, b) = 1 5", "UPDATE t SET (a, b) = 1, c 5", "UPDATE t SET (a, b) = 1, (a) = (1, 2)", "UPDATE t SET (a, b) = 1, !", "UPDATE t SET (select, b) = (1, 2)",
 		"UPDATE t SET (" + names(2000, "a") + ") = (" + names(2000, "1") + ")", "UPDATE t SET (" + names(2000, "a") + ") = (" + names(2000, "1") + "), b = 1",
 	}, func(s, err, want string) { t.Errorf("%s: %s", s, err) })
-	expectRefused(t, sqlitecli.NewDB(t, setup), "UPDATE t SET (a, b) = (SELECT 1, 2)", "to a subquery")
 }
 
 var (
@@ -163,10 +204,11 @@ func TestRowValuesRandom(t *testing.T) {
 				for !strings.Contains(x, ",") { // no row value, or a number ORDER BY takes for a column
 					x = g.scalar(1 + g.Intn(3))
 				}
-				stmts = append(stmts, g.pick("SELECT "+x+" FROM t", "SELECT "+x+", "+g.scalar(2)+" FROM t", "SELECT a FROM t ORDER BY "+x+", rowid", "SELECT "+x+", count(*) FROM t GROUP BY 1", "SELECT max(a), sum("+x+") FROM t", "INSERT INTO u SELECT "+x+", a FROM t", "UPDATE t SET b = "+x+" WHERE a = 2",
-					"UPDATE t SET (b, a) = ("+x+", "+g.scalar(2)+") WHERE a = 2", "UPDATE t SET (a, b) = "+g.vector(2, 2)))
+				stmts = append(stmts, g.pick("SELECT "+x+" FROM t", "SELECT "+x+", "+g.scalar(2)+" FROM t", "SELECT a FROM t ORDER BY "+x+", rowid", "SELECT "+x+", count(*) FROM t GROUP BY 1", "SELECT max(a), sum("+x+") FROM t", "INSERT INTO r SELECT "+x+", a FROM t", "UPDATE t SET b = "+x+" WHERE a = 2",
+					"UPDATE t SET (b, a) = ("+x+", "+g.scalar(2)+") WHERE a = 2", "UPDATE t SET (a, b) = "+g.vector(2, 2),
+					"SELECT a, b FROM ti WHERE "+x, "SELECT a, b FROM ti WHERE "+g.pick("(a, b)", "(b, a)", "(c, d)", "(rowid, b)")+g.pick(" = ", " IS ", " < ", " >= ")+g.pick("(SELECT x, y FROM u)", "(SELECT x, y FROM u WHERE x = a)", "(SELECT 3, 1)", g.vector(2, 1))+g.pick("", " AND a = 3", " OR b = 2", " ORDER BY a", " ORDER BY b DESC")))
 			}
-			comparePlans(t, rowValueSetup, stmts)
+			comparePlans(t, rowValueSetup+rowValueIndexed, stmts)
 		})
 	}
 }

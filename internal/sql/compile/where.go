@@ -234,7 +234,7 @@ func (w *whereClause) commute(e *parse.Expr) {
 // it is, or that its first element is for an inequality, or nil.
 func comparedColumn(e *parse.Expr, op parse.Op) *parse.Expr {
 	e = skipCollate(e)
-	if vectorSize(e) > 1 && (op == parse.OpLt || op == parse.OpLe || op == parse.OpGt || op == parse.OpGe) {
+	if e != nil && e.Op == parse.OpVector && (op == parse.OpLt || op == parse.OpLe || op == parse.OpGt || op == parse.OpGe) {
 		e = e.List[0]
 	}
 	if e == nil || e.Op != parse.OpColumn {
@@ -307,10 +307,11 @@ restart:
 			// eOperator 0: no longer a constraint on the column.
 			t.usesTab, t.single, t.allowed, t.leftCol = false, false, false, false
 		}
-		if n := vectorSize(e.Left); n > 1 && n == vectorSize(e.Right) && (e.Op == parse.OpEq || e.Op == parse.OpIs) && !w.or {
+		if n := vectorSize(e.Left); n > 1 && n == vectorSize(e.Right) && (e.Op == parse.OpEq || e.Op == parse.OpIs) && !w.or &&
+			(e.Left.Op != parse.OpSelect || e.Right.Op != parse.OpSelect) {
 			// A term for each element takes the place of this one.
 			for k := range n {
-				x := w.c.newNode(parse.Expr{Op: e.Op, Left: e.Left.List[k].Copy(), Right: e.Right.List[k].Copy()})
+				x := w.c.newNode(parse.Expr{Op: e.Op, Left: fieldExpr(e.Left, k), Right: fieldExpr(e.Right, k)})
 				w.terms = append(w.terms, term{e: x, parent: -1, slice: true})
 				if err := w.analyze(len(w.terms) - 1); err != nil {
 					return err

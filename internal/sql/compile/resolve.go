@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 
@@ -304,27 +303,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 			return err
 		}
 	}
-	if comparesRowSubquery(e) {
-		r.unsup = errors.New("unsupported: a subquery as a row value")
-		return r.unsup
-	}
 	return nil
-}
-
-// comparesRowSubquery reports whether e compares row values, one of which is
-// a subquery.
-func comparesRowSubquery(e *parse.Expr) bool {
-	n := vectorSize(e.Left)
-	if n == 1 || e.Op == parse.OpIn {
-		return false
-	}
-	same, sub := false, e.Left.Op == parse.OpSelect
-	for _, x := range append([]*parse.Expr{e.Right}, e.List...) {
-		if vectorSize(x) == n {
-			same, sub = true, sub || x.Op == parse.OpSelect
-		}
-	}
-	return same && sub
 }
 
 // subquery resolves the names of the SELECT of e.
