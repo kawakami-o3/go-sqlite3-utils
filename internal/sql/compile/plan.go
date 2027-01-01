@@ -174,6 +174,8 @@ type wherePlan struct {
 	// has the result. inner is that of another loop: it has the rows of
 	// each IN value in the order of the terms.
 	ordered, inner bool
+	// omitted are the tables of the joins that omitLoops left out.
+	omitted uint64
 }
 
 // orderMode is how the ORDER BY of a plan may be satisfied, after the
@@ -202,6 +204,9 @@ type planReq struct {
 	orSub bool
 	// desire is the one-pass loop asked for (whereFlags.desire).
 	desire int
+	// results are the result columns of a query without aggregates
+	// (pResultSet): a join that neither they nor the ORDER BY need is omitted.
+	results []parse.ResultColumn
 }
 
 // orCost is a WhereOrCost: what it costs to find the rows of an alternative of
@@ -435,10 +440,41 @@ func (c *compiler) planLoops(w *whereClause, r planReq) *wherePlan {
 	for i, l := range sol.loops {
 		pl.loops = append(pl.loops, pathLoop{wloop: l, rev: rev>>i&1 != 0})
 	}
+	if r.results != nil && len(r.orderBy) < bms {
+		p.omitLoops(pl, r.results)
+	}
 	if want {
 		pl.nRowOut -= 30
 	}
 	return pl
+}
+
+// omitLoops is whereOmitNoopJoin: it leaves out the loop of a LEFT JOIN that
+// changes no result, because nothing but its ON clause reads the table, and it
+// has one row at most or the rows are made DISTINCT.
+func (p *planner) omitLoops(pl *wherePlan, results []parse.ResultColumn) {
+	w := p.w
+	var used uint64
+	for _, rc := range results {
+		used |= w.usage(rc.Expr)
+	}
+	for _, t := range p.orderBy {
+		used |= w.usage(t.e)
+	}
+	for i := len(pl.loops) - 1; i >= 1; i-- {
+		l := pl.loops[i]
+		if !l.src.left() || !p.want && l.flags&flagOneRow == 0 || used&l.self != 0 ||
+			slices.ContainsFunc(w.terms, func(t term) bool { return t.prereqAll&l.self != 0 && !l.src.accepts(t.e) }) {
+			continue
+		}
+		for k := range w.terms {
+			if t := &w.terms[k]; t.prereqAll&l.self != 0 {
+				t.coded, t.prereqAll = true, 0
+			}
+		}
+		pl.loops = slices.Delete(pl.loops, i, i+1)
+		pl.omitted |= l.self
+	}
 }
 
 // maxOuterRows is the most that the loops around a query count in its plan:
@@ -737,11 +773,16 @@ func (p *planner) covers(src *source, ix *schema.Index, shortCut bool) bool {
 // addAll is whereLoopAddAll: the loops on each table.
 func (p *planner) addAll() {
 	var prior, prereq uint64 // mPrior, mPrereq
+	crossed := false         // hasRightCrossJoin
 	for i, src := range p.tabs() {
 		p.limit += plannerLimitIncr
-		if src.join&parse.JoinCross != 0 {
-			// From here on, the tables stay to the right of those before.
+		if src.join&(parse.JoinOuter|parse.JoinCross) != 0 {
+			// The table stays to the right of those before, and so do all
+			// those after a CROSS JOIN.
 			prereq |= prior
+			crossed = crossed || src.join&parse.JoinCross != 0
+		} else if !crossed {
+			prereq = 0
 		}
 		base := wloop{src: src, self: 1 << i, prereq: prereq}
 		prior |= base.self
@@ -946,6 +987,9 @@ func (w *whereClause) scan(cur, col, mask int, notReady uint64, fits func(e *par
 					}
 				}
 				_, op := t.wo(notReady)
+				if k > 0 && t.e.Has(parse.FlagOuterON) {
+					continue
+				}
 				if op&mask == 0 || fits != nil && op != woNull && !fits(t.comparison()) {
 					continue
 				}
@@ -981,6 +1025,9 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			return
 		}
 		t := &h.wc.terms[h.i]
+		if !src.accepts(t.e) {
+			continue
+		}
 		if (h.op == woNull || t.vnull) && src.notNull(ix, base.nEq) {
 			continue
 		}

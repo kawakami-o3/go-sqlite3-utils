@@ -105,7 +105,12 @@ const (
 	// and EP_InnerON). Expr.Join is the cursor of the table on the right.
 	FlagOuterON
 	FlagInnerON
+	// FlagCanBeNull marks a column of a table that an outer join may put a row
+	// of NULLs in the place of, whatever its NOT NULL (sqlite3's EP_CanBeNull).
+	FlagCanBeNull
 
+	// FlagsON are the marks of an ON clause.
+	FlagsON = FlagOuterON | FlagInnerON
 	// FlagPropagate are the flags an operator takes from its operands
 	// (EP_Propagate).
 	FlagPropagate = FlagCollate | FlagSubquery
@@ -294,9 +299,10 @@ func intLiteral(text string, pos, end int) *Expr {
 	return e
 }
 
-// AlwaysTrue / AlwaysFalse are sqlite3's ExprAlwaysTrue / ExprAlwaysFalse.
-func (e *Expr) AlwaysTrue() bool  { return e.Flags&FlagIsTrue != 0 }
-func (e *Expr) AlwaysFalse() bool { return e.Flags&FlagIsFalse != 0 }
+// AlwaysTrue / AlwaysFalse are sqlite3's ExprAlwaysTrue / ExprAlwaysFalse: not
+// for the ON clause of an outer join.
+func (e *Expr) AlwaysTrue() bool  { return e.Flags&(FlagIsTrue|FlagOuterON) == FlagIsTrue }
+func (e *Expr) AlwaysFalse() bool { return e.Flags&(FlagIsFalse|FlagOuterON) == FlagIsFalse }
 
 // Binding powers, from sqlite3's parse.y precedence declarations.
 const (

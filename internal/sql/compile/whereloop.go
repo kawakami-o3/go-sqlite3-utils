@@ -54,14 +54,19 @@ func (wi *whereInfo) earlyOut() int {
 // whereLevel is a WhereLevel: one of the loops, its labels, and its Next.
 type whereLevel struct {
 	pathLoop
-	// cont is the label that goes on to the next row (addrCont), and halt the
-	// one to go to when the table has no row at all (addrHalt): the end of the
-	// outermost loop. stop is the label at the end of the loop (addrBrk), which
-	// the second pass of a LIKE range follows. nxt is addrNxt: where to go on to
-	// the next value of the innermost IN loop, stop without one.
+	// cont is the label that goes on to the next row (addrCont), and halt the one
+	// to go to when the table has no row at all (addrHalt): the end of the
+	// outermost loop, or of the innermost LEFT JOIN around. stop is the label at
+	// the end of the loop (addrBrk), which the second pass of a LIKE range
+	// follows. nxt is addrNxt: where to go on to the next value of the innermost
+	// IN loop, stop without one.
 	cont, halt, stop, nxt int
 	// notReady are the tables whose loops are inside this one.
 	notReady uint64
+	// leftJoin is the register that is 1 once a LEFT JOIN has found a row for
+	// those of the loops outside (iLeftJoin), or 0 for another loop, and first
+	// where the code for such a row starts (addrFirst).
+	leftJoin, first int
 	// The loop's end: Next or Prev on the table (P5 1) or the index, or for
 	// an OR loop Return to the body's start.
 	loopOp    vdbe.Opcode
@@ -138,7 +143,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 	// The False-WHERE-Term-Bypass: terms that read no table are tested once.
 	for i := range w.terms {
 		t := &w.terms[i]
-		if !t.virtual && t.prereqAll == 0 && (len(w.tabs) == 0 || !t.e.HasSubquery()) {
+		if !t.virtual && !t.coded && t.prereqAll == 0 && (len(w.tabs) == 0 || !t.e.HasSubquery()) {
 			c.ifFalse(t.e, wi.brk, vdbe.JumpIfNull)
 			t.coded = true
 		}
@@ -154,7 +159,9 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 		l := &whereLevel{pathLoop: lp, stop: c.newLabel(), atIx: -1}
 		l.nxt = l.stop
 		wi.levels = append(wi.levels, l)
-		l.halt = wi.levels[0].stop
+		if l.halt = l.stop; i > 0 && !l.src.left() {
+			l.halt = wi.levels[i-1].halt
+		}
 		// An OR loop is one pass only when it may visit a row twice.
 		switch {
 		case l.flags&flagOneRow != 0 && f.desire != onePassOff:
@@ -169,7 +176,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: src.cur, P2: int(src.tab.Root), P4: nColWrite, Comment: src.tab.Name})
 		default:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: src.cur, P2: int(src.tab.Root), P4: src.nColUsed, Comment: src.tab.Name})
-			if i >= 2 {
+			if i >= 2 && l.halt == wi.levels[0].halt {
 				c.emit(vdbe.Op{Opcode: vdbe.OpIfEmpty, P1: src.cur, P2: wi.brk})
 			}
 		}
@@ -178,7 +185,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 		}
 	}
 
-	notReady := ^uint64(0)
+	notReady := ^pl.omitted
 	for _, l := range wi.levels {
 		if l.kind == loopAuto {
 			c.autoIndex(w, l, notReady)
@@ -190,6 +197,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 		wi.cont = l.cont
 		c.codeLoop(w, wi, l, f.dupOK)
 		c.impliedTerms(w, l)
+		c.recordMatch(w, l)
 	}
 	wi.bodyEnd = c.addr()
 	return wi
@@ -205,6 +213,11 @@ func (wi *whereInfo) covering(l *whereLevel) bool {
 // terms that read no table inside of it.
 func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bool) {
 	cur := l.src.cur
+	if l.src.left() && l.self > 1 {
+		// The first table is that of a branch of an OR loop.
+		l.leftJoin = c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: l.leftJoin, Comment: "init LEFT JOIN match flag"})
+	}
 	var orIx *schema.Index
 	switch l.kind {
 	case loopEq, loopIN:
@@ -242,6 +255,9 @@ func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK 
 				wi.untested = true
 				continue
 			}
+			if !w.ready(l, t) {
+				continue
+			}
 			if pass == 1 && !coveredBy(t.e, cur, l.ix) || pass < 3 && t.varSelect {
 				continue
 			}
@@ -265,9 +281,34 @@ func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK 
 	}
 }
 
+// ready is whereExprIsReady: whether t may be tested before the LEFT JOIN of the
+// loop l, if it is one, knows that it has found a row. Only ON clauses are, of
+// the tables whose loops are around.
+func (w *whereClause) ready(l *whereLevel, t *term) bool {
+	return !l.src.left() || t.e.Has(parse.FlagOuterON) && w.mask(t.e.Join)&l.notReady == 0
+}
+
+// recordMatch records that the LEFT JOIN of the loop l has found a row, and then
+// tests the terms that are for its row of NULLs too.
+func (c *compiler) recordMatch(w *whereClause, l *whereLevel) {
+	if l.leftJoin == 0 {
+		return
+	}
+	l.first = c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: l.leftJoin, Comment: "record LEFT JOIN hit"})
+	for i := range w.terms[:w.nBase] {
+		if t := &w.terms[i]; !t.virtual && !t.coded && t.prereqAll&l.notReady == 0 {
+			c.ifFalse(t.e, l.cont, vdbe.JumpIfNull)
+			t.coded = true
+		}
+	}
+}
+
 // impliedTerms tests what follows from a.x = b.y and b.y = 5 before the loop
 // over b: in that over a, a.x = 5.
 func (c *compiler) impliedTerms(w *whereClause, l *whereLevel) {
+	if l.src.left() {
+		return
+	}
 	for i := range w.terms[:w.nBase] {
 		t := &w.terms[i]
 		if t.virtual || t.coded || !t.single || !t.equiv || !t.ownCol(l.src.cur) {
@@ -403,7 +444,7 @@ func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bo
 	if len(w.terms) > 1 {
 		for k := range w.terms {
 			t := &w.terms[k]
-			if k == i || t.virtual || t.coded || t.slice || !w.woAll(k) || t.e.Has(parse.FlagSubquery) {
+			if k == i || t.virtual || t.coded || t.slice || !w.woAll(k) || t.e.Has(parse.FlagSubquery) || !w.ready(l, t) {
 				continue
 			}
 			x := t.e.Copy()
@@ -671,6 +712,9 @@ func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
 	if bigNull {
 		nRange, pastNull = 1, true
 		l.nullReg, l.nullEnd = c.newReg(), c.newLabel()
+		if l.leftJoin != 0 {
+			c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: l.nullReg})
+		}
 	}
 	if nEq <= nKey && rev != desc {
 		start, end = end, start
@@ -886,8 +930,8 @@ func (c *compiler) whereEnd(wi *whereInfo) {
 }
 
 // endLoop is the end of the loop l: the continue label, Next (or the OR
-// loop's Return), the next value of each IN loop, the break label, and the
-// second pass of a LIKE range.
+// loop's Return), the next value of each IN loop, the break label, the second
+// pass of a LIKE range, and the row of NULLs of a LEFT JOIN.
 func (c *compiler) endLoop(l *whereLevel) {
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {
@@ -904,6 +948,10 @@ func (c *compiler) endLoop(l *whereLevel) {
 		in := l.in[i]
 		c.jumpHere(in.top + 1)
 		if in.op != vdbe.OpNoop {
+			if in.nPrefix > 0 && l.leftJoin != 0 {
+				// The row of NULLs has gone through the loops inside.
+				c.emit(vdbe.Op{Opcode: vdbe.OpIfNullRow, P1: in.cur, P2: c.addr() + 2 + b2i(l.earlyOut), P3: in.base})
+			}
 			if in.nPrefix > 0 && l.earlyOut {
 				c.emit(vdbe.Op{Opcode: vdbe.OpIfNoHope, P1: l.idxCur, P2: c.addr() + 2, P3: in.base, P4: in.nPrefix})
 				// A NULL skips it: the values before do not have their
@@ -918,6 +966,35 @@ func (c *compiler) endLoop(l *whereLevel) {
 	if l.likeReg != 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: l.likeReg, P2: l.likeTop})
 	}
+	if l.leftJoin != 0 {
+		c.nullRow(l)
+	}
+}
+
+// nullRow runs the code inside the LEFT JOIN of the loop l for a row of NULLs,
+// if the join has found none.
+func (c *compiler) nullRow(l *whereLevel) {
+	found := c.emit(vdbe.Op{Opcode: vdbe.OpIfPos, P1: l.leftJoin})
+	if l.flags&flagCovering == 0 {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: l.src.cur})
+	}
+	if l.ix != nil {
+		if l.kind == loopOr {
+			c.emit(vdbe.Op{Opcode: vdbe.OpReopenIdx, P1: l.idxCur, P2: int(l.ix.Root), P4: c.indexKeyInfo(l.ix)})
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: l.idxCur})
+	}
+	for _, in := range l.in {
+		if in.op != vdbe.OpNoop {
+			c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: in.cur})
+		}
+	}
+	if l.loopOp == vdbe.OpReturn {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: l.loopP1, P2: l.first})
+	} else {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: l.first})
+	}
+	c.jumpHere(found)
 }
 
 // columnsToIndex makes the code of the loop l up to address end read the

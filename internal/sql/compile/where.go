@@ -179,6 +179,9 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 		}
 		var find func(e *parse.Expr)
 		find = func(e *parse.Expr) {
+			if e.Has(parse.FlagOuterON) {
+				return
+			}
 			if e.Op == parse.OpAnd {
 				find(e.Right)
 				find(e.Left)
@@ -204,7 +207,7 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 			if e.Op != parse.OpColumn {
 				return false
 			}
-			if e.Fixed != nil {
+			if e.Fixed != nil || e.Has(parse.FlagOuterON) {
 				return false
 			}
 			for _, p := range consts {
@@ -238,7 +241,7 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 				return
 			}
 			if e.Op == parse.OpColumn {
-				return // a fixed column: its constant has no columns
+				return // the constant of a fixed column has no columns
 			}
 			walk(e.Left)
 			walk(e.Right)
@@ -336,12 +339,34 @@ func (w *whereClause) inUsage(e *parse.Expr) uint64 {
 	return m
 }
 
-// analyze is exprAnalyze for term i.
+// derived is transferJoinMarkings: ne, which follows from the term e, is of the
+// same ON clause.
+func derived(ne, e *parse.Expr) *parse.Expr {
+	if on := e.Flags & parse.FlagsON; on != 0 {
+		ne.Flags |= on
+		ne.Join = e.Join
+	}
+	return ne
+}
+
+// analyze is exprAnalyze for term i. A term of the ON clause of an outer join
+// counts as one that reads the table on the right, so that it is tested in that
+// loop, and its right side as one that reads all those before (extraRight), so
+// that it is no search of their rows.
 func (w *whereClause) analyze(i int) error {
+	var extraRight uint64
+	defer func() { w.terms[i].prereqRight |= extraRight }()
 restart:
 	t := &w.terms[i]
 	e := t.e
 	t.prereqAll, t.prereqRight = w.usage(e), w.usage(e.Right)
+	outerON := e.Has(parse.FlagOuterON)
+	if outerON {
+		x := w.mask(e.Join)
+		t.prereqAll |= x
+		extraRight = x - 1
+	}
+	prereqAll := t.prereqAll
 	t.varSelect = !eachNode(e, true, func(x *parse.Expr) bool {
 		q, ok := x.Query.(*query)
 		// sqlite3 looks into an IN that is the term, not at it.
@@ -372,10 +397,10 @@ restart:
 			}
 			w.commute(dup)
 			nt := &w.terms[n]
-			nt.prereqRight, nt.prereqAll = prereqLeft, w.usage(dup)
+			nt.prereqRight, nt.prereqAll = prereqLeft|extraRight, prereqAll
 			nt.leftCol, nt.allowed, nt.single, nt.eq = true, true, opAll, opAll && dup.Op == parse.OpEq
 			nt.equiv = equiv
-		} else if e.Op == parse.OpIsNull && !canBeNull(left) {
+		} else if e.Op == parse.OpIsNull && !outerON && !canBeNull(left) {
 			// Only the operator changes: a copy of the term, in a branch of
 			// an OR loop, still reads the table by its left side.
 			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Left: e.Left, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
@@ -386,7 +411,7 @@ restart:
 			(e.Left.Op != parse.OpSelect || e.Right.Op != parse.OpSelect) {
 			// A term for each element takes the place of this one.
 			for k := range n {
-				x := w.c.newNode(parse.Expr{Op: e.Op, Left: fieldExpr(e.Left, k), Right: fieldExpr(e.Right, k)})
+				x := derived(w.c.newNode(parse.Expr{Op: e.Op, Left: fieldExpr(e.Left, k), Right: fieldExpr(e.Right, k)}), e)
 				w.terms = append(w.terms, term{e: x, parent: -1, slice: true})
 				w.nBase = len(w.terms)
 				if err := w.analyze(len(w.terms) - 1); err != nil {
@@ -418,7 +443,7 @@ restart:
 			}
 		}
 	case parse.OpNotNull:
-		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
+		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 && !outerON {
 			// x > NULL, for a search of an index on x.
 			nt := &w.terms[w.add(&parse.Expr{Op: parse.OpGt, Left: l.Copy(), Right: &parse.Expr{Op: parse.OpNull}}, i)]
 			nt.vnull, nt.leftCol, nt.allowed, nt.single = true, true, true, true
@@ -435,7 +460,7 @@ restart:
 			break
 		}
 		for k, op := range []parse.Op{parse.OpGe, parse.OpLe} {
-			ne := w.c.newNode(parse.Expr{Op: op, Left: e.Left.Copy(), Right: e.List[k].Copy()})
+			ne := derived(w.c.newNode(parse.Expr{Op: op, Left: e.Left.Copy(), Right: e.List[k].Copy()}), e)
 			if err := w.analyze(w.add(ne, i)); err != nil {
 				return err
 			}
@@ -541,7 +566,7 @@ func (w *whereClause) orTerm(i int) error {
 	w.terms[i].orWc, w.terms[i].indexable = orWc, indexable
 	if chngToIN != 0 {
 		if in := w.orToIN(orWc, chngToIN); in != nil {
-			if err := w.analyze(w.add(in, i)); err != nil {
+			if err := w.analyze(w.add(derived(in, w.terms[i].e), i)); err != nil {
 				return err
 			}
 		}
@@ -705,7 +730,7 @@ func (w *whereClause) likeTerms(i int) error {
 	}{{parse.OpGe, b1}, {parse.OpLt, b2}} {
 		l := &parse.Expr{Op: parse.OpCollate, Text: coll, Left: left.Copy(), Flags: parse.FlagCollate}
 		ne := &parse.Expr{Op: b.op, Flags: parse.FlagCollate, Left: l, Right: &parse.Expr{Op: parse.OpString, Text: string(b.s)}}
-		idx[n] = w.add(ne, parent)
+		idx[n] = w.add(derived(ne, e), parent)
 		w.terms[idx[n]].likeOpt = true
 	}
 	for _, n := range idx {
@@ -838,9 +863,11 @@ func cstring(s string) string {
 // TERM_LIKECOND instead of TERM_CODED, and is still tested, in an index loop
 // only on the pass over the BLOBs: a range holds strings and BLOBs alike, which
 // the LIKE tells apart. A term that reads a table whose loop is inside that of l
-// stays.
+// stays, and so does one that is not of the ON clause of a LEFT JOIN with the
+// loop l: it is for the row of NULLs too.
 func (w *whereClause) disable(l *whereLevel, i int) {
-	for nLoop := 0; !w.terms[i].coded && w.terms[i].prereqAll&l.notReady == 0; nLoop++ {
+	for nLoop := 0; !w.terms[i].coded && w.terms[i].prereqAll&l.notReady == 0 &&
+		(l.leftJoin == 0 || w.terms[i].e.Has(parse.FlagOuterON)); nLoop++ {
 		if nLoop > 0 && w.terms[i].like {
 			w.terms[i].likeCond = true
 			return

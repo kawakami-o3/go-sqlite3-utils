@@ -292,7 +292,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 			if e.Op == parse.OpNotNull {
 				v = "1"
 			}
-			*e = parse.Expr{Op: parse.OpInteger, Text: v, Pos: e.Pos, End: e.End}
+			*e = parse.Expr{Op: parse.OpInteger, Text: v, Flags: e.Flags & parse.FlagsON, Join: e.Join, Pos: e.Pos, End: e.End}
 			for i, o := 0, r.c.outer; o != nil && i < len(nRef); i, o = i+1, o.next {
 				o.nRef = nRef[i]
 			}
@@ -446,6 +446,9 @@ func (m columnMatch) bind(e *parse.Expr) bool {
 	switch {
 	case m.n == 1:
 		m.src.bindColumn(e, m.col)
+		if m.src.join&(parse.JoinLeft|parse.JoinLTORJ) != 0 {
+			e.Flags |= parse.FlagCanBeNull
+		}
 	case m.full != nil && len(m.full) == m.n-1:
 		*e = parse.Expr{Op: opCoalesce, List: append(m.full, m.src.columnExpr(m.col)), Flags: e.Flags, Join: e.Join,
 			Pos: e.Pos, End: e.End, Height: e.Height}
@@ -524,10 +527,10 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		if e.Flags&parse.FlagQuoted == 0 {
 			switch parse.FoldName(e.Column) {
 			case "true":
-				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "true", Column: e.Column, Flags: parse.FlagIsTrue, Pos: e.Pos, End: e.End}
+				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "true", Column: e.Column, Flags: parse.FlagIsTrue | e.Flags&parse.FlagsON, Join: e.Join, Pos: e.Pos, End: e.End}
 				return nil
 			case "false":
-				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Column: e.Column, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
+				*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Column: e.Column, Flags: parse.FlagIsFalse | e.Flags&parse.FlagsON, Join: e.Join, Pos: e.Pos, End: e.End}
 				return nil
 			}
 		}

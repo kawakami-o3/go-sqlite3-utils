@@ -522,6 +522,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		}
 		return errJoin
 	}
+	q.reduceJoins()
 	if err := c.flatten(q); err != nil {
 		return err
 	}
@@ -661,7 +662,7 @@ func (c *compiler) plainSelect(q *query, o *selOut, limit *parse.Expr, dterms []
 	if w == nil {
 		return false
 	}
-	pl := c.plan(w, planReq{orderBy: q.terms, limit: limit, nCols: len(q.cols), distinct: dterms})
+	pl := c.plan(w, planReq{orderBy: q.terms, limit: limit, nCols: len(q.cols), distinct: dterms, results: q.cols})
 	q.nRow = min(q.nRow, pl.nRowOut)
 	if o.dist != nil {
 		o.dist.kind = pl.distinct
@@ -964,7 +965,7 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
 		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound, vdbe.OpGosub,
 		vdbe.OpRowSetTest, vdbe.OpJump, vdbe.OpNoConflict,
-		vdbe.OpIdxGT, vdbe.OpIdxLT, vdbe.OpIdxGE, vdbe.OpIfNoHope, vdbe.OpFilter, vdbe.OpIfEmpty:
+		vdbe.OpIdxGT, vdbe.OpIdxLT, vdbe.OpIdxGE, vdbe.OpIfNoHope, vdbe.OpFilter, vdbe.OpIfEmpty, vdbe.OpIfNullRow:
 		return true
 	}
 	return false

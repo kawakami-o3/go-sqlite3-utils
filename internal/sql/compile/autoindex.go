@@ -15,7 +15,7 @@ import (
 // tables notReady are read.
 func (w *whereClause) drivesIndex(src *source, t *term, notReady uint64) (col int, ok bool) {
 	col, op := t.wo(notReady)
-	if op&(woEq|woIs) == 0 || col < 0 || !t.ownCol(src.cur) || !indexAffinityOK(t.e, colAffinity(src.tab.Columns[col].Affinity)) {
+	if !src.accepts(t.e) || op&(woEq|woIs) == 0 || col < 0 || !t.ownCol(src.cur) || !indexAffinityOK(t.e, colAffinity(src.tab.Columns[col].Affinity)) {
 		return col, false
 	}
 	// columnIsGoodIndexCandidate.
@@ -41,7 +41,7 @@ func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
 	bloom := true
 	for i := range w.terms {
 		wt := &w.terms[i]
-		if !wt.virtual && singleTable(wt.e, src.cur) {
+		if !wt.virtual && singleTable(wt.e, src) {
 			partial = c.and(partial, wt.e.Copy())
 		}
 		col, ok := w.drivesIndex(src, wt, notReady)
@@ -121,13 +121,18 @@ func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
 		src.co = nil
 	} else {
 		c.emit(vdbe.Op{Opcode: vdbe.OpNext, P1: src.cur, P2: top + 1, P5: 1})
+		if src.left() {
+			c.jumpHere(top)
+		}
 	}
 	c.jumpHere(once)
 	l.wloop = lp
 }
 
 // singleTable is sqlite3ExprIsSingleTableConstraint without subqueries: e reads
-// no table but that of cursor cur, and calls no function whose value may change.
-func singleTable(e *parse.Expr, cur int) bool {
-	return tableConst(e, cur) && eachNode(e, false, func(e *parse.Expr) bool { return e.Query == nil })
+// no table but src, calls no function whose value may change, and is not of the
+// ON clause of another LEFT JOIN.
+func singleTable(e *parse.Expr, src *source) bool {
+	cur := src.cur
+	return src.accepts(e) && src.left() == e.Has(parse.FlagOuterON) && tableConst(e, cur) && eachNode(e, false, func(e *parse.Expr) bool { return e.Query == nil })
 }

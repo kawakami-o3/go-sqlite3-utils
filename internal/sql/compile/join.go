@@ -48,10 +48,90 @@ func (s *scope) sources() []*source {
 	return append([]*source{&s.source}, s.rest...)
 }
 
-// plainJoin reports whether q is a join that can be coded: of tables, without
-// outer joins.
+// plainJoin reports whether q is a join that can be coded: of tables, without a
+// RIGHT or FULL JOIN.
 func (q *query) plainJoin() bool {
-	return !slices.ContainsFunc(q.sources(), func(s *source) bool { return s.sub != nil || s.join&parse.JoinOuter != 0 })
+	return !slices.ContainsFunc(q.sources(), func(s *source) bool { return s.sub != nil || s.join&parse.JoinRight != 0 })
+}
+
+// left reports whether s is on the right of a LEFT JOIN.
+func (s *source) left() bool { return s.join&parse.JoinLeft != 0 }
+
+// accepts is constraintCompatibleWithOuterJoin: whether the term e may choose
+// the rows of s. For the table of a LEFT JOIN, only its ON clause does.
+func (s *source) accepts(e *parse.Expr) bool {
+	return !s.left() || e.Has(parse.FlagOuterON) && e.Join == s.cur
+}
+
+// reduceJoins is the outer join strength reduction (tag-select-0220): a LEFT
+// JOIN whose row of NULLs the WHERE never lets through is an inner join.
+func (q *query) reduceJoins() {
+	for _, s := range q.rest {
+		if s.left() && impliesNonNullRow(q.where, s.cur) {
+			s.join &^= parse.JoinLeft | parse.JoinOuter
+			unsetJoinExpr(q.where, s.cur)
+		}
+	}
+}
+
+// impliesNonNullRow is sqlite3ExprImpliesNonNullRow: e is true only if a column
+// of the table of cursor cur is not NULL.
+func impliesNonNullRow(e *parse.Expr, cur int) bool {
+	e = skipCollate(e)
+	if e == nil {
+		return false
+	}
+	if e.Op == parse.OpNotNull {
+		e = e.Left
+	} else {
+		for ; e.Op == parse.OpAnd; e = e.Right {
+			if impliesNonNullRow(e.Left, cur) {
+				return true
+			}
+		}
+	}
+	return needsRow(e, cur)
+}
+
+// needsRow is impliesNotNullRow: e is NULL if the columns of the table of cursor
+// cur are.
+func needsRow(e *parse.Expr, cur int) bool {
+	if e == nil || e.Has(parse.FlagOuterON) {
+		return false
+	}
+	switch e.Op {
+	case parse.OpIsNot, parse.OpIsNull, parse.OpNotNull, parse.OpIs, parse.OpVector, parse.OpFunction, parse.OpTruth, parse.OpCase:
+		return false
+	case parse.OpColumn:
+		return e.Cursor == cur
+	case parse.OpAnd, parse.OpOr:
+		return needsRow(e.Left, cur) && needsRow(e.Right, cur)
+	case parse.OpIn:
+		return e.Query == nil && needsRow(e.Left, cur)
+	case parse.OpBetween:
+		return needsRow(e.Left, cur) || needsRow(e.List[0], cur) && needsRow(e.List[1], cur)
+	}
+	return needsRow(e.Left, cur) || needsRow(e.Right, cur)
+}
+
+// unsetJoinExpr is unsetJoinExpr: the ON clause of the table of cursor cur is
+// that of an inner join, and the columns of the table are NULL only if they
+// have a NULL. Like sqlite3, it does not look into lists but for arguments.
+func unsetJoinExpr(e *parse.Expr, cur int) {
+	for ; e != nil; e = e.Right {
+		if e.Has(parse.FlagOuterON) && e.Join == cur {
+			e.Flags = e.Flags&^parse.FlagsON | parse.FlagInnerON
+		}
+		if e.Op == parse.OpColumn && e.Cursor == cur {
+			e.Flags &^= parse.FlagCanBeNull
+		}
+		if e.Op == parse.OpFunction {
+			for _, x := range e.List {
+				unsetJoinExpr(x, cur)
+			}
+		}
+		unsetJoinExpr(e.Left, cur)
+	}
 }
 
 // columnIndex is sqlite3ColumnIndex: the column called name, or -1.
@@ -126,6 +206,8 @@ func (c *compiler) processJoin(q *query) error {
 				if len(list) > 1 {
 					e = &parse.Expr{Op: opCoalesce, List: list, Height: 2}
 				}
+			} else if right.left() {
+				e.Flags |= parse.FlagCanBeNull
 			}
 			eq := c.newNode(parse.Expr{Op: parse.OpEq, Left: e, Right: right.columnExpr(rightCol)})
 			eq.Flags |= flag
