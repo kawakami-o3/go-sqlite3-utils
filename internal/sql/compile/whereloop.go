@@ -30,7 +30,10 @@ type whereInfo struct {
 	// deferred is WhereInfo.bDeferredSeek.
 	deferred bool
 	// orSub is whereFlags.orSub.
-	orSub     bool
+	orSub bool
+	// untested is untestedTerms: a term of a branch of an OR loop reads a
+	// table whose loop is inside of it.
+	untested  bool
 	queryLoop int // that of the compiler outside of the loops
 }
 
@@ -232,8 +235,14 @@ func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK 
 		}
 		for i := range w.terms {
 			t := &w.terms[i]
-			if t.virtual || t.coded || t.prereqAll&l.notReady != 0 ||
-				pass == 1 && !coveredBy(t.e, cur, l.ix) || pass < 3 && t.varSelect {
+			if t.virtual || t.coded {
+				continue
+			}
+			if t.prereqAll&l.notReady != 0 {
+				wi.untested = true
+				continue
+			}
+			if pass == 1 && !coveredBy(t.e, cur, l.ix) || pass < 3 && t.varSelect {
 				continue
 			}
 			skip := -1
@@ -264,17 +273,9 @@ func (c *compiler) impliedTerms(w *whereClause, l *whereLevel) {
 		if t.virtual || t.coded || !t.single || !t.equiv || !t.ownCol(l.src.cur) {
 			continue
 		}
-		// sqlite3WhereFindTerm: a term without tables, or else the first.
-		hits := w.scan(l.src.cur, t.col().ColIdx, woEq|woIs|woIn, l.notReady|l.self, nil)
-		if len(hits) == 0 {
+		alt := w.findTerm(l.src.cur, t.col().ColIdx, woEq|woIs|woIn, l.notReady|l.self)
+		if alt == nil {
 			continue
-		}
-		alt := &w.terms[hits[0].i]
-		for _, h := range hits {
-			if x := &w.terms[h.i]; x.prereqRight == 0 && h.op != woIn {
-				alt = x
-				break
-			}
 		}
 		if q, ok := alt.e.Query.(*query); alt.coded || alt.e.Has(parse.FlagCollate) || ok && len(q.cols) > 1 {
 			continue
@@ -368,6 +369,10 @@ func (c *compiler) rowidLoop(w *whereClause, l *whereLevel) {
 // branch from being visited again. The loop ends with the Return that
 // whereEnd codes.
 //
+// In a branch, the tables of the loops around l are like constants. Those of the
+// loops inside l are not: if a branch has terms that read them, the OR term is
+// still to be tested.
+//
 // The branches on an index share a cursor. If they all are on the same index,
 // orLoop returns it (pCoveringIdx): the body can read its columns from there.
 func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bool) *schema.Index {
@@ -384,6 +389,13 @@ func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bo
 		regRowid = c.newReg()
 	}
 	iRetInit := c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: regReturn})
+	tabs, untested := w.tabs, false
+	if len(wi.levels) > 1 {
+		tabs = nil // pOrTab
+		for _, x := range wi.levels[slices.Index(wi.levels, l):] {
+			tabs = append(tabs, x.src)
+		}
+	}
 
 	// The other terms a loop may use, copied once for all branches
 	// (pAndExpr).
@@ -413,7 +425,7 @@ func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bo
 		if and != nil {
 			e = &parse.Expr{Op: parse.OpAnd, Left: e, Right: and}
 		}
-		sub := &whereClause{c: c, tabs: w.tabs, top: true}
+		sub := &whereClause{c: c, tabs: tabs, top: true}
 		sub.split(e)
 		if err := sub.analyzeAll(); err != nil {
 			c.fail(err)
@@ -445,6 +457,7 @@ func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bo
 		} else {
 			cov = nil
 		}
+		untested = untested || sl.untested
 		wi.deferred = wi.deferred || sl.deferred
 		c.whereEnd(sl)
 	}
@@ -452,7 +465,9 @@ func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bo
 	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: l.stop})
 	c.resolveLabel(iLoopBody)
 	l.loopOp, l.loopP1, l.loopStart = vdbe.OpReturn, regReturn, c.addr()
-	w.disable(l, i)
+	if !untested {
+		w.disable(l, i)
+	}
 	l.idxCur = covCur
 	return cov
 }

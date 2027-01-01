@@ -63,7 +63,7 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool)
 	switch {
 	case e.Op == parse.OpColumn || e.Op == opAggColumn:
 		if slices.ContainsFunc(c.sources(), func(s *source) bool { return s.cur == e.Cursor }) {
-			a.column(e)
+			c.aggColumn(a, e)
 		}
 		return
 	case e.Has(parse.FlagAgg) && !inArgs && e.AggDepth == depth && e.AggInfo == nil:
@@ -97,15 +97,17 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool)
 	}
 }
 
-// column is findOrCreateAggInfoColumn. (The limit on the number of terms
-// is not reached: a table has no more columns.)
-func (a *aggInfo) column(e *parse.Expr) {
+// aggColumn is findOrCreateAggInfoColumn.
+func (c *compiler) aggColumn(a *aggInfo, e *parse.Expr) {
 	e.Op, e.AggInfo = opAggColumn, a
 	for i, col := range a.cols {
-		if col.e.ColIdx == e.ColIdx {
+		if col.e.ColIdx == e.ColIdx && col.e.Cursor == e.Cursor {
 			e.Agg = i
 			return
 		}
+	}
+	if len(a.cols) > maxAggTerms {
+		c.fail(fmt.Errorf("more than %d aggregate terms", maxAggTerms))
 	}
 	col := aggCol{e: e, sorterCol: -1}
 	for j, t := range a.group {
@@ -222,7 +224,7 @@ func (c *compiler) assignAggRegs(a *aggInfo) {
 
 // simpleCount is isSimpleCount: SELECT count(*) FROM table.
 func (c *compiler) simpleCount(q *query, a *aggInfo) bool {
-	if c.tab == nil || c.tab.IsView || q.where != nil || q.having != nil || len(q.cols) != 1 || len(a.funcs) != 1 {
+	if c.tab == nil || c.tab.IsView || c.rest != nil || q.where != nil || q.having != nil || len(q.cols) != 1 || len(a.funcs) != 1 {
 		return false
 	}
 	e := q.cols[0].Expr

@@ -184,7 +184,8 @@ type orderMode int
 const (
 	groupByMode    orderMode = 1 << iota // terms in any order and direction
 	distinctByMode                       // terms in any order
-	minMaxMode                           // a rowid IN the loop uses satisfies the rowid
+	minMaxMode                           // a term fixed by an IN the loop uses is satisfied
+	innerMode                            // WHERE_ORDERBY_LIMIT: so it is, and only the last loop counts
 )
 
 // planReq is what the caller of sqlite3WhereBegin passes for planning.
@@ -203,23 +204,45 @@ type planReq struct {
 	desire int
 }
 
-// orCost is a WhereOrSet of a query on one table: at most one entry.
+// orCost is a WhereOrCost: what it costs to find the rows of an alternative of
+// an OR once the loops over the tables prereq are around it.
 type orCost struct {
-	n          int
+	prereq     uint64
 	rRun, nOut int
 }
 
+// orSet is a WhereOrSet: the best costs, up to three (N_OR_COST).
+type orSet []orCost
+
 // insert is whereOrInsert.
-func (s *orCost) insert(rRun, nOut int) {
-	switch {
-	case s.n == 0:
-		s.n, s.rRun, s.nOut = 1, rRun, nOut
-	case rRun <= s.rRun:
-		s.rRun = rRun
-		if s.nOut > nOut {
-			s.nOut = nOut
+func (s *orSet) insert(n orCost) {
+	at := -1
+	for i, x := range *s {
+		if n.rRun <= x.rRun && n.prereq&x.prereq == n.prereq {
+			at = i
+			break
+		}
+		if x.rRun <= n.rRun && x.prereq&n.prereq == x.prereq {
+			return
 		}
 	}
+	if at < 0 {
+		if len(*s) < 3 {
+			*s = append(*s, n)
+			return
+		}
+		at = 0
+		for i, x := range *s {
+			if (*s)[at].rRun > x.rRun {
+				at = i
+			}
+		}
+		if (*s)[at].rRun <= n.rRun {
+			return
+		}
+	}
+	n.nOut = min(n.nOut, (*s)[at].nOut)
+	(*s)[at] = n
 }
 
 // planner is a WhereLoopBuilder with the parts of the WhereInfo it reads.
@@ -233,7 +256,7 @@ type planner struct {
 	iLimit   int
 	nCols    int
 	loops    []*wloop // pWInfo->pLoops, in list order
-	orSet    *orCost  // pOrSet: in an OR alternative, only costs are kept
+	orSet    *orSet   // pOrSet: in an OR alternative, only costs are kept
 	limit    int      // iPlanLimit: how many loops insert may still take
 	limitHit bool
 	noIndex  bool   // no index may be used
@@ -241,8 +264,21 @@ type planner struct {
 	onePass  bool   // WHERE_ONEPASS_DESIRED
 	query    *query // pSelect, or nil
 	nRow     int    // how often the plan runs, up to maxOuterRows
+	// lastSortIdx is the sortIdx of the last loop made. sqlite3 does not set
+	// that of a loop on an automatic index, which has the one left from the
+	// table before.
+	lastSortIdx int
 	// starDone and starUsed are bStarDone and bStarUsed, see maxPaths.
 	starDone, starUsed bool
+}
+
+// tabs are the tables to loop over: for a branch of an OR loop, only the first
+// one of the clause.
+func (p *planner) tabs() []*source {
+	if p.orSub {
+		return p.w.tabs[:1]
+	}
+	return p.w.tabs
 }
 
 // indexes are those of src that may be used.
@@ -340,28 +376,31 @@ func (c *compiler) planLoops(w *whereClause, r planReq) *wherePlan {
 			}
 		}
 	}
-	sol, rev := p.solve(0), uint64(0)
+	sol := p.solve(0)
+	rev := uint64(0)
 	if p.orderBy != nil {
-		best := sol.loops[0] // the query is on one table
-		if p.mode&distinctByMode == 0 && best.kind == loopIndex && best.flags&flagOneRow == 0 {
+		if p.mode&distinctByMode == 0 {
 			// The first pass looks for an ordered inner loop too, which may
-			// leave WHERE_BIGNULL_SORT on its loop.
-			p.orderedBy(best, p.orderBy, minMaxMode)
+			// leave WHERE_BIGNULL_SORT on it.
+			p.innerOrder(sol)
 		}
-		// whereInterstageHeuristic: after an equality or IN loop, the
-		// loops without a constraint are left out of the second pass.
-		if best.flags&(flagEq|flagIn|flagNull) != 0 {
+		// whereInterstageHeuristic: of the tables that the outermost loops
+		// search by an equality or IN, the loops without a constraint are left
+		// out of the second pass.
+		for _, best := range sol.loops {
+			if best.flags&(flagEq|flagIn|flagNull) == 0 {
+				break
+			}
 			for _, l := range p.loops {
-				if !l.constraint() && l.kind != loopAuto {
+				if l.src == best.src && !l.constraint() && l.kind != loopAuto {
 					l.disabled = true
 				}
 			}
 		}
 		sol = p.solve(max(sol.nRow, 0) + 1)
-		best = sol.loops[0]
 		isOrdered := sol.ordered
 		if p.want && p.mode&distinctByMode == 0 && pl.distinct == distinctUnordered {
-			if n, _ := p.orderedBy(best, r.distinct, distinctByMode); n == len(r.distinct) {
+			if n, _ := p.orderedBy(sol.loops, r.distinct, distinctByMode); n == len(r.distinct) {
 				pl.distinct = distinctOrdered
 			}
 		}
@@ -373,15 +412,15 @@ func (c *compiler) planLoops(w *whereClause, r planReq) *wherePlan {
 		} else {
 			rev = sol.rev
 			pl.ordered = p.mode&minMaxMode != 0 && isOrdered == 1
-			if isOrdered <= 0 && best.kind == loopIndex && best.flags&flagOneRow == 0 {
-				if n, back := p.orderedBy(best, p.orderBy, minMaxMode); n == len(p.orderBy) { // WHERE_ORDERBY_LIMIT
-					pl.inner, rev = true, uint64(b2i(back))
+			if isOrdered <= 0 {
+				if back, ok := p.innerOrder(sol); ok {
+					pl.inner, rev = true, back
 				}
 			}
 		}
 		if r.sortByGroup && isOrdered == len(p.orderBy) {
-			if n, back := p.orderedBy(best, p.orderBy, 0); n == len(p.orderBy) {
-				pl.sorted, rev = true, uint64(b2i(back))
+			if n, back := p.orderedBy(sol.loops, p.orderBy, 0); n == len(p.orderBy) {
+				pl.sorted, rev = true, back
 			}
 		}
 	}
@@ -520,7 +559,7 @@ func (p *planner) insert(l *wloop) {
 	p.adjustCost(l)
 	if p.orSet != nil {
 		if len(l.terms) > 0 {
-			p.orSet.insert(l.rRun, l.nOut)
+			p.orSet.insert(orCost{l.prereq, l.rRun, l.nOut})
 		}
 		return
 	}
@@ -698,7 +737,7 @@ func (p *planner) covers(src *source, ix *schema.Index, shortCut bool) bool {
 // addAll is whereLoopAddAll: the loops on each table.
 func (p *planner) addAll() {
 	var prior, prereq uint64 // mPrior, mPrereq
-	for i, src := range p.w.tabs {
+	for i, src := range p.tabs() {
 		p.limit += plannerLimitIncr
 		if src.join&parse.JoinCross != 0 {
 			// From here on, the tables stay to the right of those before.
@@ -720,6 +759,7 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 		p.addAutoIndexes(wc, base)
 	}
 	sortIdx := p.sortIdx(src, 0, nil)
+	p.lastSortIdx = sortIdx
 	scan := base
 	scan.kind, scan.sortIdx, scan.rRun, scan.nOut = loopScan, sortIdx, rows+16, rows
 	p.outputAdjust(wc, &scan)
@@ -729,6 +769,7 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 	p.addSearches(wc, nil, search, 0)
 	for i, ix := range p.indexes(src) {
 		sortIdx := p.sortIdx(src, i+1, ix)
+		p.lastSortIdx = sortIdx
 		base := base
 		base.kind, base.ix, base.nOut = loopIndex, ix, rowLogEst
 		covering := p.covers(src, ix, false)
@@ -769,7 +810,7 @@ func (p *planner) addAutoIndexes(wc *whereClause, base wloop) {
 			continue
 		}
 		const nOut = 43 // 20 rows
-		p.insert(&wloop{kind: loopAuto, src: src, self: base.self, prereq: base.prereq | wt.prereqRight,
+		p.insert(&wloop{kind: loopAuto, src: src, self: base.self, prereq: base.prereq | wt.prereqRight, sortIdx: p.lastSortIdx,
 			terms: []lterm{{wt, i}}, nEq: 1,
 			rSetup: max(rLogSize+rows+setup, 0), rRun: logEstAdd(rLogSize, nOut), nOut: nOut})
 	}
@@ -1179,7 +1220,7 @@ func (p *planner) addOr(wc *whereClause, base wloop) {
 		if t.orWc == nil || t.indexable&base.self == 0 {
 			continue
 		}
-		var sum orCost
+		var sum orSet
 		once := true
 		for k := range t.orWc.terms {
 			ot := &t.orWc.terms[k]
@@ -1192,26 +1233,31 @@ func (p *planner) addOr(wc *whereClause, base wloop) {
 			default:
 				continue
 			}
-			var cur orCost
+			var cur orSet
 			saved := p.orSet
 			p.orSet = &cur
 			p.addBtree(sub, base)
 			p.addOr(sub, base)
 			p.orSet = saved
-			if cur.n == 0 {
-				sum.n = 0
+			if once && cur != nil {
+				sum, once = cur, false
+				continue
+			}
+			prev := sum
+			sum = nil
+			for _, a := range prev {
+				for _, b := range cur {
+					sum.insert(orCost{a.prereq | b.prereq, logEstAdd(a.rRun, b.rRun), logEstAdd(a.nOut, b.nOut)})
+				}
+			}
+			if cur == nil {
 				break
 			}
-			if once {
-				sum, once = cur, false
-			} else {
-				sum = orCost{n: 1, rRun: logEstAdd(sum.rRun, cur.rRun), nOut: logEstAdd(sum.nOut, cur.nOut)}
-			}
 		}
-		if sum.n > 0 && len(p.w.tabs) > 1 {
-			p.c.setUnsupported(errors.New("unsupported: joins with an OR that indexes could find"))
-		} else if sum.n > 0 {
-			p.insert(&wloop{kind: loopOr, src: base.src, self: base.self, eq: lterm{t, i}, terms: []lterm{{t, i}}, rRun: sum.rRun + 1, nOut: sum.nOut})
+		p.lastSortIdx = 0
+		for _, x := range sum {
+			p.insert(&wloop{kind: loopOr, src: base.src, self: base.self, prereq: x.prereq,
+				eq: lterm{t, i}, terms: []lterm{{t, i}}, rRun: x.rRun + 1, nOut: x.nOut})
 		}
 	}
 }
@@ -1239,15 +1285,14 @@ func (p *path) worse(x *path, l *wloop) bool {
 
 // solve is wherePathSolver: the order of the tables, with a loop on each, of the
 // least cost. It extends the best paths found so far by each loop that can
-// follow. With nRowEst 0 the ORDER BY is ignored; one is only for a query on one
-// table.
+// follow. With nRowEst 0 the ORDER BY is ignored.
 func (p *planner) solve(nRowEst int) *path {
 	nOrderBy := 0
 	if p.orderBy != nil && nRowEst != 0 {
 		nOrderBy = len(p.orderBy)
 	}
 	sortCost := map[int]int{}
-	nLoop := len(p.w.tabs)
+	nLoop := len(p.tabs())
 	mxChoice := p.maxPaths()
 	from := []*path{{nRow: p.nRow}}
 	if nOrderBy > 0 {
@@ -1268,8 +1313,7 @@ func (p *planner) solve(nRowEst int) *path {
 				}
 				n.unsort = logEstAdd(n.unsort, f.unsort)
 				if n.ordered < 0 {
-					ordered, rev := p.orderedBy(l, p.orderBy, p.mode)
-					n.ordered, n.rev = ordered, uint64(b2i(rev))
+					n.ordered, n.rev = p.orderedBy(append(slices.Clip(f.loops), l), p.orderBy, p.mode)
 				}
 				if n.ordered >= 0 && n.ordered < nOrderBy {
 					if _, ok := sortCost[n.ordered]; !ok {
@@ -1317,7 +1361,7 @@ func (p *planner) solve(nRowEst int) *path {
 // three or more others are joined to (the fact table of a star query) is to come
 // before them, so a scan of one of those is made to cost more.
 func (p *planner) maxPaths() int {
-	tabs := p.w.tabs
+	tabs := p.tabs()
 	switch n := len(tabs); {
 	case n <= 1:
 		return 1
@@ -1408,68 +1452,93 @@ func (p *planner) sortingCost(nRow, nOrderBy, nSorted int) int {
 	return cost + estLog(nRow)
 }
 
-// orderedBy is wherePathSatisfiesOrderBy for the path of the one loop l
-// and the terms, under mode: the number of terms satisfied when all are or
-// when the loop's order is not distinct, the leading terms satisfied
-// otherwise, -1 when undecided; and whether the loop runs backwards.
-func (p *planner) orderedBy(l *wloop, terms []orderTerm, mode orderMode) (int, bool) {
+// innerOrder reports whether the last loop of sol has its rows in the order of
+// the ORDER BY for each row of the loops around it (bOrderedInnerLoop), and the
+// loops that then run backwards.
+func (p *planner) innerOrder(sol *path) (rev uint64, ok bool) {
+	last := sol.loops[len(sol.loops)-1]
+	if last.flags&flagOneRow != 0 || last.kind == loopIN {
+		return 0, false
+	}
+	n, rev := p.orderedBy(sol.loops, p.orderBy, innerMode)
+	return rev, n == len(p.orderBy)
+}
+
+// orderedBy is wherePathSatisfiesOrderBy for loops, from the outermost to the
+// innermost, and the terms, under mode: the number of terms satisfied when all
+// are or when the order of a loop is not distinct, the leading terms satisfied
+// otherwise, -1 when undecided; and the loops that run backwards (revMask).
+func (p *planner) orderedBy(loops []*wloop, terms []orderTerm, mode orderMode) (int, uint64) {
 	c, w := p.c, p.w
 	n := len(terms)
 	if n > bms-1 {
-		return 0, false
+		return 0, 0
+	}
+	ops := woEq | woIs | woNull
+	if mode&(minMaxMode|innerMode) != 0 {
+		ops |= woIn
 	}
 	sat := make([]bool, n)
-	// The terms a WHERE equality fixes.
-	for i, t := range terms {
-		x := skipCollate(t.e)
-		if x.Op != parse.OpColumn && x.Op != opAggColumn || x.Cursor != l.src.cur {
+	orderDistinct := true
+	// ready are the tables of the loops around l, and distinctTabs those whose
+	// rows the order tells apart (orderDistinctMask).
+	var rev, ready, distinctTabs uint64
+	for k, l := range loops {
+		if !orderDistinct || !slices.Contains(sat, false) {
+			break
+		}
+		if k > 0 {
+			ready |= loops[k-1].self
+		}
+		if mode&innerMode != 0 && k < len(loops)-1 {
 			continue
 		}
-		wt := w.eqTerm(l.src.cur, x.ColIdx, mode&minMaxMode != 0)
-		if wt == nil || wt.e.Op == parse.OpIn && !slices.ContainsFunc(l.terms, func(x lterm) bool { return x.t == wt }) {
-			continue
-		}
-		if (wt.e.Op == parse.OpEq || wt.e.Op == parse.OpIs) && x.ColIdx >= 0 {
-			k2 := c.compareCollSeq(wt.e)
-			if k2.name == "" || !parse.EqualName(nnColl(c.collSeq(t.e)), k2.name) {
+		// The terms a WHERE equality fixes.
+		for i, t := range terms {
+			x := skipCollate(t.e)
+			if sat[i] || x.Op != parse.OpColumn && x.Op != opAggColumn || x.Cursor != l.src.cur {
 				continue
 			}
-			if aff := affinity(wt.e.Right); aff != 0 && aff != affinity(wt.e.Left) {
+			wt := w.findTerm(l.src.cur, x.ColIdx, ops, ^ready)
+			if wt == nil || wt.e.Op == parse.OpIn && !slices.ContainsFunc(l.terms, func(x lterm) bool { return x.t == wt }) {
 				continue
 			}
+			if (wt.e.Op == parse.OpEq || wt.e.Op == parse.OpIs) && x.ColIdx >= 0 {
+				k2 := c.compareCollSeq(wt.e)
+				if k2.name == "" || !parse.EqualName(nnColl(c.collSeq(t.e)), k2.name) {
+					continue
+				}
+				if aff := affinity(wt.e.Right); aff != 0 && aff != affinity(wt.e.Left) {
+					continue
+				}
+			}
+			sat[i] = true
 		}
-		sat[i] = true
-	}
-	orderDistinct, rev := true, false
-	if l.kind == loopOr || l.kind == loopAuto {
-		return 0, false
-	}
-	if l.flags&flagOneRow == 0 {
-		orderDistinct, rev = p.matchOrder(l, terms, mode, sat)
-	}
-	if orderDistinct {
-		// The terms that read only the table or nothing.
-		for j, u := range terms {
-			if !sat[j] && (w.usage(u.e) != 0 || exprConst(u.e, false)) {
-				sat[j] = true
+		if l.kind == loopOr || l.kind == loopAuto {
+			return 0, rev
+		}
+		if l.flags&flagOneRow == 0 {
+			var back bool
+			orderDistinct, back = p.matchOrder(l, terms, mode, sat)
+			rev |= uint64(b2i(back)) << k
+		}
+		if orderDistinct {
+			// The terms that read only such tables, or nothing.
+			distinctTabs |= l.self
+			for j, u := range terms {
+				if m := w.usage(u.e); !sat[j] && m&^distinctTabs == 0 && (m != 0 || exprConst(u.e, false)) {
+					sat[j] = true
+				}
 			}
 		}
 	}
-	all := true
-	for _, s := range sat {
-		all = all && s
-	}
-	if all {
-		return n, rev
-	}
-	if !orderDistinct {
-		k := 0
-		for k < n && sat[k] {
-			k++
+	if i := slices.Index(sat, false); i >= 0 {
+		if orderDistinct {
+			return -1, rev
 		}
-		return k, rev
+		return i, rev
 	}
-	return -1, rev
+	return n, rev
 }
 
 // matchOrder is the part of wherePathSatisfiesOrderBy for the columns the
@@ -1496,7 +1565,7 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 				// The index may have several such rows.
 				orderDistinct = false
 				continue
-			case op == woEq || op == woIn && mode&minMaxMode != 0:
+			case op == woEq || op == woIn && mode&(minMaxMode|innerMode) != 0:
 				continue
 			}
 			// An IN used for a later column too orders the rows by neither.
