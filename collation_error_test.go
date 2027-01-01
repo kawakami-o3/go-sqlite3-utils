@@ -1,7 +1,6 @@
 package sqlite3utils_test
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
@@ -14,14 +13,6 @@ func TestCollationErrors(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
 	db := sqlitecli.NewDB(t, "CREATE TABLE t(a, b); CREATE TABLE p(id INTEGER PRIMARY KEY, c, d);")
-	// refused are statements this package refuses though sqlite3 reports an
-	// error: some of the rows are a co-routine,
-	// coded before the others.
-	refused := map[string]bool{
-		"INSERT INTO t VALUES (a = 1 COLLATE n1, 1), (1 COLLATE n2, 2), (1 = 1 COLLATE n3, 3)":           true,
-		"INSERT INTO t VALUES (CAST(1 AS TEXT) COLLATE n1, 1), (1, 1 = 1 COLLATE n2), (2, 2 COLLATE n3)": true,
-		"INSERT INTO t VALUES (1 COLLATE n1 IN (1, 2), 1), (2, 2), (1 IS 1, 3 COLLATE n2 IN (1, 2))":     true,
-	}
 	stmts := []string{
 		"SELECT 1 FROM t WHERE (a COLLATE nope2 IN (1, 2)) + (b COLLATE nope IN (1, 2))",
 		"SELECT 1 FROM t WHERE ((b COLLATE nope BETWEEN true AND a) COLLATE nope2 BETWEEN (b + 1) AND (b COLLATE nope))",
@@ -78,11 +69,11 @@ func TestCollationErrors(t *testing.T) {
 		"INSERT INTO t VALUES (1 IS 1 COLLATE n1, 1 COLLATE n2 IN (1, 2)), (1 IS 1, 1 COLLATE n3 IN (1, 2))",
 		"INSERT INTO t VALUES (1 IS 1, 1 COLLATE n1 IN (1, 2)), (1 IS 1 COLLATE n2, 1 COLLATE n3 IN (1, 2)), (1 IS 1, 2 COLLATE n4 IN (1, 2))",
 		"INSERT INTO t VALUES (a, 1), (1, 2), (3), (zz, 4)", "INSERT INTO nosuch VALUES (a, 1), (1, 2), (3)", "INSERT INTO t VALUES (a, 1), (1), (3)",
+		"INSERT INTO t VALUES (a = 1 COLLATE n1, 1), (1 COLLATE n2, 2), (1 = 1 COLLATE n3, 3)",
+		"INSERT INTO t VALUES (CAST(1 AS TEXT) COLLATE n1, 1), (1, 1 = 1 COLLATE n2), (2, 2 COLLATE n3)",
+		"INSERT INTO t VALUES (1 COLLATE n1 IN (1, 2), 1), (2, 2), (1 IS 1, 3 COLLATE n2 IN (1, 2))",
 		"INSERT INTO t SELECT c COLLATE n1 IN (1, 2), d COLLATE n2 IN (1, 2) FROM p",
 		"INSERT INTO t SELECT c COLLATE n1 IN (1, 2) FROM p",
-	}
-	for s := range refused {
-		stmts = append(stmts, s)
 	}
 	for _, s := range stmts {
 		_, want := sqlitecli.RunErr(t, db, cliPrelude+"EXPLAIN "+s+";\n")
@@ -90,10 +81,7 @@ func TestCollationErrors(t *testing.T) {
 		if want == "" {
 			t.Errorf("%s: sqlite3 reports no error", s)
 		}
-		if strings.HasPrefix(got, "unsupported:") && refused[s] {
-			continue
-		}
-		if got != want || refused[s] {
+		if got != want {
 			t.Errorf("%s: err = %q, want %q", s, got, want)
 		}
 	}

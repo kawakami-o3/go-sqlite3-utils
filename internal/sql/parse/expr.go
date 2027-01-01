@@ -232,6 +232,10 @@ type ResultColumn struct {
 type TableRef struct {
 	Schema, Name, Alias string
 	Sub                 *Select // a subquery, in place of a name, or nil
+	// Coroutine is set for rows of VALUES that are coded ahead of the
+	// statement: Sub is the first one, and Rows are the others.
+	Coroutine bool
+	Rows      [][]*Expr
 }
 
 // int32Value reports the value of an integer literal that fits in 32 bits
@@ -800,13 +804,19 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 					return nil, fmt.Errorf("IN(...) element has %d term%s - expected %d", n, s, len(left.List))
 				}
 			}
-			if len(list) == 1 {
-				row := &Select{Values: true}
-				for _, x := range list[0].List {
+			var sel *Select
+			for _, x := range list {
+				row := &Select{Values: true, Prior: sel}
+				if sel != nil {
+					row.Op = "UNION ALL"
+				}
+				for _, x := range x.List {
 					row.Columns = append(row.Columns, ResultColumn{Expr: x})
 				}
-				return p.inSelect(left, p.number(row), not), nil
+				sel = p.number(row)
 			}
+			sel.MultiValue = sel.Prior != nil
+			return p.inSelect(left, sel, not), nil
 		}
 		e = p.node(&Expr{Op: OpIn, Left: left, List: list, Pos: left.Pos, End: end}, true)
 	}

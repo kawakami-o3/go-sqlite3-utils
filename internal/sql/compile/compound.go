@@ -117,6 +117,9 @@ func (q *query) unionLimitOne() bool {
 
 // codeCompound is multiSelect.
 func (c *compiler) codeCompound(q *query, to *selDest) error {
+	if q.sel.MultiValue {
+		return c.codeMultiValue(q, to)
+	}
 	if q.terms == nil && q.sel.Op != unionAll && !q.unionLimitOne() {
 		q.terms = []orderTerm{{e: columnNumber(1), col: 1}}
 	}

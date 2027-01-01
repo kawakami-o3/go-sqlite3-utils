@@ -6,6 +6,8 @@ import "strings"
 type Delete struct {
 	Table TableRef
 	Where *Expr
+	// Coroutines are those of the statement, see setCoroutines.
+	Coroutines []*TableRef
 }
 
 func (*Delete) stmt() {}

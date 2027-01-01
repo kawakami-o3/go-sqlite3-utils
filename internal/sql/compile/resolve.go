@@ -172,8 +172,8 @@ type resolver struct {
 	// minMaxAgg when it is min() or max() (NC_MinMaxAgg).
 	hasAgg, orderAgg, minMaxAgg bool
 	// laterRow is set for the rows after the first of a co-routine VALUES,
-	// which sqlite3 codes without resolving them: likelihood() is not
-	// checked.
+	// which sqlite3 codes without resolving them: likelihood() and the
+	// sizes of row values are not checked.
 	laterRow bool
 	results  []parse.ResultColumn
 	last     error // the last error reported (sqlite3ErrorMsg overwrites)
@@ -285,7 +285,11 @@ func (r *resolver) walk(e *parse.Expr) error {
 			}
 		}
 	}
-	switch n := vectorSize(e.Left); e.Op {
+	op := e.Op
+	if r.laterRow {
+		op = 0 // found while coding
+	}
+	switch n := vectorSize(e.Left); op {
 	case parse.OpEq, parse.OpNe, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNot:
 		if vectorSize(e.Right) != n {
 			r.last = errRowValue

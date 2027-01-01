@@ -103,7 +103,6 @@ func TestUnionAll(t *testing.T) {
 	for want, stmts := range map[string][]string{
 		"ORDER BY of a compound SELECT with COLLATE": {"SELECT 1 UNION SELECT 2 ORDER BY 1 COLLATE nocase", "SELECT b FROM t EXCEPT SELECT 2 UNION ALL SELECT 3 ORDER BY b COLLATE binary"},
 		"a compound SELECT in FROM":                  {"SELECT * FROM (SELECT 1 UNION ALL SELECT 2)", "SELECT * FROM both"},
-		"VALUES with several rows":                   {"VALUES (1), (2)", "INSERT INTO e VALUES (1, 2), (3, 4) UNION ALL SELECT 5, 6"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)

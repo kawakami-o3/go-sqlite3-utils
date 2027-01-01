@@ -14,8 +14,9 @@ a file it cannot write read-only.
 Views and subqueries in `FROM` can be read, merged with the query around them
 or run as co-routines as `sqlite3` would. `(SELECT ...)` and `EXISTS` work in
 expressions, `IN (SELECT ...)` and `IN table` too, and may read the query
-around them. What is not implemented yet (joins, compound `SELECT`s, indexes on expressions, row
-values in `IN`, `WITHOUT ROWID` tables, WAL databases, ...) returns an error
+around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`, except in `FROM`.
+What is not implemented yet (joins, compound `SELECT`s in `FROM`, indexes on
+expressions, `WITHOUT ROWID` tables, WAL databases, ...) returns an error
 starting with "unsupported:" and leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement

@@ -74,11 +74,7 @@ func TestRowValueErrors(t *testing.T) {
 			t.Errorf("%.80s: err = %q, want %q", s, got, want)
 		}
 	}
-	for _, c := range []struct{ sql, want string }{
-		{"SELECT (a, b) IN ((1, 2), (3, 4)) FROM t", "a list of row values in IN"}, {"SELECT a FROM t WHERE (a, b) IN ((1, 2), (3, 4))", "a list of row values in IN"}, {"DELETE FROM t WHERE a = 1 AND (a, b) NOT IN ((1, 2), (3, 4))", "a list of row values in IN"},
-	} {
-		expectRefused(t, db, c.sql, c.want)
-	}
+
 }
 
 // rowValueIndexed is a copy of the table t of rowValueSetup with indexes.

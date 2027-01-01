@@ -24,8 +24,7 @@ func TestFunctionErrors(t *testing.T) {
 	// VALUES are coded without aggregates, and which of two unknown
 	// collations is named depends on the code.
 	refused := map[string]bool{
-		"INSERT INTO t VALUES (count(1) AND (1 IS NULL), 2, 3), (4, 5, 6)": true,
-		"SELECT max(a = 'x' COLLATE n1, b = 'x' COLLATE n2) FROM t":        true,
+		"SELECT max(a = 'x' COLLATE n1, b = 'x' COLLATE n2) FROM t": true,
 	}
 	stmts := []string{
 		"SELECT nofunc()", "SELECT nofunc(a) FROM t", "SELECT NoFunc(zz), yy FROM t", "SELECT a FROM t WHERE nofunc(a) OR zz",
@@ -53,6 +52,7 @@ func TestFunctionErrors(t *testing.T) {
 		"SELECT a FROM t WHERE (abs(a) IS NULL) AND zz",
 		"SELECT a FROM t ORDER BY sum(a)", "SELECT max(a COLLATE nope) FROM t", "INSERT INTO t SELECT count(*) FROM t",
 
+		"INSERT INTO t VALUES (count(1) AND (1 IS NULL), 2, 3), (4, 5, 6)",
 		"INSERT INTO t VALUES (count(1), 2), (3, 4)", "INSERT INTO t(zz) VALUES (abs(1)), (1, 2)", "INSERT INTO nosuch VALUES (1 = 'x' COLLATE nope), (abs(1))",
 		"INSERT INTO nosuch VALUES (1 = 'x' COLLATE nope), (random())", "SELECT * FROM short", "SELECT zz FROM short", "SELECT count(*) FROM short",
 		"INSERT INTO t VALUES (abs(1), 2), (3, 4)", "INSERT INTO t VALUES (abs(1)), (abs(2))",

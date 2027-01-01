@@ -2,7 +2,6 @@ package compile
 
 import (
 	"fmt"
-	"reflect"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -14,8 +13,6 @@ import (
 var affinityChar = map[schema.Affinity]byte{
 	schema.Blob: 'A', schema.Text: 'B', schema.Numeric: 'C', schema.Integer: 'D', schema.Real: 'E',
 }
-
-var unionAllRefusal = fmt.Errorf("unsupported: multi-row VALUES coded as a UNION ALL")
 
 // Insert compiles an INSERT, following sqlite3Insert,
 // sqlite3GenerateConstraintChecks and sqlite3CompleteInsertion for a table
@@ -29,66 +26,11 @@ func Insert(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 
 func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
-
-	// A multi-row VALUES is coded as a co-routine while it is parsed
-	// (sqlite3MultiValues), before anything else.
-	var mv struct{ yield, result, fill int }
-	multi := len(ins.Values) > 1 || ins.WrongTerms
-	// sqlite3BeginWriteOperation(pParse, pSelect || pTrigger, iDb): a
-	// single-row VALUES is made pList, more rows or a SELECT stay pSelect.
-	c.multiWrite = multi || ins.Select != nil
-	// Otherwise sqlite3 makes it a UNION ALL, refused after the checks
-	// on the table.
-	unionAll := multi && !ins.ValuesCoroutine
-	if multi && !unionAll {
-		mv.yield = c.newReg()
-		mv.fill = c.addr() + 1
-		c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: mv.yield, P3: mv.fill})
-		mv.result = c.nMem + 3
-		c.nMem += 2 + len(ins.Values[0])
-		// The first row goes through selectInnerLoop (SQLITE_ECEL_DUP:
-		// Copy), the others through sqlite3ExprCodeExprList (SCopy).
-		for r, row := range ins.Values {
-			res := &resolver{c: c, laterRow: r > 0}
-			for i, e := range row {
-				if err := res.resolve(e); err != nil {
-					return nil, err
-				}
-				in := c.codeTarget(e, mv.result+i)
-				switch {
-				case in == mv.result+i:
-				case r > 0:
-					c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: in, P2: mv.result + i})
-				default:
-					c.copyMerged(in, mv.result+i)
-				}
-			}
-			// The parser stops after a row with an error, before
-			// sqlite3Insert.
-			if c.err != nil {
-				return nil, c.err
-			}
-			c.emit(vdbe.Op{Opcode: vdbe.OpYield, P1: mv.yield})
-		}
-		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: mv.yield})
-		c.jumpHere(mv.fill - 1)
-		if ins.WrongTerms {
-			return nil, parse.ErrValuesTerms
-		}
+	if err := c.codeCoroutines(ins.Coroutines); err != nil {
+		return nil, err
 	}
-
-	if ins.ValuesMixed {
-		// The rows of the co-routine are coded while parsing: an error in
-		// them comes before all others.
-		names := map[string]bool{}
-		unknownCollations(reflect.ValueOf(ins), names)
-		if len(names) > 0 {
-			return nil, unionAllRefusal
-		}
-		if ins.WrongTerms {
-			return nil, parse.ErrValuesTerms
-		}
-	}
+	// sqlite3BeginWriteOperation(pParse, pSelect || pTrigger, iDb).
+	c.multiWrite = ins.Select != nil
 
 	t, err := writeTable(ins.Schema, ins.Table, sch, "INSERT into", nil)
 	if err != nil {
@@ -145,53 +87,12 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	var list []*parse.Expr
 	cur := 0
 	switch {
-	case unionAll:
-		// sqlite3Select resolves and codes the rows before the value
-		// counts.
-		nColumn = len(ins.Values[0])
-		aggs, dropped := map[string]bool{}, false
-		// resolveSelectStep goes from the last row to the first.
-		for i := len(ins.Values) - 1; i >= 0; i-- {
-			res := &resolver{c: c, allowAgg: true}
-			for _, e := range ins.Values[i] {
-				if err := res.resolve(e); err != nil {
-					return nil, err
-				}
-				eachAgg(e, func(e *parse.Expr) { aggs[e.Text] = true })
-				dropped = dropped || dropsAgg(e)
-			}
-			if i+1 < len(ins.Values) && len(ins.Values[i]) != len(ins.Values[i+1]) {
-				return nil, parse.ErrValuesTerms
-			}
-		}
-		if len(aggs) > 0 {
-			// multiSelectValues codes the rows without the aggregates. Of
-			// two errors, the last one coded is reported.
-			names := map[string]bool{}
-			unknownCollations(reflect.ValueOf(ins), names)
-			if len(aggs) > 1 || len(names) > 0 || dropped {
-				if c.fnRefusal != nil {
-					return nil, c.fnRefusal
-				}
-				return nil, unionAllRefusal
-			}
-			for name := range aggs {
-				return nil, fmt.Errorf("misuse of aggregate: %s()", name)
-			}
-		}
-		for _, row := range ins.Values {
-			for _, e := range row {
-				c.codeTarget(e, c.newReg())
-			}
-		}
-		if c.err != nil {
-			return nil, c.err
-		}
-	case multi:
-		yield, regFromSelect = mv.yield, mv.result
-		// The table opens on the cursor after those the rows used.
+	case ins.Select != nil && ins.Select.Prior == nil && ins.Select.From != nil && ins.Select.From.Coroutine:
+		// The rows come from the co-routine of a VALUES.
+		rows := c.rows[ins.Select.From.Sub]
+		yield, regFromSelect = rows.co.yield, rows.co.base
 		cur = c.nTab
-		nColumn = len(ins.Values[0])
+		nColumn = len(rows.q.cols)
 		if inOrder && nColumn == nCol {
 			regData = regFromSelect
 			regRowid = regData - 1
@@ -215,8 +116,8 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 		// The table opens on the cursor after those of the SELECT (its
 		// table, sorter and pseudo cursor).
 		cur = c.nTab
-	case len(ins.Values) == 1:
-		list = ins.Values[0]
+	case ins.Values != nil:
+		list = ins.Values
 		nColumn = len(list)
 		res := &resolver{c: c}
 		for _, e := range list {
@@ -244,16 +145,6 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	// reports first.
 	if ins.Select != nil && c.readsTable(t) {
 		return nil, fmt.Errorf("unsupported: INSERT ... SELECT reading the table it inserts into")
-	}
-	if unionAll {
-		if c.fnRefusal != nil && c.err == nil {
-			return nil, c.fnRefusal
-		}
-		// The factored constants are coded last, with their errors.
-		if err := c.finishCoding(initAddr); err != nil {
-			return nil, err
-		}
-		return nil, unionAllRefusal
 	}
 	if t.IsView {
 		c.refuseAfterErrors(errViewTriggers("INSERT into"))

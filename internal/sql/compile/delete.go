@@ -33,6 +33,9 @@ func Delete(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 
 func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+	if err := c.writeCoroutines(d.Coroutines, d.Table.Name); err != nil {
+		return nil, err
+	}
 
 	t, err := writeTable(d.Table.Schema, d.Table.Name, sch, "DELETE from", nil)
 	if err != nil {
@@ -42,7 +45,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		return nil, t.Unsupported
 	}
 	c.tab, c.tabName = t, t.Name
-	c.nTab = 1 + len(t.Indexes) // the table is cursor 0
+	c.nTab = max(c.nTab, 1+len(t.Indexes)) // the table is cursor 0
 	if d.Table.Alias != "" {
 		c.tabName = d.Table.Alias
 	}

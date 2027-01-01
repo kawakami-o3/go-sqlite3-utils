@@ -350,7 +350,7 @@ restart:
 		// A term for each element, all of the same expression. This one is
 		// not tested if an index does it for all of them.
 		q, ok := e.Query.(*query)
-		if n := vectorSize(e.Left); ok && t.field == 0 && e.Left.Op == parse.OpVector && q.prior == nil && !q.minMaxAgg && !w.or && n <= 255 {
+		if n := vectorSize(e.Left); ok && t.field == 0 && e.Left.Op == parse.OpVector && (q.prior == nil || q.sel.Values) && !q.minMaxAgg && !w.or && n <= 255 {
 			for k := range n {
 				nt := &w.terms[w.add(e, i)]
 				nt.slice, nt.field = true, k+1

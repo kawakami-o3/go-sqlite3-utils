@@ -84,7 +84,7 @@ func (c *compiler) flattenSubquery(q, sub *query) {
 	if sub.limit != nil {
 		q.limit = sub.limit
 	}
-	q.tab, q.tabName, q.cur, q.inView, q.sub = sub.tab, sub.tabName, sub.cur, sub.inView, sub.sub
+	q.tab, q.tabName, q.cur, q.inView, q.sub, q.co = sub.tab, sub.tabName, sub.cur, sub.inView, sub.sub, sub.co
 	q.subCorrelated = sub.subCorrelated
 }
 

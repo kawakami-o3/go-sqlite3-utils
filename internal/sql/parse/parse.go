@@ -21,8 +21,9 @@ type Select struct {
 	// may be a compound too, or nil.
 	Prior *Select
 	Op    string
-	// Values is set for VALUES (SF_Values).
-	Values bool
+	// Values is set for VALUES (SF_Values), and MultiValue for the last row of
+	// one all of whose rows are terms of a UNION ALL (SF_MultiValue).
+	Values, MultiValue bool
 	// Distinct is SELECT DISTINCT (SF_Distinct), All SELECT ALL (SF_All).
 	Distinct, All bool
 	Columns       []ResultColumn
@@ -38,6 +39,8 @@ type Select struct {
 	// parser finishes them. NumSelects, shared by them, counts them.
 	ID         int
 	NumSelects *int
+	// Coroutines are those of the statement, see setCoroutines.
+	Coroutines []*TableRef
 }
 
 // number gives s its ID.
@@ -193,6 +196,9 @@ type parser struct {
 	vars *variables
 	// nSelect counts the SELECTs and VALUES read.
 	nSelect int
+	// coroutines are those of the rows of VALUES, and coder codes them.
+	coroutines []*TableRef
+	coder      RowCoder
 }
 
 func (p *parser) peek() Token { return p.toks[p.pos] }
@@ -356,12 +362,14 @@ func (p *parser) parseOne() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		setCoroutines(inner, p.coroutines)
 		s = &Explain{Stmt: inner}
 	} else {
 		var err error
 		if s, err = p.statement(); err != nil {
 			return nil, err
 		}
+		setCoroutines(s, p.coroutines)
 	}
 	return s, nil
 }
@@ -434,6 +442,10 @@ func (p *parser) compound(sel *Select) (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		if right.Prior != nil {
+			right = p.number(&Select{Columns: []ResultColumn{{Star: true}}, From: &TableRef{Sub: right}})
+		}
+		sel.MultiValue = false
 		right.Prior, right.Op = sel, op
 		sel = right
 	}
@@ -456,10 +468,10 @@ func (p *parser) compound(sel *Select) (Stmt, error) {
 	return sel, nil
 }
 
-// oneSelect parses a SELECT, or a VALUES with one row, that is not compound.
+// oneSelect parses a SELECT or VALUES that is not compound.
 func (p *parser) oneSelect() (*Select, error) {
 	if p.acceptKeyword("VALUES") {
-		return p.valuesRow()
+		return p.values()
 	}
 	if !p.acceptKeyword("SELECT") {
 		return nil, p.syntaxError()
@@ -592,35 +604,6 @@ func (p *parser) oneSelect() (*Select, error) {
 	}
 	if err := p.need(stkSelect); err != nil {
 		return nil, err
-	}
-	return p.number(sel), nil
-}
-
-// valuesRow parses LP nexprlist RP, the row of a VALUES.
-func (p *parser) valuesRow() (*Select, error) {
-	if !p.acceptPunct("(") {
-		return nil, p.syntaxError()
-	}
-	sel := &Select{Values: true}
-	for {
-		stk := 3 // VALUES LP and the bottom entry
-		if len(sel.Columns) > 0 {
-			stk = 5 // nexprlist COMMA
-		}
-		e, err := p.sub(stk, func() (*Expr, error) { return p.expr(precOr) })
-		if err != nil {
-			return nil, err
-		}
-		sel.Columns = append(sel.Columns, ResultColumn{Expr: e})
-		if p.acceptPunct(")") {
-			break
-		}
-		if !p.acceptPunct(",") {
-			return nil, p.syntaxError()
-		}
-	}
-	if p.peek().Is(",") {
-		return nil, errors.New("unsupported: VALUES with several rows")
 	}
 	return p.number(sel), nil
 }

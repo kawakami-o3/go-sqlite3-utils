@@ -11,6 +11,8 @@ type Update struct {
 	Table TableRef
 	Set   []SetItem
 	Where *Expr
+	// Coroutines are those of the statement, see setCoroutines.
+	Coroutines []*TableRef
 }
 
 // SetItem is one `col = expr` of a SET list.
