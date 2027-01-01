@@ -367,7 +367,6 @@ func TestWriteUnsupported(t *testing.T) {
 		"INSERT INTO t SELECT * FROM t",
 		"INSERT INTO u SELECT x, y, z FROM u",
 		"INSERT INTO u VALUES(1, 2, 3), (4, 5, abs(1))",
-		"INSERT INTO u VALUES(1, 2, CAST(3 AS TEXT)), (4, 5, 6)",
 		"REPLACE INTO u VALUES(1, 2, 3)",
 		"INSERT OR IGNORE INTO u VALUES(1, 2, 3)",
 		"INSERT INTO u VALUES(1, 2, 3) RETURNING x",

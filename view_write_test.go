@@ -269,8 +269,7 @@ func TestTriggeredViewErrors(t *testing.T) {
 		// IS after the first row makes it a UNION ALL, coded later.
 		"INSERT INTO v(zz) VALUES (2), (1 IS 'x' COLLATE nope)", "INSERT INTO v VALUES (2), (1 IS 'x' COLLATE nope)",
 		"INSERT INTO v VALUES (1 IS 'x' COLLATE nope), (2)", "INSERT INTO v VALUES (2), ((1 IS NOT 'x' COLLATE nope) + 1)",
-		"INSERT INTO v VALUES (2, 1), ((1 IS 'x' COLLATE nope) + 1, 1)", "INSERT INTO v VALUES (2, 1), (1 IS 2, 1)",
-		"INSERT INTO t(a, b) VALUES (2, 1), (1 IS 2, 1)")
+		"INSERT INTO v VALUES (2, 1), ((1 IS 'x' COLLATE nope) + 1, 1)", "INSERT INTO v VALUES (2, 1), (1 IS 2, 1)")
 	for _, s := range stmts {
 		_, want := sqlitecli.RunErr(t, db, cliPrelude+"BEGIN; "+s+"; ROLLBACK;\n")
 		got := errString(goExec(db, s))

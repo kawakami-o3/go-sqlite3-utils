@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 
@@ -224,8 +223,11 @@ func (c *compiler) reducedIN(terms []lterm, e *parse.Expr) *parse.Expr {
 	x := *e
 	q := e.Query.CopyQuery().(*query)
 	x.Query = q
-	cols := q.cols
-	q.cols = nil
+	all := map[*query][]parse.ResultColumn{}
+	for p := q; p != nil; p = p.prior { // rows of VALUES
+		all[p], p.cols = p.cols, nil
+	}
+	cols := all[q]
 	var left []*parse.Expr
 	moved := make([]int, len(cols)+1) // the number of each column now, from 1
 	for _, t := range terms {
@@ -236,7 +238,10 @@ func (c *compiler) reducedIN(terms []lterm, e *parse.Expr) *parse.Expr {
 		if i != len(left) {
 			x.Subrtn = nil
 		}
-		left, q.cols = append(left, e.Left.List[i]), append(q.cols, cols[i])
+		left = append(left, e.Left.List[i])
+		for p, cols := range all {
+			p.cols = append(p.cols, cols[i])
+		}
 		moved[i+1] = len(left)
 	}
 	if x.Left = left[0]; len(left) > 1 {
@@ -264,19 +269,9 @@ func (c *compiler) codeIN(e *parse.Expr, destIfFalse, destIfNull int) {
 	left := e.Left
 	n := vectorSize(left)
 	if e.Query == nil && n > 1 {
-		if left.Op == parse.OpSelect {
-			c.failRow(left) // sqlite3ExprCheckIN
-			return
-		}
-		// sqlite3 makes the list a subquery (VALUES).
-		c.codeVector(left)
-		for _, x := range e.List {
-			c.codeVector(x)
-		}
-		for _, x := range left.List {
-			c.collSeq(x)
-		}
-		c.unsupported = errors.New("unsupported: a list of row values in IN")
+		// sqlite3ExprCheckIN. The parser makes a list of row values a
+		// subquery.
+		c.failRow(left)
 		return
 	}
 	// VdbeNoopComment "begin IN expr": an OP_Noop in a build with EXPLAIN

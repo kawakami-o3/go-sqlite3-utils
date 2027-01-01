@@ -98,7 +98,7 @@ func (c *Conn) Prepare(sql string) (*Stmt, error) {
 // tail (only spaces, comments or a ";").
 func (c *Conn) PrepareTail(sql string) (*Stmt, string, error) {
 	if parse.IsTransaction(sql) {
-		st, tail, err := parse.ParseNext(sql, &schema.Schema{})
+		st, tail, err := parse.ParseNext(sql, &schema.Schema{}, compile.CodeRow)
 		if err != nil {
 			return nil, tail, err
 		}
@@ -111,13 +111,13 @@ func (c *Conn) PrepareTail(sql string) (*Stmt, string, error) {
 		if errors.Is(err, pager.ErrBusy) {
 			// sqlite3 reads the schema when the parser first needs it, so
 			// a syntax error comes first.
-			if st, tail, perr := parse.ParseNext(sql, &schema.Schema{}); perr != nil || st == nil {
+			if st, tail, perr := parse.ParseNext(sql, &schema.Schema{}, compile.CodeRow); perr != nil || st == nil {
 				return nil, tail, perr
 			}
 		}
 		return nil, "", err
 	}
-	st, tail, err := parse.ParseNext(sql, c.schema)
+	st, tail, err := parse.ParseNext(sql, c.schema, compile.CodeRow)
 	if err != nil || st == nil {
 		return nil, tail, err
 	}
@@ -208,7 +208,7 @@ func (s *Stmt) reprepare() error {
 	if err != nil {
 		return err
 	}
-	st, _, err := parse.ParseNext(s.sql, s.conn.schema)
+	st, _, err := parse.ParseNext(s.sql, s.conn.schema, compile.CodeRow)
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -21,8 +22,11 @@ const (
 // nested UPDATE of sqlite_schema, coded as the default build of 3.54.1 codes
 // it.
 func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, error) {
-	c := &compiler{}
+	c := &compiler{okConstFactor: true}
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+	if err := cmp.Or(c.codeCoroutines(ct.Coroutines), c.fnRefusal); err != nil {
+		return nil, err
+	}
 	if ct.Exists {
 		return c.objectExists(initAddr, sch), nil
 	}
@@ -76,7 +80,7 @@ func CreateTable(ct *parse.CreateTable, sch *schema.Schema) (*vdbe.Program, erro
 	c.jumpHere(isNull)
 	c.changeSchema(sch, "tbl_name="+quoteSQL(ct.Name)+" AND type!='trigger'")
 	c.endWrite(initAddr, sch)
-	return c.program(cur + 1), nil
+	return c.program(max(cur+1, c.nTab)), nil
 }
 
 // objectExists is the program of a CREATE ... IF NOT EXISTS whose name is
@@ -101,6 +105,10 @@ func (c *compiler) endWrite(initAddr int, sch *schema.Schema) {
 	c.emit(vdbe.Op{Opcode: vdbe.OpHalt})
 	c.ops[initAddr].P2 = c.addr()
 	c.emit(vdbe.Op{Opcode: vdbe.OpTransaction, P2: 1, P3: int(sch.Cookie), P4: 0, P5: 1})
+	c.okConstFactor = false
+	for _, k := range c.consts {
+		c.code(k.e, k.reg)
+	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: initAddr + 1})
 }
 

@@ -687,11 +687,9 @@ func TestUnsupported(t *testing.T) {
 	t.Parallel()
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
-		"SELECT a FROM p WHERE (a, b) IN ((1, 2), (3, 4))",
 		"SELECT abs(1)",
 		"SELECT median(a) FROM p",
 		"SELECT ?",
-		"SELECT (1, 2) IN ((1, 2), (3, 4))",
 		"SELECT 'a' REGEXP 'a'",
 		"SELECT 'a' -> 'a'",
 		"SELECT CURRENT_TIME",

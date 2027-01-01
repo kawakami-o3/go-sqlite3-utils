@@ -68,6 +68,8 @@ type compiler struct {
 	// coded, see findInSub.
 	numSelects int
 	inSubs     []*inSub
+	// rows are the co-routines of VALUES, by the SELECT of their first row.
+	rows map[*parse.Select]rowSource
 }
 
 // scope is the FROM table of a SELECT.
@@ -99,6 +101,9 @@ func Select(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 
 func (c *compiler) selectStmt(s *parse.Select, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+	if err := c.codeCoroutines(s.Coroutines); err != nil {
+		return nil, err
+	}
 	names, err := c.selectBody(s, sch, &selDest{})
 	if err != nil {
 		return nil, err
@@ -217,7 +222,7 @@ func (q *query) first() *query {
 // and subqueries it reads, are resolved. A FROM table already set in c.tab (a
 // view's, see viewInfo) is used as it is.
 func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, error) {
-	c.sch, c.nTab = sch, 0
+	c.sch = sch
 	q, err := c.expand(s)
 	if err != nil {
 		return nil, err
@@ -312,7 +317,10 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
 		return err
 	}
 	if f.Sub != nil {
-		if err := expandSub(f.Sub, q.inView); err != nil {
+		if f.Coroutine {
+			rows := c.rows[f.Sub]
+			q.sub, q.co = rows.q, rows.co
+		} else if err := expandSub(f.Sub, q.inView); err != nil {
 			return err
 		}
 		c.enter(q.sub.first())
@@ -492,7 +500,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if q.where != nil && q.where.Op == parse.OpAnd {
 		c.propagateConstants(q.where)
 	}
-	if q.sub != nil {
+	if q.sub != nil && q.co == nil {
 		if err := c.codeSub(q); err != nil {
 			return err
 		}

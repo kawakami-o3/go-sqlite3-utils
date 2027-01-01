@@ -39,6 +39,9 @@ func Update(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 
 func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Program, error) {
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
+	if err := c.writeCoroutines(u.Coroutines, u.Table.Name); err != nil {
+		return nil, err
+	}
 
 	var changes []string
 	for _, it := range u.Set {
@@ -57,7 +60,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	}
 	nCol := len(t.Columns)
 	// The table and its indexes; the cursors of subqueries follow.
-	c.nTab = 1 + len(t.Indexes)
+	c.nTab = max(c.nTab, 1+len(t.Indexes))
 
 	// Each SET expression is resolved, then its column looked up. The
 	// name context is NC_UUpsert without NC_Where, as for the WHERE.

@@ -147,8 +147,7 @@ func TestExprSubqueryErrors(t *testing.T) {
 		"EXISTS as a term of WHERE":                           {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
 		"table-valued functions":                              {"SELECT 1 IN t(1)"},
 		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
-		"INSERT ... SELECT reading the table it inserts into": {"INSERT INTO e SELECT (SELECT max(x) FROM e), 1"},
-		"multi-row VALUES coded as a UNION ALL":               {"INSERT INTO e VALUES ((SELECT 1), 2), (3, 4)", "INSERT INTO e VALUES (3, 4), ((SELECT max(x) FROM e), 2)"},
+		"INSERT ... SELECT reading the table it inserts into": {"INSERT INTO e SELECT (SELECT max(x) FROM e), 1", "INSERT INTO e VALUES (3, 4), ((SELECT max(x) FROM e), 2)"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)

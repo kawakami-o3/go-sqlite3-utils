@@ -35,6 +35,8 @@ type CreateTable struct {
 	Autoincrement bool
 	// SQL is the text sqlite3EndTable stores in sqlite_schema.
 	SQL string
+	// Coroutines are those of the SELECT of a view, see setCoroutines.
+	Coroutines []*TableRef
 }
 
 // ColumnDef is one column definition.

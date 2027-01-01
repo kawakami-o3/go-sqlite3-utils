@@ -1,7 +1,6 @@
 package parse
 
 import (
-	"errors"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
@@ -12,27 +11,14 @@ type Insert struct {
 	Schema  string   // the schema as written, or ""
 	Table   string   // the table name
 	Columns []string // the column list, or nil
-	// The source: VALUES rows, a SELECT, or DEFAULT VALUES (all nil).
-	Values [][]*Expr
-	Select *Select
-	// ValuesCoroutine is set when sqlite3MultiValues would code a
-	// multi-row VALUES as a co-routine while parsing (every row constant,
-	// the first one without affinity); otherwise it builds a compound
-	// SELECT.
-	ValuesCoroutine bool
-	// ValuesMixed is set when only some of the rows would be a co-routine,
-	// a term of the UNION ALL of the others.
-	ValuesMixed bool
-	// WrongTerms is set when the row after Values, of a co-routine, has
-	// another number of terms (ErrValuesTerms). sqlite3 has coded Values by
-	// then, whose errors come first, and parses no further.
-	WrongTerms bool
+	// The source: VALUES, a SELECT, or DEFAULT VALUES (both nil).
+	Values []*Expr // one row
+	Select *Select // a SELECT or several rows
+	// Coroutines are those of the statement, see setCoroutines.
+	Coroutines []*TableRef
 }
 
 func (*Insert) stmt() {}
-
-// ErrValuesTerms is sqlite3SelectWrongNumTermsError for VALUES.
-var ErrValuesTerms = errors.New("all VALUES must have the same number of terms")
 
 // insertStmt parses an INSERT statement.
 func (p *parser) insertStmt() (Stmt, error) {
@@ -71,30 +57,7 @@ func (p *parser) insertStmt() (Stmt, error) {
 		if !p.acceptKeyword("VALUES") {
 			return nil, p.syntaxError()
 		}
-	case t.Keyword("VALUES"):
-		if err := p.values(ins); err != nil {
-			return nil, err
-		}
-		if p.compoundOp() == "" {
-			break
-		}
-		if len(ins.Values) > 1 {
-			return nil, unsupportedf("VALUES with several rows")
-		}
-		// The first SELECT of a compound one.
-		first := &Select{Values: true, ID: p.nSelect, NumSelects: &p.nSelect}
-		for _, e := range ins.Values[0] {
-			first.Columns = append(first.Columns, ResultColumn{Expr: e})
-		}
-		ins.Values, ins.ValuesCoroutine = nil, false
-		p.stk += stkInsertSelect
-		s, err := p.compound(first)
-		p.stk -= stkInsertSelect
-		if err != nil {
-			return nil, err
-		}
-		ins.Select = s.(*Select)
-	case t.Keyword("SELECT"):
+	case t.Keyword("SELECT") || t.Keyword("VALUES"):
 		// with insert_cmd INTO xfullname idlist_opt stay on the stack
 		// below the select.
 		p.stk += stkInsertSelect
@@ -103,7 +66,9 @@ func (p *parser) insertStmt() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		ins.Select = s.(*Select)
+		if ins.Select = s.(*Select); ins.Select.Values && ins.Select.Prior == nil {
+			ins.Values, ins.Select = exprsOf(ins.Select.Columns), nil
+		}
 	case t.Keyword("WITH"):
 		return nil, unsupportedf("WITH")
 	default:
@@ -113,57 +78,6 @@ func (p *parser) insertStmt() (Stmt, error) {
 		return nil, unsupportedf("%s", strings.ToUpper(t.Text))
 	}
 	return ins, nil
-}
-
-// values parses VALUES (exprs), ... and, for a multi-row list, makes the
-// term-count check of sqlite3MultiValues as each row is read.
-func (p *parser) values(ins *Insert) error {
-	p.pos++ // VALUES
-	ins.ValuesCoroutine = true
-	run := false // the row before is of a co-routine
-	for {
-		if !p.acceptPunct("(") {
-			return p.syntaxError()
-		}
-		var row []*Expr
-		for {
-			e, err := p.sub(8, func() (*Expr, error) { return p.expr(precOr) })
-			if err != nil {
-				return err
-			}
-			row = append(row, e)
-			if p.acceptPunct(")") {
-				break
-			}
-			if !p.acceptPunct(",") {
-				return p.syntaxError()
-			}
-		}
-		if len(ins.Values) == 0 {
-			p.nSelect++
-		}
-		if n := len(ins.Values); n > 0 {
-			before := run
-			run = parseConstant(row, true) && (run || noAffinity(ins.Values[n-1]))
-			if !run {
-				ins.ValuesMixed = ins.ValuesMixed || before
-				ins.ValuesCoroutine = false
-			} else if ins.ValuesMixed = !ins.ValuesCoroutine; len(row) != len(ins.Values[n-1]) {
-				// The parser takes the row once it has seen a token that may
-				// follow it.
-				if t := p.peek(); !(t.Is(",") || t.Is(";") || p.pos == len(p.toks)-1 || t.Keyword("ON") || t.Keyword("RETURNING") || p.compoundOp() != "") {
-					return p.syntaxError()
-				}
-				ins.WrongTerms = true
-				p.pos = len(p.toks) - 1
-				return nil
-			}
-		}
-		ins.Values = append(ins.Values, row)
-		if !p.acceptPunct(",") {
-			return nil
-		}
-	}
 }
 
 // parseConstant is sqlite3ExprListIsConstant before name resolution: no
@@ -232,13 +146,13 @@ func noAffinity(row []*Expr) bool {
 // ParseNext parses the first statement of sql and returns it with the
 // text after it (sqlite3_prepare's tail). A statement that is only ";"
 // returns a nil Stmt. cat, if not nil, answers the semantic checks of
-// CREATE TABLE.
-func ParseNext(sql string, cat Catalog) (Stmt, string, error) {
+// CREATE TABLE, and coder, if not nil, codes the rows of VALUES.
+func ParseNext(sql string, cat Catalog, coder RowCoder) (Stmt, string, error) {
 	p, err := newParser(sql)
 	if err != nil {
 		return nil, "", err
 	}
-	p.cat = cat
+	p.cat, p.coder = cat, coder
 	switch t := p.peek(); {
 	case t.Kind == EOF:
 		return nil, "", nil
