@@ -147,7 +147,7 @@ func (g flattenGen) inRight(cols []string) string {
 	}
 	g.in = g.Intn(3) == 0
 	for {
-		if sub, names := g.query(g.Intn(2), false); len(names) == 1 {
+		if sub, names := g.subquery(g.Intn(2), false); len(names) == 1 {
 			return "(" + g.correlate(sub, strings.Join(cols, " ")) + ")"
 		}
 	}

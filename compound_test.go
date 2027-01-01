@@ -1,0 +1,153 @@
+package sqlite3utils_test
+
+import (
+	"flag"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
+)
+
+// compoundOf is arm n times with UNION ALL.
+func compoundOf(n int, arm string) string {
+	return strings.Join(slices.Repeat([]string{arm}, n), " UNION ALL ")
+}
+
+// TestUnionAll compares UNION ALL and a VALUES of one row.
+func TestUnionAll(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	setup := flattenSetup + inSetup
+	stmts := []string{
+		"VALUES (1)", "VALUES (1, 'a', NULL, 2.5)", "VALUES (1) UNION ALL VALUES (2)", "VALUES ((SELECT max(a) FROM t))",
+		"SELECT * FROM (VALUES (1, 2))", "SELECT column2 FROM (VALUES (1, 2)) WHERE column1 = 1", "SELECT a + 1 FROM t UNION ALL SELECT * FROM (VALUES (1))",
+		"SELECT (VALUES (5)), EXISTS (VALUES (1)), 1 NOT IN (VALUES (1))", "SELECT (1, 2) IN (VALUES (1, 2)), (1, 2) = (VALUES (1, 2))", "SELECT a FROM t WHERE a IN (VALUES (3))",
+		"SELECT * FROM t UNION ALL SELECT a, b, 1 FROM u",
+		"SELECT b AS q, c FROM t UNION ALL SELECT a AS z, b FROM u", "SELECT max(a) FROM t UNION ALL SELECT DISTINCT a FROM u GROUP BY b LIMIT 5",
+		"SELECT DISTINCT b FROM t UNION ALL SELECT b FROM t GROUP BY b HAVING count(*) > 0", "SELECT b FROM t WHERE b = 'b' UNION ALL SELECT a FROM w WHERE a = 'B'",
+		"SELECT p FROM (SELECT a AS p FROM t WHERE c) UNION ALL SELECT a FROM v1 UNION ALL SELECT y FROM nested",
+		"SELECT p FROM (SELECT a AS p FROM t ORDER BY b LIMIT 2) UNION ALL SELECT a FROM u", "SELECT p FROM (SELECT a AS p FROM t LIMIT 2) UNION ALL SELECT p FROM (SELECT a AS p FROM t LIMIT 1)",
+		"SELECT a FROM t WHERE a IN (SELECT a FROM u UNION ALL SELECT 5)", "SELECT a FROM t WHERE a NOT IN (SELECT a FROM u WHERE a UNION ALL SELECT 5)", "SELECT a FROM t WHERE (a, b) IN (SELECT a, 'b' FROM u UNION ALL SELECT 5, 'A')", "SELECT a FROM t WHERE (a, b) NOT IN (SELECT a, 'b' FROM u WHERE a UNION ALL SELECT 5, 'A')",
+		"SELECT a FROM t WHERE c IN (SELECT i FROM k UNION ALL SELECT n FROM k)", "SELECT b IN (SELECT a FROM w UNION ALL SELECT 1), a IN (SELECT 'x' UNION ALL SELECT b FROM u) FROM t",
+		"SELECT a, (SELECT b WHERE a > 2 UNION ALL SELECT c), (SELECT count(a) UNION ALL SELECT b) FROM t", "SELECT (SELECT max(a) UNION ALL SELECT min(b)) FROM t", "SELECT (SELECT 1 WHERE 0 UNION ALL SELECT min(b)) FROM t GROUP BY c",
+		"SELECT (a, b) = (SELECT 1, 2 WHERE 0 UNION ALL SELECT 2, 'b') FROM t",
+		"SELECT a FROM t WHERE EXISTS (SELECT 1 WHERE 0 UNION ALL SELECT 1 FROM u WHERE u.a = t.a)",
+		// sqlite3 loses the value of the first one.
+		"SELECT (SELECT p FROM v2 UNION ALL SELECT DISTINCT 'B' FROM w LIMIT 8 OFFSET 4)", "SELECT (SELECT p FROM v2 UNION ALL SELECT DISTINCT 2 FROM w UNION ALL SELECT DISTINCT 3 FROM w LIMIT 8 OFFSET 3)", "SELECT (SELECT p FROM v2 UNION ALL SELECT 1 LIMIT 8 OFFSET 3)",
+		"SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a UNION ALL SELECT 2 WHERE c = 'B')", "SELECT EXISTS (SELECT 1 WHERE 0 UNION ALL SELECT 2 WHERE 0), EXISTS (SELECT 1 UNION ALL SELECT 2 LIMIT 0)",
+		"SELECT p FROM (SELECT a AS p, c AS q FROM t) WHERE q IN (SELECT p UNION ALL SELECT 2)", "SELECT p FROM (SELECT DISTINCT a AS p, c AS q FROM t) WHERE q IN (SELECT 1 UNION ALL SELECT 2)",
+		"SELECT a FROM t WHERE a = 1 AND c IN (SELECT a UNION ALL SELECT 3)", "SELECT a FROM t WHERE (a = 1 OR b = 'x') AND a IN (SELECT 3 UNION ALL SELECT 1)",
+		"SELECT max(a) FROM t WHERE a IN (SELECT 3 UNION ALL SELECT 1)", "SELECT (SELECT (SELECT t.a UNION ALL SELECT 2) UNION ALL SELECT 3) FROM t",
+		compoundOf(500, "SELECT 1"), compoundOf(501, "VALUES (1)"),
+	}
+	for _, limit := range []string{"2", "7", "0", "-1", "1 + 1", "(SELECT 6)", "6 OFFSET 2", "3 OFFSET 7", "-1 OFFSET 6", "0 OFFSET 1", "3 OFFSET -1"} {
+		stmts = append(stmts, "SELECT a FROM t UNION ALL SELECT a FROM u LIMIT "+limit)
+		stmts = append(stmts, "SELECT 1 UNION ALL SELECT a FROM t WHERE b > 'a' UNION ALL SELECT count(*) FROM u GROUP BY a UNION ALL SELECT 3 LIMIT "+limit)
+		stmts = append(stmts, "SELECT a FROM t WHERE a IN (SELECT a FROM u UNION ALL SELECT a FROM t LIMIT "+limit+")")
+	}
+	comparePlans(t, setup, stmts)
+	// The names of the columns are those of the first SELECT.
+	diffQueries(t, sqlitecli.NewDB(t, setup), []string{
+		"VALUES (1, 'a')", "SELECT A, c + 1, b AS z FROM t UNION ALL SELECT x, y, 1 FROM e", "SELECT * FROM u UNION ALL SELECT a, c FROM w", "SELECT a FROM w UNION ALL SELECT 1 UNION ALL SELECT rowid FROM t", "VALUES (1) UNION ALL SELECT a FROM t", "SELECT c FROM w UNION ALL VALUES (1)",
+	})
+
+	compareWrites(t, setup, []string{
+		"SELECT 1 ORDER BY 1 UNION ALL SELECT 2", "SELECT 1 LIMIT 1 UNION SELECT 2", "SELECT 1 ORDER BY 1 LIMIT 1 EXCEPT SELECT 2", "SELECT 1 LIMIT 1 UNION ALL SELECT 2 INTERSECT SELECT 3", "SELECT 1 UNION ALL SELECT 2 LIMIT 1 UNION ALL SELECT 3",
+		"SELECT 1 ORDER BY 1 UNION ALL SELECT 2 LIMIT 1 UNION SELECT 3", "SELECT 1 LIMIT 1 UNION ALL SELECT 2 ORDER", "SELECT 1 LIMIT 1 UNION ALL SELECT 2 )", "SELECT (SELECT 1 LIMIT 1 UNION ALL SELECT 2)", "SELECT (SELECT 1 LIMIT 1 UNION ALL SELECT 2 3",
+		"SELECT 1, 2 UNION ALL SELECT 2", "SELECT 1, 2 UNION ALL VALUES (2)", "VALUES (1, 2) UNION ALL SELECT 2", "SELECT 1 UNION ALL SELECT 2, 3 UNION ALL SELECT 4", "SELECT 1, 2 UNION SELECT 2, 3 EXCEPT SELECT 4", "SELECT 1 INTERSECT SELECT 2, 3", "SELECT 1 UNION SELECT 2, 3 EXCEPT SELECT 4, 5",
+		"SELECT zz UNION ALL SELECT yy", "SELECT zz UNION ALL SELECT 1, 2", "SELECT zz, 1 UNION ALL SELECT 1", "SELECT zz UNION ALL SELECT 2 FROM nosuch", "SELECT 1 FROM nosuch UNION ALL SELECT 2 FROM nosuch2", "SELECT 1 UNION SELECT yy",
+		"SELECT 1 UNION ALL", "SELECT 1 UNION ALL SELECT", "SELECT 1 UNION ALL ALL SELECT 2", "SELECT 1 UNION", "SELECT 1 EXCEPT ALL SELECT 2", "SELECT 1 UNION ALL WITH x AS (SELECT 1) SELECT 2", "SELECT 1 UNION ALL SELECT 2 LIMIT zz", "SELECT 1 UNION ALL SELECT 2 LIMIT 'x'", "SELECT 1 UNION ALL SELECT 2 LIMIT NULL",
+		"VALUES", "VALUES (", "VALUES ()", "VALUES (1", "VALUES (1,)", "VALUES (a)", "VALUES (max(1))", "VALUES (1) ORDER BY 1", "VALUES (1) LIMIT 1", "VALUES (1) WHERE 1", "SELECT (VALUES (1, 2))", "SELECT * FROM (VALUES (1, a))", "VALUES (count(*))",
+		"SELECT a COLLATE nosuch FROM t UNION ALL SELECT 2", "SELECT p FROM (SELECT a AS p, c AS q FROM t) WHERE p = (SELECT max(q) UNION ALL SELECT 2)", "SELECT (SELECT 1 FROM (SELECT max(t.a)) WHERE 0 UNION ALL SELECT max(t.a)) FROM t", "SELECT (1, 2) UNION ALL SELECT 1", "SELECT a FROM t WHERE a IN (SELECT 1 UNION ALL SELECT 2, 3)", "SELECT a FROM t WHERE a IN (SELECT 1, 2 UNION ALL SELECT 2, 3)", "SELECT a FROM t WHERE (a, b) IN (SELECT 1 UNION ALL SELECT 2)",
+		compoundOf(3, "SELECT 1") + " LIMIT 1 UNION ALL " + compoundOf(498, "SELECT 1"), compoundOf(3, "SELECT 1") + " LIMIT 1 UNION ALL " + compoundOf(500, "SELECT 1"),
+		"INSERT INTO e VALUES (1, 2), (3) UNION ALL SELECT 1, 2", "CREATE VIEW x8 AS SELECT a FROM temp.u UNION ALL SELECT 1", "CREATE VIEW x8 AS SELECT a FROM zz.u UNION ALL SELECT 1 FROM temp.u",
+		compoundOf(501, "SELECT 1"), compoundOf(501, "SELECT 1") + " foo bar", compoundOf(500, "VALUES (1)") + " UNION ALL SELECT 1",
+		"INSERT INTO e VALUES (1, 2) UNION ALL SELECT 3, 4", "INSERT INTO e SELECT a, b FROM t UNION ALL SELECT a, b FROM u LIMIT 7", "INSERT INTO e VALUES (1, 2) UNION ALL SELECT 3", "INSERT INTO e VALUES (1) UNION ALL SELECT 3", "INSERT INTO e VALUES (1, 2) UNION ALL SELECT a, zz FROM t", "INSERT INTO e VALUES (1, 2) UNION ALL VALUES (3, 4) UNION ALL SELECT a, c FROM w",
+		"INSERT INTO t(b, c) SELECT a, 1 FROM u UNION ALL SELECT a, c FROM w", "INSERT INTO k SELECT 20, 9, 9, 9 UNION ALL SELECT 21, 9, 9, 9", "INSERT INTO u SELECT a + 50, a + 50 FROM t UNION ALL SELECT 1, 2.5", "CREATE TABLE u2(a INT, b REAL, UNIQUE(b))", "INSERT INTO u2 SELECT 1, 97 UNION ALL SELECT * FROM u", "DELETE FROM u2", "INSERT INTO u2 SELECT * FROM u UNION ALL SELECT 1, 99", "INSERT INTO u2 SELECT 1, 98 UNION ALL SELECT * FROM u WHERE 0",
+		"UPDATE t SET c = (SELECT b UNION ALL SELECT 1) WHERE a < 3", "UPDATE t SET (b, c) = (SELECT 1, 2 WHERE a = 2 UNION ALL SELECT a, b) WHERE a < 3", "DELETE FROM t WHERE a IN (SELECT a FROM u UNION ALL SELECT 5)",
+		"CREATE VIEW x1 AS SELECT 1 UNION ALL SELECT 2, 3", "CREATE VIEW x2 AS SELECT 1 UNION SELECT 2 ORDER BY 1", "CREATE VIEW x3 AS SELECT 1 LIMIT 1 UNION SELECT 2", "CREATE VIEW x4 AS VALUES (1, 2)", "SELECT * FROM x4", "CREATE VIEW x5 AS SELECT 1 UNION ALL SELECT a FROM temp.u", "CREATE VIEW x6 AS SELECT 1 UNION ALL SELECT ?", "CREATE VIEW x7 AS SELECT 1 UNION ALL",
+		// A view is looked at before it is refused as a target.
+		"CREATE VIEW y1 AS SELECT a, b AS q FROM t UNION ALL SELECT b, a FROM u", "INSERT INTO y1 VALUES (1)", "INSERT INTO y1(a, q) VALUES (1, 2)", "INSERT INTO y1(b) VALUES (1)", "UPDATE y1 SET q = 1", "UPDATE y1 SET a = zz", "DELETE FROM y1 WHERE b",
+		"CREATE VIEW y2 AS SELECT * FROM t UNION ALL SELECT 1, 2, 3", "UPDATE y2 SET c = 1", "DELETE FROM y2 WHERE zz", "CREATE VIEW y3 AS SELECT * FROM main.v1 UNION ALL SELECT 1, 2", "UPDATE y3 SET b = 1", "UPDATE y3 SET zz = 1", "CREATE VIEW y4 AS SELECT 1 UNION ALL SELECT 1, 2", "DELETE FROM y4", "UPDATE x4 SET column2 = 1", "UPDATE x4 SET zz = 1",
+		"CREATE VIEW y5 AS SELECT 1 AS x UNION ALL SELECT x FROM y5", "DELETE FROM y5", "CREATE VIEW y7 AS SELECT 1 UNION ALL SELECT a COLLATE nope FROM t", "DELETE FROM y7",
+	}, func(s, err, want string) { t.Errorf("%.200s: %s, want %s", s, err, want) })
+
+	// As deep as expressions and the parser's stack go, and more.
+	deep := sqlitecli.NewDB(t, setup)
+	for n := 996; n < 1001; n++ {
+		sum := "1" + strings.Repeat("+1", n)
+		for _, s := range []string{"SELECT (SELECT " + sum + " UNION ALL SELECT 1)", "SELECT (SELECT 1 UNION ALL SELECT " + sum + ")", "VALUES (" + sum + ")", "SELECT EXISTS (VALUES (" + sum + "))"} {
+			_, want := sqlitecli.RunErr(t, deep, "EXPLAIN "+s+";")
+			if _, err := goExplain(deep, s); errString(err) != want {
+				t.Errorf("%.40s with %d additions: %v, want %q", s, n, err, want)
+			}
+		}
+	}
+	for _, f := range []string{
+		"VALUES (%s)", "VALUES (1, %s)", "SELECT 1 UNION ALL SELECT %s", "SELECT 1 UNION ALL VALUES (%s)", "SELECT 1 UNION ALL VALUES (1, %s)", "SELECT 1 UNION ALL SELECT 2 LIMIT %s",
+		"SELECT (VALUES (%s))", "SELECT (SELECT 1 UNION ALL SELECT %s)", "SELECT * FROM (VALUES (1, %s))", "INSERT INTO e VALUES (1, 2) UNION ALL SELECT 1, %s", "INSERT INTO e VALUES (1, 2) UNION ALL VALUES (1, %s)",
+	} {
+		for n := 2484; n < 2500; n++ {
+			s := fmt.Sprintf(f, strings.Repeat("(", n)+"1"+strings.Repeat(")", n))
+			_, want := sqlitecli.RunErr(t, deep, "EXPLAIN "+s+";")
+			if _, err := goExplain(deep, s); errString(err) != want {
+				t.Errorf("%s with %d parentheses: %v, want %q", f, n, err, want)
+			}
+		}
+	}
+
+	db := sqlitecli.NewDB(t, setup+"CREATE VIEW both AS SELECT a FROM t UNION ALL SELECT a FROM u;")
+	for want, stmts := range map[string][]string{
+		"UNION":                         {"SELECT 1 UNION SELECT 2", "SELECT 1 UNION SELECT 2 UNION ALL SELECT 3", "SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT 2)"},
+		"EXCEPT":                        {"SELECT 1 EXCEPT SELECT 2"},
+		"INTERSECT":                     {"INSERT INTO e SELECT 1, 2 INTERSECT SELECT 1, 2"},
+		"ORDER BY of a compound SELECT": {"SELECT 1 UNION ALL SELECT 2 ORDER BY 1", "SELECT 1 AS q UNION ALL SELECT 2 ORDER BY q"},
+		"a compound SELECT in FROM":     {"SELECT * FROM (SELECT 1 UNION ALL SELECT 2)", "SELECT * FROM both"},
+		"VALUES with several rows":      {"VALUES (1), (2)", "INSERT INTO e VALUES (1, 2), (3, 4) UNION ALL SELECT 5, 6"},
+	} {
+		for _, s := range stmts {
+			expectRefused(t, db, s, want)
+		}
+	}
+}
+
+var (
+	compoundFrom  = flag.Int("compoundfrom", 0, "first seed of TestCompoundRandom")
+	compoundSeeds = flag.Int("compoundseeds", 8, "number of seeds of TestCompoundRandom")
+)
+
+// TestCompoundRandom is TestInSubqueryRandom with compound SELECTs, as the
+// statement and as subqueries.
+func TestCompoundRandom(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	for seed := *compoundFrom; seed < *compoundFrom+*compoundSeeds; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			compareExprSubqueries(t, flattenGen{Rand: rand.New(rand.NewSource(int64(seed))), in: seed%2 == 1, compound: true}, flattenSetup+inSetup)
+		})
+	}
+}
+
+// subquery makes a query that is not in FROM: with g.compound, sometimes a
+// compound one.
+func (g flattenGen) subquery(depth int, top bool) (sql string, names []string) {
+	if !g.compound || g.Intn(2) == 0 {
+		return g.query(depth, top)
+	}
+	arm := g
+	arm.arm = true
+	sql, names = arm.query(depth, false)
+	for range 1 + g.Intn(3) {
+		for {
+			if s, n := arm.query(g.Intn(depth+1), false); len(n) == len(names) {
+				sql += " UNION ALL " + s
+				break
+			}
+		}
+	}
+	return sql + g.pick("", "", fmt.Sprintf(" LIMIT %d", g.Intn(9)), fmt.Sprintf(" LIMIT %d OFFSET %d", g.Intn(9), g.Intn(5))), names
+}

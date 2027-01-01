@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -15,6 +16,9 @@ func (c *compiler) flatten(q *query) error {
 		sub := q.sub
 		if len(q.tab.Columns) != len(sub.cols) {
 			return errViewColumns(q.tab, len(sub.cols))
+		}
+		if sub.prior != nil {
+			return errors.New("unsupported: a compound SELECT in FROM")
 		}
 		if sub.isAgg {
 			break
@@ -54,6 +58,7 @@ func canFlatten(q, sub *query) bool {
 	case sub.limit != nil:
 		return q.limit == nil && // (13)
 			sub.limit.Right == nil && // (14)
+			!q.arm && // (15)
 			!q.isAgg && q.where == nil && !q.distinct // (9) (19) (21)
 	}
 	return true
@@ -116,10 +121,7 @@ func (c *compiler) subst(e *parse.Expr, cur int, cols []parse.ResultColumn, dept
 			e.List[i] = c.subst(x, cur, cols, depth)
 		}
 		if q, ok := e.Query.(*query); ok {
-			for d := depth; q != nil; q = q.sub {
-				c.substQuery(q, cur, cols, d)
-				d++
-			}
+			q.eachQuery(depth, func(q *query, depth int) { c.substQuery(q, cur, cols, depth) })
 		}
 		return e
 	}

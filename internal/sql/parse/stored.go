@@ -435,9 +435,9 @@ func (p *parser) createView() (h *ObjectHead, names []string, sel *Select, err e
 		return nil, nil, nil, err
 	}
 	switch t := p.peek(); {
-	case t.Keyword("VALUES"), t.Keyword("WITH"):
+	case t.Keyword("WITH"):
 		return nil, nil, nil, unsupportedf("a view that is not a simple SELECT")
-	case !t.Keyword("SELECT"):
+	case !t.Keyword("SELECT") && !t.Keyword("VALUES"):
 		return nil, nil, nil, p.syntaxError()
 	}
 	s, err := p.selectStmt()

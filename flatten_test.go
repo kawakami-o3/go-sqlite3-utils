@@ -81,7 +81,7 @@ func TestFlatten(t *testing.T) {
 		expectRefused(t, db, s, "reading the table it inserts into")
 	}
 	for s, want := range map[string]string{
-		"SELECT * FROM (VALUES (1))": "VALUES", "SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q)": "WITH", "SELECT * FROM (SELECT 1), t": "joins", "SELECT * FROM (t, u)": "joins",
+		"SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q)": "WITH", "SELECT * FROM (SELECT 1), t": "joins", "SELECT * FROM (t, u)": "joins",
 	} {
 		expectRefused(t, db, s, want)
 	}
@@ -152,7 +152,9 @@ func TestFlattenRandom(t *testing.T) {
 // a SELECT or a table on the right (inSetup).
 type flattenGen struct {
 	*rand.Rand
-	in bool
+	in       bool // IN with a subquery
+	compound bool // compound SELECTs, see subquery
+	arm      bool // no ORDER BY or LIMIT, for a part of a compound SELECT
 }
 
 func (g flattenGen) pick(s ...string) string { return s[g.Intn(len(s))] }
@@ -209,6 +211,8 @@ func (g flattenGen) cond(cols []string) string {
 // query makes a SELECT with depth subqueries inside, and the names of its
 // columns.
 func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
+	arm := g.arm
+	g.arm = false
 	var from string
 	var cols []string
 	if depth == 0 && !top && g.Intn(8) == 0 {
@@ -260,6 +264,9 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 		if oneIn(3) {
 			sql += " HAVING " + g.cond(cols)
 		}
+	}
+	if arm {
+		return sql, names
 	}
 	if (top && (!agg || group) || oneIn(4)) && oneIn(3) {
 		sql += " ORDER BY " + g.pick(cols...) + g.pick("", " DESC", " NULLS LAST", " COLLATE nocase", " + 1")

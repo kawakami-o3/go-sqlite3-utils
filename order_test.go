@@ -333,10 +333,8 @@ func TestOrderByErrors(t *testing.T) {
 	for _, q := range []string{
 		"SELECT t FROM v ORDER BY abs(t)",
 		"SELECT t FROM v LIMIT abs(1)",
-		"SELECT t FROM v LIMIT 1 UNION ALL SELECT 1",
 		"SELECT t FROM v ORDER BY abs(t)",
 		"SELECT t FROM v LIMIT abs(1)",
-		"SELECT t FROM v ORDER BY t UNION SELECT 1",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {

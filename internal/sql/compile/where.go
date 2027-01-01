@@ -195,9 +195,7 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 				walk(x)
 			}
 			if q, ok := e.Query.(*query); ok {
-				for ; q != nil; q = q.sub {
-					q.eachExpr(walk)
-				}
+				q.eachQuery(0, func(q *query, _ int) { q.eachExpr(walk) })
 			}
 		}
 		walk(where)
@@ -352,7 +350,7 @@ restart:
 		// A term for each element, all of the same expression. This one is
 		// not tested if an index does it for all of them.
 		q, ok := e.Query.(*query)
-		if n := vectorSize(e.Left); ok && t.field == 0 && e.Left.Op == parse.OpVector && !q.minMaxAgg && !w.or && n <= 255 {
+		if n := vectorSize(e.Left); ok && t.field == 0 && e.Left.Op == parse.OpVector && q.prior == nil && !q.minMaxAgg && !w.or && n <= 255 {
 			for k := range n {
 				nt := &w.terms[w.add(e, i)]
 				nt.slice, nt.field = true, k+1

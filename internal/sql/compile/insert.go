@@ -480,7 +480,7 @@ func tableAffinity(t *schema.Table) string {
 // many columns as the target and no WHERE. The test is wider than
 // xferOptimization's, so as never to code an INSERT it would transfer.
 func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
-	if s.From == nil || s.Where != nil || s.GroupBy != nil || s.Having != nil || s.Distinct || s.OrderBy != nil || s.Limit != nil ||
+	if s.Prior != nil || s.From == nil || s.Where != nil || s.GroupBy != nil || s.Having != nil || s.Distinct || s.OrderBy != nil || s.Limit != nil ||
 		len(s.Columns) != 1 || !s.Columns[0].Star || s.Columns[0].Table != "" {
 		return false
 	}
