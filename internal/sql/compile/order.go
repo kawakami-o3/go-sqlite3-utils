@@ -277,64 +277,20 @@ func nnColl(k collation) string {
 	return k.name
 }
 
-// eqTerm is what sqlite3WhereFindTerm finds for column col of the table of
-// cursor cur (-1 for the rowid) with WO_EQ|WO_IS|WO_ISNULL and every other table not
-// ready: a term col = X, col IS X or col IS NULL whose X reads no table,
-// following equivalences (whereScanNext with WO_EQUIV terms). An = or IS
-// term comes first; otherwise the first IS NULL; nil if none.
-//
-// With withIN (WO_IN too), col IN (list) counts as IS NULL does: the first
-// of either is found.
-func (w *whereClause) eqTerm(cur, col int, withIN bool) *term {
-	equiv := []tabCol{{cur, col}}
-	var other *term
-	for k := 0; k < len(equiv); k++ {
-		for i := range w.terms {
-			t := &w.terms[i]
-			e := t.e
-			if e == nil || !t.leftCol {
-				continue
-			}
-			left := skipCollate(t.left())
-			if !isColumn(left, equiv[k].cur, equiv[k].col) {
-				continue
-			}
-			if w.isEquivalence(i) {
-				right := skipCollate(e.Right)
-				if x := (tabCol{right.Cursor, right.ColIdx}); len(equiv) < 11 && !slices.Contains(equiv, x) {
-					equiv = append(equiv, x)
-				}
-			}
-			switch e.Op {
-			case parse.OpEq, parse.OpIs, parse.OpIsNull:
-			case parse.OpIn:
-				if withIN && other == nil && t.prereqRight == 0 {
-					other = t
-				}
-				continue
-			default:
-				continue
-			}
-			if e.Op != parse.OpIsNull && !t.single {
-				continue // eOperator holds only WO_EQUIV
-			}
-			if e.Op != parse.OpIsNull {
-				if r := skipCollate(e.Right); isColumn(r, cur, col) {
-					continue
-				}
-			}
-			if t.prereqRight != 0 {
-				continue
-			}
-			if e.Op != parse.OpIsNull {
-				return t
-			}
-			if other == nil {
-				other = t
-			}
+// findTerm is sqlite3WhereFindTerm: of the terms scan finds, the first = or IS
+// whose right side reads no table, or else the first one; nil without any.
+func (w *whereClause) findTerm(cur, col, mask int, notReady uint64) *term {
+	var first *term
+	for _, h := range w.scan(cur, col, mask, notReady, nil) {
+		t := &h.wc.terms[h.i]
+		if t.prereqRight == 0 && h.op&(woEq|woIs) != 0 {
+			return t
+		}
+		if first == nil {
+			first = t
 		}
 	}
-	return other
+	return first
 }
 
 // tabCol is a column (-1 for the rowid) of the table of a cursor.

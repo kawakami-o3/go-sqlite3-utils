@@ -693,7 +693,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT 'a' REGEXP 'a'",
 		"SELECT 'a' -> 'a'",
 		"SELECT CURRENT_TIME",
-		"SELECT DISTINCT q.a FROM p, p AS q",
 		"SELECT * FROM pragma_table_info('p')",
 		"SELECT * FROM sqlite_temp_master",
 		"SELECT * FROM temp.sqlite_schema",

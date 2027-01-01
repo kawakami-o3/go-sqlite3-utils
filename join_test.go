@@ -215,11 +215,53 @@ func TestInnerJoins(t *testing.T) {
 	}, func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
 	db := sqlitecli.NewDB(t, starSetup())
 	for _, s := range []string{
-		"SELECT * FROM t1, t2 ORDER BY t1.a", "SELECT DISTINCT t1.a FROM t1, t2", "SELECT count(*) FROM t1, t2", "SELECT * FROM t1, t2 GROUP BY t1.a", "SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a",
-		"SELECT (SELECT sum(t2.b) FROM t1, t2) FROM t6", "SELECT 1 FROM t6 WHERE (SELECT sum(t2.b + t6.b) FROM t1, t2)", "SELECT * FROM t1 JOIN t3 ON t1.a = t3.k OR t1.b = t3.k",
+		"SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1, (SELECT a FROM t2) x ORDER BY x.a", "SELECT * FROM (SELECT t1.a FROM t1, t2 ORDER BY t1.a)",
 	} {
 		expectRefused(t, db, s, "joins")
 	}
+}
+
+// TestJoinOrder compares inner joins with an ORDER BY, GROUP BY, DISTINCT or
+// aggregates, and those with an OR that indexes find.
+func TestJoinOrder(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	comparePlans(t, starSetup(), []string{
+		// In the order of the loops: all of it, a part, or none.
+		"SELECT * FROM t3, t4 ORDER BY t3.k, t4.k", "SELECT * FROM t3, t4 ORDER BY t4.k DESC, t3.k", "SELECT * FROM t3, t4 ORDER BY t3.k DESC, t4.k DESC", "SELECT * FROM t3, t4 ORDER BY t3.k, t4.b", "SELECT * FROM t3, t4 ORDER BY t3.b, t4.k",
+		"SELECT * FROM t1, t3 ORDER BY t1.a, t3.k", "SELECT * FROM t1, t3 ORDER BY t1.a, t3.k LIMIT 3", "SELECT * FROM t1, t3 ORDER BY t3.k LIMIT 3", "SELECT * FROM t1 CROSS JOIN t3 ORDER BY t3.k LIMIT 3", "SELECT * FROM t1 CROSS JOIN t3 ORDER BY t3.k DESC LIMIT 3 OFFSET 2",
+		"SELECT * FROM t1 CROSS JOIN t2 ORDER BY t2.b LIMIT 2", "SELECT * FROM t1 CROSS JOIN t2 ORDER BY t2.b NULLS LAST LIMIT 2", "SELECT * FROM t1 CROSS JOIN t2 WHERE t2.b IN (1, 2) ORDER BY t2.b, t2.rowid LIMIT 2",
+		"SELECT * FROM t3 JOIN t4 ON t4.k = t3.k ORDER BY t3.k, t4.b", "SELECT * FROM t3 JOIN t4 ON t4.k = t3.k ORDER BY t4.k, t3.b", "SELECT * FROM t3 JOIN t4 ON t4.k = t3.a ORDER BY t3.a, t3.b, t3.k, t4.c", "SELECT * FROM t3, t4 WHERE t4.a = t3.a ORDER BY t3.a, t3.b, t4.a, t4.b",
+		"SELECT * FROM t2, t3 WHERE t3.a = t2.b ORDER BY t2.b, t3.a, t3.b", "SELECT * FROM t2, t3 WHERE t3.a = t2.b AND t2.b = 1 ORDER BY t3.a, t3.b", "SELECT * FROM t2, t3 WHERE t3.a = t2.b ORDER BY t3.a COLLATE nocase, t2.b", "SELECT * FROM t3, t4 ORDER BY t3.k, t3.k + t4.k", "SELECT * FROM t3 JOIN t4 USING (k) ORDER BY k, t3.a + t4.a",
+		"SELECT t1.a FROM t1, t3 ORDER BY 'x', t3.k", "SELECT t2.b FROM t2, t2 x WHERE x.b = t2.b ORDER BY t2.b, x.rowid", "SELECT * FROM t3, t4, t6 WHERE t3.k = t4.k AND t4.a = t6.k ORDER BY t3.k DESC, t6.k DESC, t4.b",
+		"SELECT * FROM t1 CROSS JOIN t3 ON t3.k = t1.a ORDER BY t3.b LIMIT 2", "SELECT * FROM t1 CROSS JOIN t3 WHERE t3.k IN (1, 2, 3) ORDER BY t3.k DESC LIMIT 2", "SELECT * FROM t1 CROSS JOIN t3 WHERE t3.a IN (1, 2) ORDER BY t3.a, t3.b LIMIT 2", "SELECT t2.b FROM t1 CROSS JOIN t2 WHERE t2.b > 1 ORDER BY t2.b NULLS LAST, t1.a",
+		"SELECT t3.k, count(*) FROM t3 CROSS JOIN t4 WHERE t4.k = 1 OR t4.a = 2 GROUP BY t3.k ORDER BY t3.k DESC", "SELECT t3.k, count(*) FROM t3 CROSS JOIN t1 WHERE t1.a = t3.a GROUP BY t3.k ORDER BY t3.k DESC",
+		// An automatic index is made for a table after one with an index in the order asked for.
+		"SELECT t1.c FROM t2, t2 x ON x.b = t2.b NATURAL JOIN t2 y, t1 WHERE t1.rowid = t1.c AND (y.b < 2 OR y.b = 1 + 1) AND y.b = t2.b ORDER BY x.b", "SELECT x.c FROM t2, t2 x ON x.b = t2.b NATURAL JOIN t2 y ORDER BY x.b",
+		"SELECT DISTINCT t1.a FROM t1, t2", "SELECT DISTINCT t3.k, t4.k FROM t3, t4", "SELECT DISTINCT t3.a FROM t3, t4 WHERE t4.k = t3.a", "SELECT DISTINCT t4.k, t3.a FROM t3, t4 WHERE t4.k = t3.a", "SELECT DISTINCT t2.b FROM t2, t3 ORDER BY t2.b", "SELECT DISTINCT t3.k FROM t3, t1 ORDER BY t1.a LIMIT 2", "SELECT DISTINCT t2.b, t3.k FROM t2, t3 ORDER BY t3.k",
+		"SELECT t3.k, count(*) FROM t3, t1 GROUP BY t3.k", "SELECT t1.a, t3.a, sum(t3.k), count(t1.c) FROM t1, t3 WHERE t1.b = t3.b GROUP BY t1.a, t3.a", "SELECT t3.a, t3.b, max(t1.a) FROM t3, t1 GROUP BY t3.b, t3.a ORDER BY t3.b, t3.a", "SELECT t3.a, t3.b FROM t3, t1 GROUP BY t3.a, t3.b ORDER BY t3.a DESC, t3.b DESC",
+		"SELECT t3.k, t4.k, count(*) FROM t3, t4 GROUP BY 2, 1 HAVING t3.k > 2 AND count(*) < 9 ORDER BY 1, 2", "SELECT t4.a, count(DISTINCT t3.a) FROM t3, t4 GROUP BY t4.a", "SELECT t1.a, t1.a + t2.a FROM t1, t2 GROUP BY t1.a + t2.a", "SELECT t2.a, t3.a, t4.a FROM t2, t3, t4 WHERE t2.b = t3.k AND t3.k = t4.k GROUP BY t3.k",
+		"SELECT count(*) FROM t1, t2", "SELECT sum(t1.a), sum(t2.a), t1.a, t2.a FROM t1, t2", "SELECT min(t2.b) FROM t1, t2", "SELECT max(t2.b), t1.a FROM t1, t2 WHERE t1.a = t2.a", "SELECT min(t3.k) FROM t3, t4 WHERE t3.a = t4.k", "SELECT max(t3.k), t4.b FROM t3, t4 WHERE t3.a = t4.a", "SELECT max(t3.a) FROM t3, t1 WHERE t3.a IN (1, 2)",
+		"SELECT max(t2.b) FROM t1 CROSS JOIN t2 WHERE t2.b IN (1, 2)", "SELECT count(DISTINCT t3.k) FROM t3, t1", "SELECT count(DISTINCT t2.b) FROM t2, t1", "SELECT max(t1.a + t2.a) FROM t1, t2", "SELECT (SELECT sum(t2.b) FROM t1, t2) FROM t6", "SELECT 1 FROM t6 WHERE (SELECT sum(t2.b + t6.b) FROM t1, t2)",
+		// The branches of the OR search with the tables read before. What they cannot test is tested later.
+		"SELECT * FROM t1 JOIN t3 ON t1.a = t3.k OR t1.b = t3.k", "SELECT * FROM t1, t3 WHERE t3.k = t1.a OR t3.a = t1.b", "SELECT * FROM t1, t3 WHERE t3.k = 1 OR t3.a = t1.b", "SELECT * FROM t1, t2 WHERE (t2.b = 1 OR t2.rowid = 2) AND t2.a = t1.a", "SELECT t2.b FROM t1, t2 WHERE t2.b = t1.a OR t2.b = t1.b OR t2.b IS NULL",
+		"SELECT * FROM t3 CROSS JOIN t1 WHERE (t3.k = 1 AND t1.a = 2) OR (t3.a = 1 AND t1.a = 1)", "SELECT * FROM t3 CROSS JOIN t1 WHERE (t3.k = 1 OR t3.a = 1) AND t3.b = t1.b", "SELECT * FROM t3 CROSS JOIN t4 WHERE (t3.k = 1 OR t3.a = 2) AND (t4.k = t3.a OR t4.a = t3.k)",
+		"SELECT * FROM t1 CROSS JOIN t3 CROSS JOIN t4 WHERE (t3.k = t1.a OR t3.a = t1.b AND (t3.b = 1 OR t3.k = t4.k)) AND t4.a = t3.a", "SELECT * FROM t3 CROSS JOIN t4 WHERE (t3.k = 1 OR (t3.k = 2 OR t3.a = 1) AND t4.b = 1)", "SELECT * FROM t1, t3, t4 WHERE (t4.k = t1.a OR t4.a = t3.a) AND t3.k = t1.b",
+		"SELECT * FROM t1, t3 WHERE t3.k = t1.a OR t3.a = t1.b ORDER BY t1.a LIMIT 4", "SELECT count(*), max(t3.k) FROM t1, t3 WHERE t3.k = t1.a OR t3.a = t1.b", "SELECT t3.k FROM t3, t2 WHERE t3.k = 1 OR t3.a = t2.b GROUP BY t3.k",
+		// Elsewhere than at the top.
+		"SELECT t6.k, (SELECT t1.a FROM t1, t2 WHERE t2.b = t6.a ORDER BY t2.b, t1.a LIMIT 1) FROM t6", "SELECT * FROM t6 WHERE a IN (SELECT max(t1.a) FROM t1, t2 GROUP BY t2.b)", "SELECT t1.a FROM t1, t2 UNION SELECT t3.k FROM t3, t4 ORDER BY 1", "INSERT INTO e SELECT DISTINCT t1.a, t3.b FROM t1, t3 ORDER BY t3.k",
+		"SELECT * FROM (SELECT t1.a x, count(*) FROM t1, t2 GROUP BY t1.a) WHERE x > 1",
+	})
+	var cols, y strings.Builder
+	for i := range 1001 {
+		fmt.Fprintf(&cols, ", c%d", i)
+		if i < 999 {
+			fmt.Fprintf(&y, ", y.c%d", i)
+		}
+	}
+	wide := "SELECT x.*" + y.String() + " FROM w x, w y GROUP BY 1 ORDER BY y.c999"
+	compareWrites(t, "CREATE TABLE w("+cols.String()[2:]+");", []string{wide, wide + ", y.c1000"},
+		func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
 }
 
 var (
@@ -311,10 +353,44 @@ func (g joinGen) query() string {
 	for i := 0; n > 4 && i < n; i++ { // not too many rows
 		where = append(where, tabs[i]+".rowid < 4")
 	}
-	s := "SELECT " + g.pick("*", col(g.pick(tabs...)), col(g.pick(tabs...))+", "+col(g.pick(tabs...)), "x1.*") + " FROM " + from
+	if g.Intn(4) == 0 {
+		x := g.pick(tabs...)
+		or := cond(x, g.pick("", g.pick(tabs...))) + " OR " + cond(x, g.pick("", g.pick(tabs...)))
+		if g.Intn(3) == 0 {
+			or += " AND " + cond(g.pick(tabs...), "")
+		}
+		where = append(where, "("+or+")")
+	}
+	list := func() string {
+		s := col(g.pick(tabs...))
+		for range g.Intn(3) {
+			s += g.pick("", " DESC", "", "") + ", " + col(g.pick(tabs...))
+		}
+		return s
+	}
+	plain := func() string { return strings.ReplaceAll(list(), " DESC", "") }
+	cols, end := g.pick("*", col(g.pick(tabs...)), plain(), "x1.*"), ""
+	switch g.Intn(8) {
+	case 0, 1:
+		end = " ORDER BY " + list()
+	case 2:
+		cols = "DISTINCT " + plain()
+		end = g.pick("", " ORDER BY "+list())
+	case 3, 4:
+		group := plain()
+		cols = group + ", " + g.pick("count(*)", "max("+col(g.pick(tabs...))+")", "count(DISTINCT "+col(g.pick(tabs...))+")")
+		end = " GROUP BY " + group + g.pick("", " ORDER BY "+group, " ORDER BY "+list())
+	case 5:
+		cols = g.pick("count(*)", "min", "max", "sum")
+		if cols != "count(*)" {
+			cols += "(" + col(g.pick(tabs...)) + ")"
+		}
+	}
+	s := "SELECT " + cols + " FROM " + from
 	if where != nil {
 		s += " WHERE " + strings.Join(where, " AND ")
 	}
+	s += end
 	if g.Intn(8) == 0 {
 		s += " LIMIT 5"
 	}

@@ -49,10 +49,9 @@ func (s *scope) sources() []*source {
 }
 
 // plainJoin reports whether q is a join that can be coded: of tables, without
-// outer joins, and with its rows in any order.
+// outer joins.
 func (q *query) plainJoin() bool {
-	return !q.isAgg && !q.distinct && q.terms == nil &&
-		!slices.ContainsFunc(q.sources(), func(s *source) bool { return s.sub != nil || s.join&parse.JoinOuter != 0 })
+	return !slices.ContainsFunc(q.sources(), func(s *source) bool { return s.sub != nil || s.join&parse.JoinOuter != 0 })
 }
 
 // columnIndex is sqlite3ColumnIndex: the column called name, or -1.
