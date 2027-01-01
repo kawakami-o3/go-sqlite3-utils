@@ -101,17 +101,66 @@ func TestUnionAll(t *testing.T) {
 
 	db := sqlitecli.NewDB(t, setup+"CREATE VIEW both AS SELECT a FROM t UNION ALL SELECT a FROM u;")
 	for want, stmts := range map[string][]string{
-		"UNION":                         {"SELECT 1 UNION SELECT 2", "SELECT 1 UNION SELECT 2 UNION ALL SELECT 3", "SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT 2)"},
-		"EXCEPT":                        {"SELECT 1 EXCEPT SELECT 2"},
-		"INTERSECT":                     {"INSERT INTO e SELECT 1, 2 INTERSECT SELECT 1, 2"},
-		"ORDER BY of a compound SELECT": {"SELECT 1 UNION ALL SELECT 2 ORDER BY 1", "SELECT 1 AS q UNION ALL SELECT 2 ORDER BY q"},
-		"a compound SELECT in FROM":     {"SELECT * FROM (SELECT 1 UNION ALL SELECT 2)", "SELECT * FROM both"},
-		"VALUES with several rows":      {"VALUES (1), (2)", "INSERT INTO e VALUES (1, 2), (3, 4) UNION ALL SELECT 5, 6"},
+		"ORDER BY of a compound SELECT with COLLATE": {"SELECT 1 UNION SELECT 2 ORDER BY 1 COLLATE nocase", "SELECT b FROM t EXCEPT SELECT 2 UNION ALL SELECT 3 ORDER BY b COLLATE binary"},
+		"a compound SELECT in FROM":                  {"SELECT * FROM (SELECT 1 UNION ALL SELECT 2)", "SELECT * FROM both"},
+		"VALUES with several rows":                   {"VALUES (1), (2)", "INSERT INTO e VALUES (1, 2), (3, 4) UNION ALL SELECT 5, 6"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)
 		}
 	}
+}
+
+// TestCompoundMerge compares UNION, EXCEPT, INTERSECT and ORDER BY of a
+// compound SELECT.
+func TestCompoundMerge(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	setup := flattenSetup + inSetup
+	var stmts []string
+	for _, op := range []string{"UNION", "EXCEPT", "INTERSECT", "UNION ALL"} {
+		for _, s := range []string{
+			"SELECT a, b FROM t # SELECT a, b FROM u", "SELECT b FROM t # SELECT a FROM w", "SELECT a FROM w # SELECT b FROM t", "SELECT NULL # SELECT NULL", "SELECT 1 # SELECT 1.0 # SELECT '1'",
+			"SELECT a FROM t # SELECT a FROM u # SELECT 3", "SELECT a FROM t # SELECT a FROM u # SELECT 3 # SELECT c FROM t", "SELECT a FROM t # SELECT a FROM u # SELECT 3 # SELECT c FROM t # SELECT 4 # SELECT 5 # VALUES (6)",
+			"SELECT a FROM t UNION ALL SELECT 1 # SELECT a FROM u UNION SELECT 9", "SELECT DISTINCT c FROM t # SELECT count(*) FROM u GROUP BY a", "SELECT p FROM v2 # SELECT a FROM v1",
+			"SELECT a FROM t WHERE a IN (SELECT a FROM u # SELECT 1)", "SELECT a FROM t WHERE (a, b) NOT IN (SELECT a, b FROM u # SELECT 1, 'a')", "SELECT (SELECT a FROM u # SELECT 1)", "SELECT (1, 2) = (SELECT a, b FROM u # SELECT 1, 2)",
+			"SELECT a FROM t WHERE EXISTS (SELECT a FROM u WHERE u.a = t.a # SELECT c)", "SELECT (SELECT t.a # SELECT max(a) FROM u) FROM t",
+			"SELECT a FROM t # SELECT a FROM u ORDER BY 1 DESC", "SELECT a, b FROM t # SELECT b, a FROM u ORDER BY 2, 1 DESC", "SELECT a, b, c FROM t # SELECT b, a, 1 FROM u ORDER BY 3 NULLS LAST", "SELECT a, b, c FROM t # SELECT b, a, 1 FROM u ORDER BY 1, 3, 1 DESC",
+			"SELECT a AS p, c AS q FROM t # SELECT a AS q, b AS p FROM u ORDER BY p", "SELECT a + 1, c FROM t # SELECT a, b FROM u ORDER BY a + 1", "SELECT a, c FROM t # SELECT b, a FROM u ORDER BY b", "SELECT 1, c FROM t # SELECT max(a), 2 FROM u ORDER BY max(a)", "SELECT a FROM t # SELECT b FROM u ORDER BY u.b",
+			"SELECT EXISTS (SELECT a FROM t # SELECT 1 ORDER BY 1)", "SELECT a FROM t WHERE a IN (SELECT a FROM u # SELECT 1 ORDER BY 1 DESC)",
+		} {
+			stmts = append(stmts, strings.ReplaceAll(s, "#", op))
+		}
+		for _, limit := range []string{"1", "2", "0", "-1", "1 + 0", "1 OFFSET 0", "1 OFFSET 1", "3 OFFSET 2", "(SELECT 2)"} {
+			for _, s := range []string{"SELECT a FROM t # SELECT a FROM u LIMIT ", "SELECT a FROM t # SELECT a FROM u ORDER BY 1 DESC LIMIT ", "SELECT a FROM t # SELECT 1 # SELECT a FROM u # SELECT 2 # SELECT c FROM t ORDER BY a LIMIT "} {
+				stmts = append(stmts, strings.ReplaceAll(s, "#", op)+limit)
+			}
+		}
+	}
+	stmts = append(stmts,
+		// A name that a query does not have marks its first column as read.
+		"SELECT b, c FROM t UNION SELECT a AS zz, b FROM u ORDER BY zz", "SELECT b FROM t UNION ALL SELECT p FROM (SELECT a AS p, b AS q FROM u) UNION ALL SELECT 1 AS zz ORDER BY zz",
+		"SELECT q FROM (SELECT b || 'x' AS p, a AS q FROM t LIMIT 3) UNION SELECT 1 AS zz ORDER BY zz", "SELECT q FROM (SELECT DISTINCT b || 'x' AS p, a AS q FROM t) UNION ALL SELECT 1 AS zz ORDER BY zz",
+		// An AS name comes before a column of the table.
+		"SELECT a AS b, b AS x FROM t UNION SELECT a, b FROM u ORDER BY b DESC",
+		"SELECT b COLLATE nocase FROM t UNION ALL SELECT a FROM w ORDER BY b COLLATE binary", "SELECT b FROM t UNION ALL SELECT a FROM w ORDER BY 1 COLLATE nocase COLLATE binary DESC",
+		strings.ReplaceAll(compoundOf(40, "SELECT a FROM t"), " ALL", ""), compoundOf(33, "SELECT a FROM t")+" ORDER BY 1 LIMIT 5",
+	)
+	comparePlans(t, setup, stmts)
+	diffQueries(t, sqlitecli.NewDB(t, setup), []string{
+		"SELECT A, b AS z FROM t UNION SELECT a, b FROM u", "SELECT a AS q FROM t EXCEPT SELECT a AS r FROM u ORDER BY r",
+	})
+	many := strings.Repeat("1, ", 2000)
+	compareWrites(t, setup, []string{
+		"SELECT 1 UNION SELECT 2 ORDER BY 2", "SELECT 1 UNION SELECT 2 ORDER BY 0", "SELECT 1 UNION SELECT 2 ORDER BY 1, -1", "SELECT 1, 2 UNION SELECT 2, 3 ORDER BY 1, 2, 3", "SELECT 1 UNION SELECT 2 ORDER BY zz", "SELECT 1 UNION SELECT 2 ORDER BY 1, zz, 3", "SELECT 1 UNION ALL SELECT 2 ORDER BY 3, zz",
+		"SELECT a FROM t UNION SELECT b FROM u ORDER BY c", "SELECT a FROM t UNION SELECT b FROM u ORDER BY (SELECT 1)", "SELECT 1 UNION SELECT 2 ORDER BY 1.0", "SELECT a FROM t UNION SELECT 2 ORDER BY likely(a)", "SELECT 1 UNION SELECT 2 ORDER BY 'x'", "SELECT zz UNION SELECT 2 ORDER BY 9", "SELECT a FROM t UNION SELECT b FROM u ORDER BY nosuch(a)",
+		"SELECT a FROM t WHERE EXISTS (SELECT 1 UNION SELECT 2 ORDER BY t.a)", "SELECT 1 UNION SELECT 2 ORDER BY " + many + "1", "SELECT 1 UNION SELECT 2 ORDER BY " + many[3:] + "1", "SELECT 1 UNION SELECT 2 LIMIT 'x'", "SELECT 1, 2 UNION SELECT 3 ORDER BY 7",
+		"INSERT INTO e SELECT a, b FROM t UNION SELECT a, b FROM u ORDER BY 2 DESC LIMIT 4", "INSERT INTO e SELECT a, b FROM t EXCEPT SELECT a, b FROM u", "INSERT INTO e VALUES (1, 2) INTERSECT SELECT 1, 2",
+		"UPDATE t SET c = (SELECT b UNION SELECT 1 ORDER BY 1 DESC) WHERE a < 3", "UPDATE t SET (b, c) = (SELECT 1, a EXCEPT SELECT 1, 2)", "DELETE FROM t WHERE a IN (SELECT a FROM u INTERSECT SELECT a FROM t)",
+		"CREATE VIEW x1 AS SELECT a FROM t UNION SELECT b FROM u ORDER BY b", "CREATE VIEW x2 AS SELECT 1 UNION SELECT 2 ORDER BY zz", "DELETE FROM x1", "DELETE FROM x2",
+		// A name that the table of a statement does not have.
+		"UPDATE t SET a = zz", "DELETE FROM t WHERE zz",
+	}, func(s, err, want string) { t.Errorf("%.200s: %s, want %s", s, err, want) })
 }
 
 var (
@@ -141,13 +190,25 @@ func (g flattenGen) subquery(depth int, top bool) (sql string, names []string) {
 	arm := g
 	arm.arm = true
 	sql, names = arm.query(depth, false)
-	for range 1 + g.Intn(3) {
+	op, all := "", true
+	for range 1 + g.Intn(4) {
+		if op == "" || g.Intn(2) == 0 {
+			op = g.pick(" UNION ALL ", " UNION ALL ", " UNION ", " EXCEPT ", " INTERSECT ")
+		}
+		all = all && op == " UNION ALL "
 		for {
 			if s, n := arm.query(g.Intn(depth+1), false); len(n) == len(names) {
-				sql += " UNION ALL " + s
+				sql += op + s
 				break
 			}
 		}
+	}
+	for i := range g.Intn(3) {
+		sql += []string{" ORDER BY ", ", "}[i] + fmt.Sprint(1+g.Intn(len(names)))
+		if all {
+			sql += g.pick("", "", " COLLATE nocase", " COLLATE binary")
+		}
+		sql += g.pick("", "", " DESC", " NULLS LAST", " DESC NULLS FIRST")
 	}
 	return sql + g.pick("", "", fmt.Sprintf(" LIMIT %d", g.Intn(9)), fmt.Sprintf(" LIMIT %d OFFSET %d", g.Intn(9), g.Intn(5))), names
 }

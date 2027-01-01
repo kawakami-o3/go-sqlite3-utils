@@ -288,9 +288,18 @@ func (vm *VM) stepAggregate(op *Op) (bool, error) {
 		}
 		vm.regs[op.P2] = intVal(n)
 	case OpCompare:
-		// Only OP_Jump follows: the directions of the key do not matter to
-		// it when it tells equal from not equal.
-		vm.compare = recordCompare(vm.regs[op.P1:op.P1+op.P3], vm.regs[op.P2:op.P2+op.P3], op.P4.(*KeyInfo), op.P3, 0)
+		a, b := vm.regs[op.P1:], vm.regs[op.P2:]
+		if op.P5&Permute != 0 {
+			// The fields to compare are those of the OP_Permutation before.
+			cols := vm.prog.Ops[vm.pc-2].P4.([]int)
+			pa, pb := make([]record.Value, op.P3), make([]record.Value, op.P3)
+			for i, col := range cols {
+				pa[i], pb[i] = a[col], b[col]
+			}
+			a, b = pa, pb
+		}
+		vm.compare = recordCompare(a[:op.P3], b[:op.P3], op.P4.(*KeyInfo), op.P3, 0)
+	case OpPermutation:
 	case OpJump:
 		switch {
 		case vm.compare < 0:
