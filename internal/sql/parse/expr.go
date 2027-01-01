@@ -57,6 +57,10 @@ const (
 	OpVector // (List...): a row value, of two or more
 	OpSelect // (SELECT ...): Query
 	OpExists // EXISTS (SELECT ...): Query
+	// OpSelectColumn is column ColIdx of the subquery Left, an OpSelect, in the
+	// place of one of Cursor values (sqlite3's TK_SELECT_COLUMN). The columns
+	// share Left, and so do their copies: the subquery runs for the first.
+	OpSelectColumn
 )
 
 // Flags on expression nodes.
@@ -162,7 +166,9 @@ func (e *Expr) Copy() *Expr {
 		return nil
 	}
 	c := *e
-	c.Left = e.Left.Copy()
+	if e.Op != OpSelectColumn {
+		c.Left = e.Left.Copy()
+	}
 	c.Right = e.Right.Copy()
 	c.Fixed = e.Fixed.Copy()
 	if e.List != nil {
@@ -175,6 +181,11 @@ func (e *Expr) Copy() *Expr {
 		c.Query = e.Query.CopyQuery()
 	}
 	return &c
+}
+
+// SelectColumn is column i of the subquery sel in the place of one of n values.
+func SelectColumn(sel *Expr, i, n int) *Expr {
+	return &Expr{Op: OpSelectColumn, Left: sel, ColIdx: i, Cursor: n, Pos: sel.Pos, End: sel.End, Height: 1}
 }
 
 // EachSubquery calls f with each subquery in e, but not with those inside of

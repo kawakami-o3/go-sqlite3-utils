@@ -87,13 +87,17 @@ func (p *parser) updateStmt() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		if list && e.Op == OpSelect {
-			return nil, unsupportedf("SET of a list of columns to a subquery")
-		}
 		// sqlite3ExprListAppendVector.
 		values := []*Expr{e}
-		if list && e.Op == OpVector {
+		switch {
+		case list && e.Op == OpVector:
 			values = e.List
+		case list && e.Op == OpSelect:
+			// How many columns it has is known once * is expanded.
+			values = nil
+			for i := range cols {
+				values = append(values, SelectColumn(e, i, len(cols)))
+			}
 		}
 		if len(cols) != len(values) {
 			p.fail(fmt.Errorf("%d columns assigned %d values", len(cols), len(values)))

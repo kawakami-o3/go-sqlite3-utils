@@ -978,7 +978,7 @@ func (p *planner) rangeVectorLen(ix *schema.Index, nEq int, e *parse.Expr) int {
 			return i
 		}
 		col, d, coll := column(nEq + i)
-		l, r := e.Left.List[i], e.Right.List[i]
+		l, r := e.Left.List[i], vectorField(e.Right, i)
 		if !isColumn(l, p.c.cur, col) || d != desc || compareAffinity(r, affinity(l)) != affinity(l) {
 			return i
 		}

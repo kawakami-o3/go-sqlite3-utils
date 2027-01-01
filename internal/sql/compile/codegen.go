@@ -237,6 +237,22 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			break
 		}
 		return c.codeSubquery(e)
+	case parse.OpSelectColumn:
+		s, ok := e.Left.Subrtn.(*subRtn)
+		if !ok || s.c != c {
+			c.codeSubquery(e.Left)
+			if s, ok = e.Left.Subrtn.(*subRtn); !ok || s.c != c {
+				break // after an error
+			}
+		}
+		n := vectorSize(e.Left)
+		if s.reg == 0 && c.err != nil {
+			n = 1 // sqlite3 makes a subquery with an error a TK_ERROR
+		}
+		if n != e.Cursor {
+			c.fail(fmt.Errorf("%d columns assigned %d values", e.Cursor, n))
+		}
+		return s.reg + e.ColIdx
 	default: // OpNull
 		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
 	}
@@ -504,10 +520,17 @@ func (c *compiler) codeVectorCompare(e *parse.Expr, dest int, op parse.Op, p5 in
 		opx = parse.OpEq
 	}
 	done := c.newLabel()
+	regLeft, regRight := 0, 0
+	if e.Left.Op == parse.OpSelect {
+		regLeft = c.codeSubquery(e.Left)
+	}
+	if e.Right.Op == parse.OpSelect {
+		regRight = c.codeSubquery(e.Right)
+	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: dest})
 	for i := 0; ; i++ {
-		l, r1 := c.vectorRegister(e.Left, i)
-		r, r2 := c.vectorRegister(e.Right, i)
+		l, r1 := c.vectorRegister(e.Left, i, regLeft)
+		r, r2 := c.vectorRegister(e.Right, i, regRight)
 		addrCmp := c.addr()
 		c.codeCompare(l, r, opx, r1, r2, done, p5, e.Has(parse.FlagCommuted))
 		if (opx == parse.OpLt || opx == parse.OpGt) && i < n-1 {
@@ -538,10 +561,14 @@ func (c *compiler) codeVectorCompare(e *parse.Expr, dest int, op parse.Op, p5 in
 }
 
 // vectorRegister is exprVectorRegister: element i of the row value e, and
-// the register that holds it.
-func (c *compiler) vectorRegister(e *parse.Expr, i int) (*parse.Expr, int) {
-	if e.Op == opRegister {
-		return e.Left.List[i], e.Cursor + i
+// the register that holds it. regSelect is the first register of e if it is a
+// subquery, whose columns give the comparison no collation.
+func (c *compiler) vectorRegister(e *parse.Expr, i, regSelect int) (*parse.Expr, int) {
+	switch e.Op {
+	case opRegister:
+		return vectorField(e, i), e.Cursor + i
+	case parse.OpSelect:
+		return fieldExpr(e, i), regSelect + i
 	}
 	return e.List[i], c.codeTemp(e.List[i])
 }

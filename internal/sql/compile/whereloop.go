@@ -191,7 +191,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 					// The row at the bound may be in the range by the
 					// elements after the rowid: the term stays.
 					r = c.newReg()
-					c.code(x.Right.List[0], r)
+					c.codeFields(x.Right, r, 1)
 					if op == vdbe.OpSeekGT {
 						op = vdbe.OpSeekGE
 					} else if op == vdbe.OpSeekLT {
@@ -214,7 +214,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColR
 				endReg = c.newReg()
 				strict := x.Op == parse.OpLt || x.Op == parse.OpGt
 				if vectorSize(x.Right) > 1 {
-					c.code(x.Right.List[0], endReg)
+					c.codeFields(x.Right, endReg, 1)
 					strict = false
 				} else {
 					c.code(x.Right, endReg)
@@ -481,6 +481,21 @@ func (c *compiler) codeINTerm(l *whereLoop, lp *wloop, iEq int, rev bool, target
 	}
 }
 
+// codeFields is codeExprOrVector: the first n elements of e, which may be a
+// row value, go to the registers from reg.
+func (c *compiler) codeFields(e *parse.Expr, reg, n int) {
+	switch {
+	case vectorSize(e) == 1:
+		c.code(e, reg)
+	case e.Op == parse.OpSelect:
+		c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: c.codeSubquery(e), P2: reg, P3: n - 1})
+	default:
+		for i, x := range e.List[:n] {
+			c.code(x, reg+i)
+		}
+	}
+}
+
 // indexAffinity is sqlite3IndexAffinityStr.
 func (c *compiler) indexAffinity(ix *schema.Index) []byte {
 	var aff []byte
@@ -590,13 +605,8 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 	// elements that are not in the bound.
 	bound := func(x lterm, n int) ([]byte, bool) {
 		right := x.t.e.Right
-		values, vector := []*parse.Expr{right}, vectorSize(right) > 1
-		if vector {
-			values = right.List[:n]
-		}
-		for i, v := range values {
-			c.code(v, base+nEq+i)
-		}
+		vector := vectorSize(right) > 1
+		c.codeFields(right, base+nEq, n)
 		if x.t.likeOpt { // whereLikeOptimizationStringFixup
 			op := &c.ops[len(c.ops)-1]
 			op.P3, op.P5 = l.likeReg, uint16(l.likeBlob)
@@ -605,8 +615,8 @@ func (c *compiler) indexLoop(w *whereClause, l *whereLoop, pl *wherePlan, coveri
 			c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: base + nEq, P2: l.nxt})
 		}
 		a := slices.Clone(aff[nEq : nEq+n])
-		for i, v := range values {
-			if keepsAffinity(v, a[i]) {
+		for i := range a {
+			if keepsAffinity(vectorField(right, i), a[i]) {
 				a[i] = byte(vdbe.AffBlob)
 			}
 		}

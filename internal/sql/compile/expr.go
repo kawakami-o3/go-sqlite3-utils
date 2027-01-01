@@ -214,6 +214,9 @@ func affinity(e *parse.Expr) byte {
 		case parse.OpSelect:
 			e = e.Query.(*query).cols[0].Expr
 			continue
+		case parse.OpSelectColumn:
+			e = vectorField(e.Left, e.ColIdx)
+			continue
 		case parse.OpInteger:
 			return e.Aff // set by codeSubquery
 		}
