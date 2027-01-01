@@ -230,6 +230,14 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			f = vdbe.Glob
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpFunction, P2: r1, P3: target, P4: f, P5: uint16(n)})
+	case opCoalesce:
+		end := c.newLabel()
+		c.code(e.List[0], target)
+		for _, x := range e.List[1:] {
+			c.emit(vdbe.Op{Opcode: vdbe.OpNotNull, P1: target, P2: end})
+			c.code(x, target)
+		}
+		c.resolveLabel(end)
 	case parse.OpBetween:
 		c.codeBetween(e, target, nil, 0)
 	case parse.OpIn:
@@ -252,11 +260,14 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		return c.codeSubquery(e)
 	case parse.OpSelectColumn:
 		s, ok := e.Left.Subrtn.(*subRtn)
-		if !ok || s.c != c {
+		if !ok || s.c != c || c.withinRJ > s.withinRJ {
+			// In the subroutine of a RIGHT JOIN, what was computed before it is
+			// not that of the rows without a match.
 			c.codeSubquery(e.Left)
 			if s, ok = e.Left.Subrtn.(*subRtn); !ok || s.c != c {
 				break // after an error
 			}
+			s.withinRJ = c.withinRJ
 		}
 		n := vectorSize(e.Left)
 		if s.reg == 0 && c.err != nil {

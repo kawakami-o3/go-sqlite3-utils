@@ -209,6 +209,9 @@ type planReq struct {
 	// orSub is WHERE_OR_SUBCLAUSE: the clause is one branch of an OR
 	// loop, planned without whereShortCut.
 	orSub bool
+	// rightJoin is WHERE_RIGHT_JOIN: the loop is that over the rows of a RIGHT
+	// JOIN without a match.
+	rightJoin bool
 	// desire is the one-pass loop asked for (whereFlags.desire).
 	desire int
 	// results are the result columns of a query without aggregates
@@ -259,23 +262,24 @@ func (s *orSet) insert(n orCost) {
 
 // planner is a WhereLoopBuilder with the parts of the WhereInfo it reads.
 type planner struct {
-	c        *compiler
-	w        *whereClause // the top-level clause
-	orderBy  []orderTerm  // pWInfo->pOrderBy (for a DISTINCT, maybe the result columns)
-	mode     orderMode
-	want     bool // WHERE_WANT_DISTINCT
-	useLimit bool // WHERE_USE_LIMIT
-	iLimit   int
-	nCols    int
-	loops    []*wloop // pWInfo->pLoops, in list order
-	orSet    *orSet   // pOrSet: in an OR alternative, only costs are kept
-	limit    int      // iPlanLimit: how many loops insert may still take
-	limitHit bool
-	noIndex  bool   // no index may be used
-	orSub    bool   // WHERE_OR_SUBCLAUSE
-	onePass  bool   // WHERE_ONEPASS_DESIRED
-	query    *query // pSelect, or nil
-	nRow     int    // how often the plan runs, up to maxOuterRows
+	c         *compiler
+	w         *whereClause // the top-level clause
+	orderBy   []orderTerm  // pWInfo->pOrderBy (for a DISTINCT, maybe the result columns)
+	mode      orderMode
+	want      bool // WHERE_WANT_DISTINCT
+	useLimit  bool // WHERE_USE_LIMIT
+	iLimit    int
+	nCols     int
+	loops     []*wloop // pWInfo->pLoops, in list order
+	orSet     *orSet   // pOrSet: in an OR alternative, only costs are kept
+	limit     int      // iPlanLimit: how many loops insert may still take
+	limitHit  bool
+	noIndex   bool   // no index may be used
+	orSub     bool   // WHERE_OR_SUBCLAUSE
+	rightJoin bool   // WHERE_RIGHT_JOIN
+	onePass   bool   // WHERE_ONEPASS_DESIRED
+	query     *query // pSelect, or nil
+	nRow      int    // how often the plan runs, up to maxOuterRows
 	// lastSortIdx is the sortIdx of the last loop made. sqlite3 does not set
 	// that of a loop on an automatic index, which has the one left from the
 	// table before.
@@ -321,6 +325,13 @@ func (c *compiler) plan(w *whereClause, r planReq) *wherePlan {
 		l := &pl.loops[i]
 		l.seekEq = l.constraint() && l.flags&(flagBtm|flagTop) == 0 && !l.bigNull && !isMin && pl.distinct != distinctOrdered
 	}
+	if slices.ContainsFunc(pl.loops, func(l pathLoop) bool { return l.src.right() }) {
+		// The rows without a match come last, in no order.
+		pl.nOBSat, pl.ordered = 0, false
+		if pl.distinct != 0 {
+			pl.distinct = distinctUnordered
+		}
+	}
 	return pl
 }
 
@@ -352,8 +363,8 @@ func (c *compiler) planLoops(w *whereClause, r planReq) *wherePlan {
 		return pl
 	}
 	p := &planner{c: c, w: w, orderBy: orderBy, mode: r.mode, want: want, nCols: r.nCols,
-		noIndex: c.analyzed || c.lateRefusal != nil, limit: plannerLimit, orSub: r.orSub, onePass: r.desire != onePassOff, nRow: pl.nRowOut}
-	if !r.orSub {
+		noIndex: c.analyzed || c.lateRefusal != nil, limit: plannerLimit, orSub: r.orSub, rightJoin: r.rightJoin, onePass: r.desire != onePassOff, nRow: pl.nRowOut}
+	if !r.orSub && !r.rightJoin {
 		p.query = c.query
 	}
 	if want {
@@ -470,7 +481,7 @@ func (p *planner) omitLoops(pl *wherePlan, results []parse.ResultColumn) {
 	}
 	for i := len(pl.loops) - 1; i >= 1; i-- {
 		l := pl.loops[i]
-		if !l.src.left() || !p.want && l.flags&flagOneRow == 0 || used&l.self != 0 ||
+		if !l.src.left() || l.src.right() || !p.want && l.flags&flagOneRow == 0 || used&l.self != 0 ||
 			slices.ContainsFunc(w.terms, func(t term) bool { return t.prereqAll&l.self != 0 && !l.src.accepts(t.e) }) {
 			continue
 		}
@@ -781,13 +792,15 @@ func (p *planner) covers(src *source, ix *schema.Index, shortCut bool) bool {
 func (p *planner) addAll() {
 	var prior, prereq uint64 // mPrior, mPrereq
 	crossed := false         // hasRightCrossJoin
+	afterRight := false      // bFirstPastRJ
 	for i, src := range p.tabs() {
 		p.limit += plannerLimitIncr
-		if src.join&(parse.JoinOuter|parse.JoinCross) != 0 {
+		if afterRight || src.join&(parse.JoinOuter|parse.JoinCross|parse.JoinLTORJ) != 0 {
 			// The table stays to the right of those before, and so do all
-			// those after a CROSS JOIN.
+			// those after a CROSS JOIN or around a RIGHT JOIN.
 			prereq |= prior
-			crossed = crossed || src.join&parse.JoinCross != 0
+			crossed = crossed || src.join&(parse.JoinCross|parse.JoinLTORJ) != 0
+			afterRight = src.right()
 		} else if src.exists {
 			// It stays to the right of the tables its terms read.
 			for k := range p.w.terms[:p.w.nBase] {
@@ -810,7 +823,7 @@ func (p *planner) addAll() {
 // index its scan and its searches.
 func (p *planner) addBtree(wc *whereClause, base wloop) {
 	src, rows := base.src, p.c.rowEstimate(base.src)
-	if p.orSet == nil && !p.orSub {
+	if p.orSet == nil && !p.orSub && !p.rightJoin {
 		p.addAutoIndexes(wc, base)
 	}
 	sortIdx := p.sortIdx(src, 0, nil)
@@ -853,7 +866,7 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 // in the list of loops that a later one may take over.
 func (p *planner) addAutoIndexes(wc *whereClause, base wloop) {
 	src, rows := base.src, p.c.rowEstimate(base.src)
-	if src.subCorrelated {
+	if src.subCorrelated || src.right() {
 		return
 	}
 	rLogSize := estLog(rows)
@@ -1279,6 +1292,9 @@ func patternLength(e *parse.Expr, like bool) int {
 // addOr is whereLoopAddOr: for each OR term of wc that is indexable for the
 // table of base, the cheapest loop of each alternative, summed.
 func (p *planner) addOr(wc *whereClause, base wloop) {
+	if base.src.right() {
+		return
+	}
 	for i := range wc.terms {
 		t := &wc.terms[i]
 		if t.orWc == nil || t.indexable&base.self == 0 {

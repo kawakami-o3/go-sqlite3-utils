@@ -41,7 +41,7 @@ func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
 	bloom := true
 	for i := range w.terms {
 		wt := &w.terms[i]
-		if !wt.virtual && singleTable(wt.e, src) {
+		if !wt.virtual && singleTable(wt.e, src, w.tabs) {
 			partial = c.and(partial, wt.e.Copy())
 		}
 		col, ok := w.drivesIndex(src, wt, notReady)
@@ -129,14 +129,22 @@ func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
 	l.wloop = lp
 }
 
-// decides is sqlite3ExprIsSingleTableConstraint: e reads no table but s, calls no
-// function whose value may change, and is not of the ON clause of another LEFT
-// JOIN.
-func (s *source) decides(e *parse.Expr) bool {
-	return s.accepts(e) && s.left() == e.Has(parse.FlagOuterON) && tableConst(e, s.cur)
+// decides is sqlite3ExprIsSingleTableConstraint: e reads no table but s, which is
+// not to the left of a RIGHT JOIN, calls no function whose value may change, and
+// is not of an ON clause that only decides what matches: that of another LEFT
+// JOIN, or of any join to the left of a RIGHT JOIN. srcs are the tables of the
+// FROM clause.
+func (s *source) decides(e *parse.Expr, srcs []*source) bool {
+	if s.leftOfRight() || s.left() != e.Has(parse.FlagOuterON) || s.left() && e.Join != s.cur {
+		return false
+	}
+	if e.Flags&parse.FlagsON != 0 && slices.ContainsFunc(srcs, func(o *source) bool { return o.cur == e.Join && o.leftOfRight() }) {
+		return false
+	}
+	return tableConst(e, s.cur)
 }
 
 // singleTable is decides for an e without subqueries.
-func singleTable(e *parse.Expr, src *source) bool {
-	return src.decides(e) && eachNode(e, false, func(e *parse.Expr) bool { return e.Query == nil })
+func singleTable(e *parse.Expr, src *source, srcs []*source) bool {
+	return src.decides(e, srcs) && eachNode(e, false, func(e *parse.Expr) bool { return e.Query == nil })
 }

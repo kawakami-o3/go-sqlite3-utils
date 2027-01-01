@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -25,12 +26,13 @@ type whereInfo struct {
 	// (WHERE_ONEPASS_DESIRED): onePassSingle for a rowid lookup
 	// (WHERE_ONEROW), else onePassMulti.
 	onePass int
+	w       *whereClause
 	// bodyEnd is iEndWhere: the code of whereBegin ends there.
 	bodyEnd int
 	// deferred is WhereInfo.bDeferredSeek.
 	deferred bool
-	// orSub is whereFlags.orSub.
-	orSub bool
+	// orSub and rightJoin are those of whereFlags.
+	orSub, rightJoin bool
 	// untested is untestedTerms: a term of a branch of an OR loop reads a
 	// table whose loop is inside of it.
 	untested  bool
@@ -67,6 +69,8 @@ type whereLevel struct {
 	// those of the loops outside (iLeftJoin), or 0 for another loop, and first
 	// where the code for such a row starts (addrFirst).
 	leftJoin, first int
+	// rj is for the loop of a RIGHT or FULL JOIN (pRJ), else nil.
+	rj *rightJoin
 	// The loop's end: Next or Prev on the table (P5 1) or the index, or for
 	// an OR loop Return to the body's start.
 	loopOp    vdbe.Opcode
@@ -100,6 +104,17 @@ type whereLevel struct {
 	nullReg, nullEnd, nullTop int
 }
 
+// rightJoin is a WhereRightJoin. The code inside the loop of a RIGHT JOIN is a
+// subroutine, which the loop goes through for each row that matches. When all
+// loops are done, one more goes over the table and calls it for the rows that
+// matched nothing.
+type rightJoin struct {
+	regReturn, start int // the return register, and the first address (addrSubrtn)
+	// match is the cursor of the index of the rowids that matched (iMatch), and
+	// bloom the register of the Bloom filter on them (regBloom).
+	match, bloom int
+}
+
 // inLoop is an InLoop: the values of an IN list. top is the address that
 // reads a value, op the Next or Prev to the next one (Noop for a second use
 // of the list's value). The nPrefix registers from base hold the values of
@@ -123,6 +138,8 @@ type whereFlags struct {
 	orSub bool
 	// covCur is the cursor (iAuxArg) for the index of a branch.
 	covCur int
+	// rightJoin is WHERE_RIGHT_JOIN: the loop over the rows without a match.
+	rightJoin bool
 }
 
 // whereBegin codes the WHERE loops over the tables of w (if any) after its terms
@@ -137,13 +154,15 @@ type whereFlags struct {
 // it, in a branch of an OR loop); an error in the loop itself does not stop
 // the coding of its body.
 func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColWrite int) *whereInfo {
-	wi := &whereInfo{brk: c.newLabel(), orSub: f.orSub}
+	wi := &whereInfo{brk: c.newLabel(), w: w, orSub: f.orSub, rightJoin: f.rightJoin}
 	wi.cont = wi.brk
 
-	// The False-WHERE-Term-Bypass: terms that read no table are tested once.
+	// The False-WHERE-Term-Bypass: terms that read no table are tested once,
+	// but for those of an ON clause where a RIGHT JOIN has rows without it.
 	for i := range w.terms {
 		t := &w.terms[i]
-		if !t.virtual && !t.coded && t.prereqAll == 0 && (len(w.tabs) == 0 || !t.e.HasSubquery()) {
+		if !t.virtual && !t.coded && t.prereqAll == 0 && (len(w.tabs) == 0 || !t.e.HasSubquery() &&
+			!(t.e.Has(parse.FlagInnerON) && w.tabs[0].leftOfRight())) {
 			c.ifFalse(t.e, wi.brk, vdbe.JumpIfNull)
 			t.coded = true
 		}
@@ -161,6 +180,9 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 		wi.levels = append(wi.levels, l)
 		if l.halt = l.stop; i > 0 && !l.src.left() {
 			l.halt = wi.levels[i-1].halt
+			if wi.levels[i-1].rj != nil {
+				l.halt = wi.levels[i-1].stop
+			}
 		}
 		// An OR loop is one pass only when it may visit a row twice.
 		switch {
@@ -171,17 +193,26 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 		}
 		src := l.src
 		switch {
-		case f.orSub || wi.covering(l) || src.sub != nil:
+		case src.sub != nil || (f.orSub || l.indexOnly(wi)) && !src.right() && !src.leftOfRight():
 		case wi.onePass != onePassOff:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: src.cur, P2: int(src.tab.Root), P4: nColWrite, Comment: src.tab.Name})
 		default:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: src.cur, P2: int(src.tab.Root), P4: src.nColUsed, Comment: src.tab.Name})
-			if i >= 2 && l.halt == wi.levels[0].halt {
+			if i >= 2 && !src.leftOfRight() && l.halt == wi.levels[0].halt {
 				c.emit(vdbe.Op{Opcode: vdbe.OpIfEmpty, P1: src.cur, P2: wi.brk})
 			}
 		}
 		if l.kind == loopIndex {
 			c.openLoopIndex(wi, l, f.covCur)
+		}
+		if src.right() {
+			l.rj = &rightJoin{match: c.nTab, regReturn: c.newReg(), bloom: c.newReg()}
+			c.nTab++
+			c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: l.rj.regReturn})
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: l.rj.match, P2: 1,
+				P4: &vdbe.KeyInfo{NKey: 1, Colls: []vdbe.Collation{vdbe.Binary}, Flags: []uint8{0}}})
+			c.emit(vdbe.Op{Opcode: vdbe.OpBlob, P1: 65536, P2: l.rj.bloom})
+			l.flags &^= flagCovering
 		}
 	}
 
@@ -213,10 +244,15 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 	return wi
 }
 
+// indexOnly is WHERE_IDX_ONLY: the index of l has every column.
+func (l *whereLevel) indexOnly(wi *whereInfo) bool {
+	return l.flags&flagCovering != 0 && wi.onePass == onePassOff
+}
+
 // covering reports whether the table of l is not read, as its index has every
-// column.
+// column. The body of a part of another loop reads the table.
 func (wi *whereInfo) covering(l *whereLevel) bool {
-	return l.flags&flagCovering != 0 && wi.onePass == onePassOff && !wi.orSub
+	return l.indexOnly(wi) && !wi.orSub && !wi.rightJoin
 }
 
 // codeLoop is sqlite3WhereCodeOneLoopStart: the start of the loop l, and the
@@ -294,20 +330,41 @@ func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK 
 	}
 }
 
-// ready is whereExprIsReady: whether t may be tested before the LEFT JOIN of the
-// loop l, if it is one, knows that it has found a row. Only ON clauses are, of
-// the tables whose loops are around.
+// ready is whereExprIsReady: whether t may be tested before the outer join of the
+// loop l, if it is part of one, knows that it has found a row. Only ON clauses
+// are, of the tables whose loops are around.
 func (w *whereClause) ready(l *whereLevel, t *term) bool {
-	return !l.src.left() || t.e.Has(parse.FlagOuterON) && w.mask(t.e.Join)&l.notReady == 0
+	if !l.src.nullable() {
+		return true
+	}
+	return t.e.Flags&parse.FlagsON != 0 && (!l.src.left() || t.e.Has(parse.FlagOuterON)) && w.mask(t.e.Join)&l.notReady == 0
 }
 
-// recordMatch records that the LEFT JOIN of the loop l has found a row, and then
-// tests the terms that are for its row of NULLs too.
+// recordMatch records that the outer join of the loop l has found a row, and then
+// tests the terms that are for its rows of NULLs too. The subroutine of a RIGHT
+// JOIN starts with them.
 func (c *compiler) recordMatch(w *whereClause, l *whereLevel) {
-	if l.leftJoin == 0 {
+	if l.leftJoin == 0 && l.rj == nil {
 		return
 	}
-	l.first = c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: l.leftJoin, Comment: "record LEFT JOIN hit"})
+	if l.rj != nil {
+		rec := c.newReg()
+		key := c.newReg()
+		c.getColumn(l.src.tab, l.src.cur, -1, key)
+		found := c.emit(vdbe.Op{Opcode: vdbe.OpFound, P1: l.rj.match, P3: key, P4: 1, Comment: "match against " + l.src.tab.Name})
+		c.addMatch(l.rj, key, rec)
+		c.jumpHere(found)
+	}
+	if l.leftJoin != 0 {
+		l.first = c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: l.leftJoin, Comment: "record LEFT JOIN hit"})
+	}
+	if l.rj != nil {
+		l.rj.start = c.emit(vdbe.Op{Opcode: vdbe.OpBeginSubrtn, P2: l.rj.regReturn}) + 1
+		c.withinRJ++
+	}
+	if l.src.leftOfRight() {
+		return // the last RIGHT JOIN has them
+	}
 	for i := range w.terms[:w.nBase] {
 		if t := &w.terms[i]; !t.virtual && !t.coded && t.prereqAll&l.notReady == 0 {
 			c.ifFalse(t.e, l.cont, vdbe.JumpIfNull)
@@ -316,10 +373,80 @@ func (c *compiler) recordMatch(w *whereClause, l *whereLevel) {
 	}
 }
 
+// addMatch records the rowid in register key among those that matched, by way of
+// the register rec.
+func (c *compiler) addMatch(rj *rightJoin, key, rec int) {
+	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: key, P2: 1, P3: rec})
+	c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: rj.match, P2: rec, P3: key, P4: 1})
+	c.emit(vdbe.Op{Opcode: vdbe.OpFilterAdd, P1: rj.bloom, P3: key, P4: 1})
+}
+
+// unmatchedRows is sqlite3WhereRightJoinLoop for level i of wi: a loop over the
+// rows of its table that matched nothing, which calls the subroutine of the
+// RIGHT JOIN with NULLs for the tables to the left.
+func (c *compiler) unmatchedRows(w *whereClause, wi *whereInfo, i int) {
+	l := wi.levels[i]
+	tabs := l.self
+	for _, l := range wi.levels[:i] {
+		tabs |= l.self
+		if co := l.src.co; co != nil { // VALUES
+			c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: co.base, P3: co.base + len(l.src.tab.Columns) - 1})
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: l.src.cur})
+		if l.ix != nil {
+			c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: l.idxCur})
+		}
+	}
+	// What the WHERE says of these tables. With a RIGHT JOIN further right, its
+	// rows are yet to come.
+	var where *parse.Expr
+	for k := range w.terms {
+		t := &w.terms[k]
+		if l.src.leftOfRight() || (t.virtual || t.slice) && !t.rowVal {
+			break
+		}
+		if t.prereqAll&^tabs == 0 && t.e.Flags&parse.FlagsON == 0 {
+			where = c.and(where, t.e.Copy())
+		}
+	}
+	if l.ix != nil {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: l.idxCur})
+	}
+	if c.withinRJ >= 100 {
+		c.fail(errors.New("too many RIGHT JOINs"))
+		return
+	}
+	src := *l.src
+	src.join = 0
+	sub := &whereClause{c: c, tabs: []*source{&src}, top: true}
+	if where != nil {
+		sub.split(where)
+		if err := sub.analyzeAll(); err != nil {
+			c.fail(err)
+		}
+	}
+	if c.err != nil {
+		return
+	}
+	c.withinRJ++
+	defer func() { c.withinRJ-- }()
+	sl := c.whereBegin(sub, c.plan(sub, planReq{rightJoin: true}), whereFlags{rightJoin: true}, 0)
+	if sl == nil {
+		return
+	}
+	key := c.newReg()
+	c.getColumn(src.tab, src.cur, -1, key)
+	c.emit(vdbe.Op{Opcode: vdbe.OpFilter, P1: l.rj.bloom, P2: c.addr() + 2, P3: key, P4: 1})
+	c.emit(vdbe.Op{Opcode: vdbe.OpFound, P1: l.rj.match, P2: sl.cont, P3: key, P4: 1})
+	c.addMatch(l.rj, key, c.newReg())
+	c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: l.rj.regReturn, P2: l.rj.start})
+	c.whereEnd(sl)
+}
+
 // impliedTerms tests what follows from a.x = b.y and b.y = 5 before the loop
 // over b: in that over a, a.x = 5.
 func (c *compiler) impliedTerms(w *whereClause, l *whereLevel) {
-	if l.src.left() {
+	if l.src.nullable() {
 		return
 	}
 	for i := range w.terms[:w.nBase] {
@@ -893,7 +1020,7 @@ func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
 	if !wi.covering(l) {
 		wi.deferred = true
 		seek := vdbe.Op{Opcode: vdbe.OpDeferredSeek, P1: cur, P3: l.src.cur}
-		if wi.orSub && !c.writes {
+		if (wi.orSub || wi.rightJoin) && !c.writes {
 			// The body serves all branches: only at run time is it known
 			// which index has its columns.
 			inIndex := make([]int, len(l.src.tab.Columns))
@@ -924,9 +1051,9 @@ func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
 
 // whereEnd is sqlite3WhereEnd: the ends of the loops, from the innermost to the
 // outermost. The body then reads the columns that an index has from it, and
-// those of a co-routine from its registers.
+// those of a co-routine from its registers. Last are the rows of a RIGHT JOIN
+// without a match.
 func (c *compiler) whereEnd(wi *whereInfo) {
-	c.queryLoop = wi.queryLoop
 	end := c.addr()
 	for _, l := range slices.Backward(wi.levels) {
 		c.endLoop(l)
@@ -935,8 +1062,12 @@ func (c *compiler) whereEnd(wi *whereInfo) {
 		// What follows writes the entry.
 		end = wi.bodyEnd
 	}
-	for _, l := range wi.levels {
+	nRJ := 0
+	for i, l := range wi.levels {
 		switch {
+		case l.rj != nil:
+			nRJ++
+			c.unmatchedRows(wi.w, wi, i)
 		case l.src.co != nil:
 			c.columnsToCopies(l.src, l.body)
 		case l.ix != nil:
@@ -944,17 +1075,23 @@ func (c *compiler) whereEnd(wi *whereInfo) {
 		}
 	}
 	c.resolveLabel(wi.brk)
+	c.queryLoop = wi.queryLoop
+	c.withinRJ -= nRJ
 }
 
 // endLoop is the end of the loop l: the way out after the first row of an
 // EXISTS, the continue label, Next (or the OR loop's Return), the next value of
 // each IN loop, the break label, the second pass of a LIKE range, and the row of
-// NULLs of a LEFT JOIN.
+// NULLs of a LEFT JOIN. In the subroutine of a RIGHT JOIN, the labels are where
+// it returns when a row without a match called it.
 func (c *compiler) endLoop(l *whereLevel) {
 	if l.src.exists {
 		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: l.stop, Comment: "EXISTS break"})
 	}
 	c.resolveLabel(l.cont)
+	if l.rj != nil {
+		c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: l.rj.regReturn, P2: l.rj.start, P3: 1})
+	}
 	if l.loopOp != 0 {
 		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.loopP1, P2: l.loopStart, P5: l.loopP5})
 	}
@@ -984,6 +1121,9 @@ func (c *compiler) endLoop(l *whereLevel) {
 		c.jumpHere(in.top - 1)
 	}
 	c.resolveLabel(l.stop)
+	if l.rj != nil {
+		c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: l.rj.regReturn, P3: 1})
+	}
 	if l.likeReg != 0 {
 		c.emit(vdbe.Op{Opcode: vdbe.OpDecrJumpZero, P1: l.likeReg, P2: l.likeTop})
 	}

@@ -696,7 +696,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT * FROM pragma_table_info('p')",
 		"SELECT * FROM sqlite_temp_master",
 		"SELECT * FROM temp.sqlite_schema",
-		"SELECT * FROM p NATURAL RIGHT JOIN p",
 	}
 	for _, q := range queries {
 		_, _, err := query(t, db, q)

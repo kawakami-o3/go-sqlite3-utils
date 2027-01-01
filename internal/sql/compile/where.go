@@ -23,6 +23,7 @@ type term struct {
 	nChild  int  // children not yet disabled
 	coded   bool // TERM_CODED
 	slice   bool // TERM_SLICE: from an =, IS or IN of row values
+	rowVal  bool // WO_ROWVAL: an = or IS of row values, with a term for each element
 	field   int  // iField: of an IN of row values, the element (from 1) t is for, or 0
 	// prereqRight and prereqAll are the tables that the right side and all of
 	// e read, as bits of whereClause.mask.
@@ -155,7 +156,14 @@ func (t *term) comparison() *parse.Expr {
 
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
 // findConstInWhere and propagateConstantExprRewrite).
-func (c *compiler) propagateConstants(where *parse.Expr) {
+func (c *compiler) propagateConstants(q *query) {
+	where := q.where
+	// Like an outer join, a RIGHT JOIN keeps rows for which the ON clauses to its
+	// left do not hold (mExcludeOn).
+	exclude := parse.FlagOuterON
+	if q.leftOfRight() {
+		exclude = parse.FlagsON
+	}
 	type pair struct{ col, val *parse.Expr }
 	for {
 		var consts []pair
@@ -179,7 +187,7 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 		}
 		var find func(e *parse.Expr)
 		find = func(e *parse.Expr) {
-			if e.Has(parse.FlagOuterON) {
+			if e.Flags&exclude != 0 {
 				return
 			}
 			if e.Op == parse.OpAnd {
@@ -207,7 +215,7 @@ func (c *compiler) propagateConstants(where *parse.Expr) {
 			if e.Op != parse.OpColumn {
 				return false
 			}
-			if e.Fixed != nil || e.Has(parse.FlagOuterON) {
+			if e.Fixed != nil || e.Flags&exclude != 0 {
 				return false
 			}
 			for _, p := range consts {
@@ -391,7 +399,7 @@ restart:
 			if leftCol {
 				dup = e.Copy()
 				w.terms[i].copied = true
-				equiv = w.c.termIsEquivalence(e)
+				equiv = w.termIsEquivalence(e)
 				w.terms[i].equiv = equiv
 				n = w.add(dup, i)
 			}
@@ -403,7 +411,7 @@ restart:
 		} else if e.Op == parse.OpIsNull && !outerON && !canBeNull(left) {
 			// Only the operator changes: a copy of the term, in a branch of
 			// an OR loop, still reads the table by its left side.
-			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Left: e.Left, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
+			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Left: e.Left, Flags: parse.FlagIsFalse | e.Flags&parse.FlagsON, Join: e.Join, Pos: e.Pos, End: e.End}
 			// eOperator 0: no longer a constraint on the column.
 			t.prereqAll, t.single, t.allowed, t.leftCol = 0, false, false, false
 		}
@@ -418,7 +426,7 @@ restart:
 					return err
 				}
 			}
-			w.terms[i].coded, w.terms[i].virtual = true, true
+			w.terms[i].coded, w.terms[i].virtual, w.terms[i].rowVal = true, true, true
 		}
 	case parse.OpIn:
 		if !w.c.checkIN(e) {

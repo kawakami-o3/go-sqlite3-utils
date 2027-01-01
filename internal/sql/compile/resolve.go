@@ -510,7 +510,7 @@ func (s *scope) column(e *parse.Expr) columnMatch {
 			case src.join&parse.JoinLeft == 0:
 				m.n, m.full = 0, nil
 			default:
-				m.full = append(m.full, m.src.columnExpr(m.col))
+				m.full = append(m.full, m.shared())
 			}
 		}
 		m.n++
@@ -538,6 +538,7 @@ func (s *scope) column(e *parse.Expr) columnMatch {
 					nRowid++
 					m.src, m.col = src, i
 				}
+				n.used = true
 				if n.using {
 					break
 				}
@@ -566,16 +567,27 @@ func (s *scope) column(e *parse.Expr) columnMatch {
 	return m
 }
 
+// shared is the column found as one of those of a FULL JOIN (extendFJMatch). Like
+// sqlite3, it is not counted as read: a column of a join in parentheses that
+// nothing else reads is NULL (disableUnused).
+func (m columnMatch) shared() *parse.Expr {
+	e := &parse.Expr{Op: parse.OpColumn, Cursor: m.src.cur, Tab: m.src.tab, ColIdx: m.col, Flags: parse.FlagCanBeNull, Height: 1}
+	if m.col == m.src.tab.RowidAlias {
+		e.ColIdx = -1
+	}
+	return e
+}
+
 // bind makes e the column found. It reports false for an ambiguous name.
 func (m columnMatch) bind(e *parse.Expr) bool {
 	switch {
 	case m.n == 1:
 		m.src.bindColumn(e, m.col)
-		if m.src.join&(parse.JoinLeft|parse.JoinLTORJ) != 0 {
+		if m.src.left() || m.src.leftOfRight() {
 			e.Flags |= parse.FlagCanBeNull
 		}
 	case m.full != nil && len(m.full) == m.n-1:
-		*e = parse.Expr{Op: opCoalesce, List: append(m.full, m.src.columnExpr(m.col)), Flags: e.Flags, Join: e.Join,
+		*e = parse.Expr{Op: opCoalesce, List: append(m.full, m.shared()), Flags: e.Flags, Join: e.Join,
 			Pos: e.Pos, End: e.End, Height: e.Height}
 	default:
 		if m.col >= 0 {

@@ -9,10 +9,7 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 )
 
-var (
-	errJoin          = errors.New("unsupported: joins")
-	errTooManyTables = fmt.Errorf("at most %d tables in a join", bms)
-)
+var errTooManyTables = fmt.Errorf("at most %d tables in a join", bms)
 
 // opCoalesce is the coalesce() of List, the columns of that name in several
 // tables, that sqlite3 makes for a USING where there is a RIGHT or FULL JOIN.
@@ -53,35 +50,64 @@ func (s *scope) sources() []*source {
 	return append([]*source{&s.source}, s.rest...)
 }
 
-// plainJoin reports whether q can be coded: it is no RIGHT or FULL JOIN.
-func (q *query) plainJoin() bool {
-	return !slices.ContainsFunc(q.sources(), func(s *source) bool { return s.join&parse.JoinRight != 0 })
-}
-
-// left reports whether s is on the right of a LEFT JOIN.
+// left reports whether s is on the right of a LEFT or FULL JOIN.
 func (s *source) left() bool { return s.join&parse.JoinLeft != 0 }
 
-// outer reports whether s is on the right of an outer join.
-func (s *source) outer() bool { return s.join&parse.JoinOuter != 0 }
+// right reports whether s is on the right of a RIGHT or FULL JOIN.
+func (s *source) right() bool { return s.join&parse.JoinRight != 0 }
+
+// leftOfRight reports whether s is to the left of a RIGHT or FULL JOIN. The
+// first table of a FROM clause is, if there is one anywhere in it.
+func (s *source) leftOfRight() bool { return s.join&parse.JoinLTORJ != 0 }
+
+// nullable reports whether an outer join may put a row of NULLs in the place of
+// one of s, or keeps the rows of s that match nothing.
+func (s *source) nullable() bool { return s.left() || s.right() || s.leftOfRight() }
 
 // accepts is constraintCompatibleWithOuterJoin: whether the term e may choose
-// the rows of s. For the table of a LEFT JOIN, only its ON clause does.
+// the rows of s. For a table of an outer join, only its ON clause does.
 func (s *source) accepts(e *parse.Expr) bool {
-	return !s.left() || e.Has(parse.FlagOuterON) && e.Join == s.cur
+	return !s.nullable() || e.Flags&parse.FlagsON != 0 && e.Join == s.cur
 }
 
-// reduceJoin is the outer join strength reduction (tag-select-0220): a LEFT
-// JOIN whose row of NULLs the WHERE never lets through is an inner join.
-func (q *query) reduceJoin(s *source) {
-	if s.left() && impliesNonNullRow(q.where, s.cur) {
-		s.join &^= parse.JoinLeft | parse.JoinOuter
-		unsetJoinExpr(q.where, s.cur)
+// reduceJoin is the outer join strength reduction (tag-select-0220) for table i
+// of the FROM: an outer join whose rows with NULLs for it the WHERE never lets
+// through does not have to make them.
+func (q *query) reduceJoin(i int) {
+	srcs := q.sources()
+	s := srcs[i]
+	if !s.left() && !s.leftOfRight() || !impliesNonNullRow(q.where, s.cur, s.leftOfRight()) {
+		return
+	}
+	// drop takes the side (JoinLeft or JoinRight) from the join of s.
+	drop := func(s *source, side parse.JoinType) {
+		if s.join &^= side; s.join&(parse.JoinLeft|parse.JoinRight) == 0 {
+			s.join &^= parse.JoinOuter
+			unsetJoinExpr(q.where, s.cur, side == parse.JoinRight)
+		}
+	}
+	if s.left() {
+		drop(s, parse.JoinLeft)
+	}
+	if !s.leftOfRight() {
+		return
+	}
+	for _, r := range srcs[i+1:] {
+		if r.right() {
+			drop(r, parse.JoinRight)
+		}
+	}
+	for _, s := range slices.Backward(srcs) {
+		if s.join &^= parse.JoinLTORJ; s.right() {
+			break
+		}
 	}
 }
 
 // impliesNonNullRow is sqlite3ExprImpliesNonNullRow: e is true only if a column
-// of the table of cursor cur is not NULL.
-func impliesNonNullRow(e *parse.Expr, cur int) bool {
+// of the table of cursor cur is not NULL. With right, for a RIGHT JOIN, no ON
+// clause counts.
+func impliesNonNullRow(e *parse.Expr, cur int, right bool) bool {
 	e = skipCollate(e)
 	if e == nil {
 		return false
@@ -90,18 +116,18 @@ func impliesNonNullRow(e *parse.Expr, cur int) bool {
 		e = e.Left
 	} else {
 		for ; e.Op == parse.OpAnd; e = e.Right {
-			if impliesNonNullRow(e.Left, cur) {
+			if impliesNonNullRow(e.Left, cur, right) {
 				return true
 			}
 		}
 	}
-	return needsRow(e, cur)
+	return needsRow(e, cur, right)
 }
 
 // needsRow is impliesNotNullRow: e is NULL if the columns of the table of cursor
 // cur are.
-func needsRow(e *parse.Expr, cur int) bool {
-	if e == nil || e.Has(parse.FlagOuterON) {
+func needsRow(e *parse.Expr, cur int, right bool) bool {
+	if e == nil || e.Has(parse.FlagOuterON) || right && e.Has(parse.FlagInnerON) {
 		return false
 	}
 	switch e.Op {
@@ -110,35 +136,35 @@ func needsRow(e *parse.Expr, cur int) bool {
 	case parse.OpColumn:
 		return e.Cursor == cur
 	case parse.OpAnd, parse.OpOr:
-		return needsRow(e.Left, cur) && needsRow(e.Right, cur)
+		return needsRow(e.Left, cur, right) && needsRow(e.Right, cur, right)
 	case parse.OpIn:
-		return e.Query == nil && needsRow(e.Left, cur)
+		return e.Query == nil && needsRow(e.Left, cur, right)
 	case parse.OpBetween:
-		return needsRow(e.Left, cur) || needsRow(e.List[0], cur) && needsRow(e.List[1], cur)
+		return needsRow(e.Left, cur, right) || needsRow(e.List[0], cur, right) && needsRow(e.List[1], cur, right)
 	}
-	return needsRow(e.Left, cur) || needsRow(e.Right, cur)
+	return needsRow(e.Left, cur, right) || needsRow(e.Right, cur, right)
 }
 
 // unsetJoinExpr is unsetJoinExpr: the ON clause of the table of cursor cur is
 // that of an inner join, and the columns of the table are NULL only if they
-// have a NULL. With cur -1, e is no longer part of any ON clause. Like sqlite3,
-// it does not look into lists but for arguments.
-func unsetJoinExpr(e *parse.Expr, cur int) {
+// have a NULL, unless nullable is set. With cur -1, e is no longer part of any
+// ON clause. Like sqlite3, it does not look into lists but for arguments.
+func unsetJoinExpr(e *parse.Expr, cur int, nullable bool) {
 	for ; e != nil; e = e.Right {
 		if cur < 0 {
 			e.Flags &^= parse.FlagsON
 		} else if e.Has(parse.FlagOuterON) && e.Join == cur {
 			e.Flags = e.Flags&^parse.FlagsON | parse.FlagInnerON
 		}
-		if e.Op == parse.OpColumn && e.Cursor == cur {
+		if e.Op == parse.OpColumn && e.Cursor == cur && !nullable {
 			e.Flags &^= parse.FlagCanBeNull
 		}
-		if e.Op == parse.OpFunction {
+		if e.Op == parse.OpFunction || e.Op == opCoalesce {
 			for _, x := range e.List {
-				unsetJoinExpr(x, cur)
+				unsetJoinExpr(x, cur, nullable)
 			}
 		}
-		unsetJoinExpr(e.Left, cur)
+		unsetJoinExpr(e.Left, cur, nullable)
 	}
 }
 
@@ -175,7 +201,7 @@ func (c *compiler) processJoin(q *query) error {
 	for i := 1; i < len(srcs); i++ {
 		right, left, ref := srcs[i], srcs[:i], q.sel.From[i]
 		flag := parse.FlagInnerON
-		if right.join&parse.JoinOuter != 0 {
+		if right.left() || right.right() {
 			flag = parse.FlagOuterON
 		}
 		if right.join&parse.JoinNatural != 0 {
@@ -197,8 +223,9 @@ func (c *compiler) processJoin(q *query) error {
 				return fmt.Errorf("cannot join using column %s - column not present in both tables", name)
 			}
 			e := left[k].columnExpr(left[k].columnIndex(name))
-			if srcs[0].join&parse.JoinLTORJ != 0 && c.prior == nil {
+			if srcs[0].leftOfRight() && c.prior == nil {
 				// Any of the tables on the left may have the row.
+				e.Flags |= parse.FlagCanBeNull
 				list := []*parse.Expr{e}
 				for {
 					n := findColumn(left[k+1:], name)
@@ -272,7 +299,7 @@ func (s *onScope) check(e *parse.Expr) bool {
 	if e == nil {
 		return true
 	}
-	if s.on == nil && (e.Has(parse.FlagOuterON) || e.Has(parse.FlagInnerON) && s.srcs[0].join&parse.JoinLTORJ != 0) {
+	if s.on == nil && (e.Has(parse.FlagOuterON) || e.Has(parse.FlagInnerON) && s.srcs[0].leftOfRight()) {
 		s.on = s.srcs[s.index(e.Join)]
 		defer func() { s.on = nil }()
 	}

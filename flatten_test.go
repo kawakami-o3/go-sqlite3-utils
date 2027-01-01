@@ -81,7 +81,7 @@ func TestFlatten(t *testing.T) {
 		expectRefused(t, db, s, "reading the table it inserts into")
 	}
 	for s, want := range map[string]string{
-		"SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q)": "WITH", "SELECT * FROM (SELECT 1) RIGHT JOIN t": "joins",
+		"SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q)": "WITH",
 	} {
 		expectRefused(t, db, s, want)
 	}

@@ -19,6 +19,9 @@ import (
 type subRtn struct {
 	c                     *compiler
 	regReturn, iAddr, reg int
+	// withinRJ is that of the compiler where a column of the value was last
+	// computed.
+	withinRJ int
 }
 
 // codeSubquery is sqlite3CodeSubselect: it returns the first register of the
