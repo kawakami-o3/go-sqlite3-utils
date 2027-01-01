@@ -302,12 +302,14 @@ func (w *whereClause) isEquivalence(i int) bool {
 }
 
 // termIsEquivalence is termIsEquivalence for e, an = or IS whose sides
-// are columns of the table.
-func (c *compiler) termIsEquivalence(e *parse.Expr) bool {
+// are columns of the tables. With a RIGHT JOIN, an IS may hold for two NULLs
+// that the other terms do not see.
+func (w *whereClause) termIsEquivalence(e *parse.Expr) bool {
+	c := w.c
 	if e.Op != parse.OpEq && e.Op != parse.OpIs {
 		return false
 	}
-	if hasCollate(e) || e.Has(parse.FlagOuterON) {
+	if hasCollate(e) || e.Has(parse.FlagOuterON) || e.Op == parse.OpIs && len(w.tabs) > 1 && w.tabs[0].leftOfRight() {
 		return false
 	}
 	aff1, aff2 := affinity(e.Left), affinity(e.Right)

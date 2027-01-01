@@ -71,6 +71,9 @@ type compiler struct {
 	// subRows are the estimated rows of the views and subqueries coded, by their
 	// table, which the uses of a view share (nRowLogEst).
 	subRows map[*schema.Table]int
+	// withinRJ counts the subroutines of RIGHT JOINs around the code
+	// (withinRJSubrtn), see whereLevel.rj.
+	withinRJ int
 	// rows are the co-routines of VALUES, by the SELECT of their first row.
 	rows map[*parse.Select]rowSource
 }
@@ -524,12 +527,6 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if q.prior != nil {
 		return c.codeCompound(q, d)
 	}
-	if q.rest != nil && !q.plainJoin() {
-		if len(q.sources()) > bms {
-			return errTooManyTables
-		}
-		return errJoin
-	}
 	if err := c.flatten(q); err != nil {
 		return err
 	}
@@ -546,7 +543,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		}
 	}
 	if q.where != nil && q.where.Op == parse.OpAnd {
-		c.propagateConstants(q.where)
+		c.propagateConstants(q)
 	}
 	c.countOfView(q)
 	for _, src := range q.sources() {
@@ -690,7 +687,7 @@ func (c *compiler) plainSelect(q *query, o *selOut, limit *parse.Expr, dterms []
 	if l == nil {
 		return false
 	}
-	if o.sort != nil && pl.inner {
+	if o.sort != nil && pl.inner && !l.inner().src.right() {
 		o.sort.full = l.inner().nxt // sqlite3WhereOrderByLimitOptLabel
 	}
 	c.innerLoop(o, l.cont, l.brk)

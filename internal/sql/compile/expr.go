@@ -214,7 +214,7 @@ func affinity(e *parse.Expr) byte {
 		case parse.OpCollate, opRegister, opIfNullRow:
 			e = e.Left
 			continue
-		case parse.OpVector:
+		case parse.OpVector, opCoalesce:
 			e = e.List[0]
 			continue
 		case parse.OpSelect:
@@ -261,7 +261,7 @@ func (c *compiler) collSeq(e *parse.Expr) collation {
 		case opRegister, parse.OpCast, parse.OpUPlus:
 			p = p.Left
 			continue
-		case parse.OpVector:
+		case parse.OpVector, opCoalesce:
 			p = p.List[0]
 			continue
 		case parse.OpColumn, opAggColumn:

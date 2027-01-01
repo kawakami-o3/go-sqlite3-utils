@@ -78,7 +78,7 @@ func dataType(e *parse.Expr) int {
 		return typeBlob
 	case parse.OpConcat:
 		return typeText | typeBlob
-	case parse.OpFunction:
+	case parse.OpFunction, opCoalesce:
 		return typeNumber | typeText | typeBlob
 	case parse.OpColumn, opAggColumn, parse.OpSelect, parse.OpCast, parse.OpSelectColumn, parse.OpVector:
 		switch aff := affinity(e); {
@@ -129,7 +129,7 @@ func (c *compiler) codeSub(q *query, i int) error {
 	srcs := q.sources()
 	src := srcs[i]
 	sub := src.sub
-	c.pushDown(src, q.where)
+	c.pushDown(srcs, i, q.where)
 	src.disableUnused()
 	code := func(d *selDest) error {
 		err := c.codeQuery(sub, d)
@@ -189,7 +189,7 @@ func (c *compiler) codeSub(q *query, i int) error {
 // canBeCoroutine is fromClauseTermCanBeCoroutine: the rows of term i of srcs, a
 // subquery, are read once, in the order they are made.
 func canBeCoroutine(srcs []*source, i int) bool {
-	if srcs[i].sameView(srcs[i+1:]) != nil {
+	if srcs[0].leftOfRight() || srcs[i].sameView(srcs[i+1:]) != nil {
 		return false
 	}
 	return i == 0 || srcs[i].join&(parse.JoinOuter|parse.JoinCross) == 0 &&
@@ -210,23 +210,24 @@ func (s *source) sameView(srcs []*source) *source {
 	return nil
 }
 
-// pushDown is pushDownWhereTerms: the terms of where, the WHERE around src, are
-// tested in its subquery too.
-func (c *compiler) pushDown(src *source, where *parse.Expr) {
+// pushDown is pushDownWhereTerms: the terms of where, the WHERE around srcs, are
+// tested in the subquery of term i too.
+func (c *compiler) pushDown(srcs []*source, i int, where *parse.Expr) {
+	src := srcs[i]
 	sub := src.sub
-	if where == nil || sub.merged() && !c.binaryColumns(sub) || sub.limit != nil {
+	if where == nil || src.right() || sub.merged() && !c.binaryColumns(sub) || sub.limit != nil {
 		return
 	}
 	for ; where.Op == parse.OpAnd; where = where.Left {
-		c.pushDown(src, where.Right)
+		c.pushDown(srcs, i, where.Right)
 	}
-	if !src.decides(where) {
+	if !src.decides(where, srcs) {
 		return
 	}
 	sub.pushed = true
 	for lead := sub.first().cols; sub != nil; sub = sub.prior {
 		e := where.Copy()
-		unsetJoinExpr(e, -1)
+		unsetJoinExpr(e, -1, true)
 		e = c.subst(e, substitution{cur: src.cur, newCur: src.cur, cols: sub.cols, lead: lead}, 0)
 		if in, ok := e.Query.(*query); ok && e.Op == parse.OpIn {
 			in.clonedIn = true

@@ -92,29 +92,16 @@ func TestJoinNames(t *testing.T) {
 		`SELECT "(subquery-2)".column1, zz FROM (VALUES (1), ((SELECT 2)))`, `SELECT "(subquery-2)".column1, zz FROM (VALUES (1), (2))`, `SELECT "(subquery-3)".column1, zz FROM (VALUES (1), (2))`,
 		"SELECT * FROM (SELECT y FROM a, b)", "SELECT zz FROM (SELECT y FROM a, b)", "SELECT y FROM (SELECT y FROM a UNION ALL SELECT z FROM a, b)",
 	}
-	refused := map[string]bool{}
+	refused := false
 	compareWrites(t, joinSetup, stmts, func(s, err, want string) {
-		if want != "" || !strings.HasPrefix(err, "unsupported: joins") && !strings.Contains(err, "reading the table it inserts into") {
+		if want != "" || !strings.Contains(err, "reading the table it inserts into") {
 			t.Errorf("%.300s: %s, want %s", s, err, want)
 		}
-		refused[strings.TrimSuffix(s, ";")] = true
+		refused = true
 	})
-	// The rest have an error, read no join, or no right one.
-	for _, s := range []string{
-		"SELECT a.* FROM a RIGHT JOIN c USING (x), b", "SELECT k FROM a FULL JOIN b USING (k) RIGHT JOIN a t USING (k) FULL JOIN b s USING (k)",
-		"SELECT * FROM c RIGHT JOIN c USING (x, w)",
-		"SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)", "INSERT INTO a(x) SELECT z FROM a,b",
-		"SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d JOIN v ON t.x RIGHT JOIN d e) JOIN a t",
-	} {
-		if !refused[s] {
-			t.Errorf("%s: not refused", s)
-		}
-		delete(refused, s)
+	if !refused {
+		t.Error("INSERT INTO a ... FROM a: not refused")
 	}
-	for s := range refused {
-		t.Errorf("%s: refused", s)
-	}
-
 	// As deep as the parser's stack goes, and more.
 	db := sqlitecli.NewDB(t, joinSetup)
 	rep := strings.Repeat
@@ -208,12 +195,6 @@ func TestInnerJoins(t *testing.T) {
 		"SELECT 1 FROM t1, t2 WHERE (SELECT sum(t2.b) FROM t3)", "SELECT 1 FROM t1, t2 WHERE (SELECT (SELECT sum(t2.b) FROM t6) FROM t3)", "SELECT 1 FROM t1, t2 WHERE (SELECT sum(t2.b + t3.b) FROM t3 ORDER BY zz)",
 		"SELECT t1.a COLLATE zz FROM t1, t2 WHERE t1.a = t2.a COLLATE yy",
 	}, func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
-	db := sqlitecli.NewDB(t, starSetup())
-	for _, s := range []string{
-		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1, (SELECT t2.a FROM t2 RIGHT JOIN t3) x",
-	} {
-		expectRefused(t, db, s, "joins")
-	}
 }
 
 // TestJoinOrder compares inner joins with an ORDER BY, GROUP BY, DISTINCT or
@@ -441,6 +422,61 @@ func TestExistsJoins(t *testing.T) {
 	}, func(s, err, want string) { t.Errorf("%.200s: %s, want %s", s, err, want) })
 }
 
+// TestRightJoins compares the plans and rows of RIGHT and FULL JOINs.
+func TestRightJoins(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	rights := func(n int, sub string) string {
+		s := "SELECT " + sub + " FROM e x0"
+		for i := 1; i < n; i++ {
+			s += fmt.Sprintf(" RIGHT JOIN e x%d", i)
+		}
+		return s
+	}
+	comparePlans(t, starSetup()+joinViews, []string{
+		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.b", "SELECT * FROM t1 RIGHT JOIN t2", "SELECT * FROM t1 FULL JOIN e", "SELECT * FROM e FULL JOIN t1", "SELECT * FROM t1 RIGHT JOIN t3 ON t3.k = t1.a", "SELECT * FROM t3 FULL JOIN t1 ON t3.k = t1.a", "SELECT * FROM t1 RIGHT JOIN t7 ON t7.b = t1.a AND t7.a = 1",
+		"SELECT t2.b FROM t1 FULL JOIN t2 ON t1.a = t2.b", "SELECT t3.a, t3.b FROM t3 RIGHT JOIN t1 ON t3.a = t1.a", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = 1 AND t2.b = 2", "SELECT * FROM t1 RIGHT JOIN t3 ON t3.k IN (t1.a, t1.b)", "SELECT * FROM t1 FULL JOIN t2 ON t2.b LIKE 'b%'", "SELECT * FROM t1 FULL JOIN t3 ON (t3.a, t3.b) = (t1.a, t1.b)",
+		// Several of them, and other joins before, between and after.
+		"SELECT * FROM t1 LEFT JOIN t3 ON t3.k = t1.a RIGHT JOIN t4 ON t4.k = t3.a", "SELECT * FROM t1 RIGHT JOIN t3 ON t3.k = t1.a RIGHT JOIN t4 ON t4.k = t3.a", "SELECT * FROM t1 FULL JOIN t3 ON t3.k = t1.a FULL JOIN t4 ON t4.k = t3.a FULL JOIN t6 ON t6.k = t1.b", "SELECT * FROM t1 JOIN t3 ON t3.k = t1.a RIGHT JOIN t2 ON t2.b = t3.b LEFT JOIN t6 ON t6.k = t1.a",
+		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b JOIN t3 ON t3.k = t2.a", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b, t3 CROSS JOIN t4 WHERE t4.k = t1.a", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b LEFT JOIN e", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b JOIN e", "SELECT * FROM t1 JOIN t2 ON 0 RIGHT JOIN t6", rights(40, "1"),
+		// The WHERE is for the rows without a match too, and may leave one side out.
+		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE t2.a = 1", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE t1.a IS NULL", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE t1.b = 1", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.b WHERE t1.b = 1", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.b WHERE t2.a > 1", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.b WHERE t2.a > 1 AND t1.b < 3",
+		"SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.b WHERE t1.b = 1 OR t2.a = 2", "SELECT * FROM t1 FULL JOIN t3 ON t1.a = t3.k WHERE t3.k = 1 OR t3.a = 2", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.b WHERE (t2.a, t2.b) = (1, 1)", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE (t1.a, t2.b) IS (NULL, 3)", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE 0", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE t2.b IN (1, 3) AND t2.a BETWEEN 1 AND 3",
+		"SELECT * FROM t1 FULL JOIN t3 ON t3.k = t1.a RIGHT JOIN t4 ON t4.k = t3.a WHERE t3.a = 1", "SELECT * FROM t1 JOIN t2 ON t1.a = 1 AND t2.a = t1.a RIGHT JOIN t3 ON t3.k = t1.b WHERE t3.a = 2", "SELECT * FROM t1 JOIN t2 ON t1.a IS t2.a RIGHT JOIN t3 ON t3.k = t1.b WHERE t1.a IS 1", "SELECT * FROM t1 RIGHT JOIN t2 LEFT JOIN t6 ON t6.k IS NULL WHERE t6.a = 1",
+		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE t2.a = (SELECT max(a) FROM t3)", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE (t2.a, 1) = (SELECT a, b FROM t3 WHERE k = t2.b)", "SELECT (SELECT a FROM t3 WHERE k = t1.a), (SELECT a FROM t3 WHERE k = t2.a) FROM t1 RIGHT JOIN t2 ON t1.a = t2.b", "SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE EXISTS (SELECT 1 FROM t3 WHERE k = t2.a)",
+		// The columns that the tables share.
+		"SELECT * FROM t1 FULL JOIN t2 USING (a)", "SELECT a, t1.a, t2.a FROM t1 FULL JOIN t2 USING (a) WHERE a > 1", "SELECT a FROM t1 RIGHT JOIN t2 USING (a) ORDER BY a", "SELECT * FROM t1 NATURAL FULL JOIN t2 NATURAL FULL JOIN t3", "SELECT a FROM t1 FULL JOIN t2 USING (a) FULL JOIN t3 USING (a) WHERE a = '1' ORDER BY a COLLATE nocase", "SELECT b FROM t1 LEFT JOIN t2 USING (b) RIGHT JOIN t3 USING (b) JOIN t4 USING (b)",
+		"SELECT a, count(*) FROM t1 FULL JOIN t2 USING (a) GROUP BY a", "SELECT k FROM t3 FULL JOIN t4 USING (k) WHERE k IN (1, 2) OR k IS NULL", "SELECT c FROM t5 FULL JOIN t1 USING (c) WHERE c = 'B'", "SELECT c FROM t5 FULL JOIN t1 USING (c) ORDER BY c", "SELECT a FROM t3 FULL JOIN t1 USING (a) WHERE a = '1'", "SELECT a FROM t3 FULL JOIN t1 USING (a) WHERE a || '' = a", "SELECT * FROM (SELECT b FROM t5 FULL JOIN t1 USING (b) UNION ALL SELECT a FROM t3) x WHERE b = 1", "SELECT * FROM (SELECT a FROM t1 FULL JOIN t3 USING (a) LIMIT 9) x WHERE a = '1'", "SELECT k FROM t3 FULL JOIN t4 USING (k) FULL JOIN t6 USING (k) WHERE k",
+		// What a RIGHT JOIN keeps from being used elsewhere.
+		"SELECT * FROM t1 RIGHT JOIN t3 ON t3.k = t1.a RIGHT JOIN t4 WHERE t1.a = 1 AND t3.k IS NULL", "SELECT * FROM t1 JOIN t2 ON 1 = 2 RIGHT JOIN t3 JOIN v2 x ON x.a = t3.a", "SELECT * FROM t1 LEFT JOIN v2 x ON x.a = t1.a LEFT JOIN t6 ON x.b = 1",
+		"SELECT * FROM t1 RIGHT JOIN t2 JOIN t3 JOIN t4 WHERE t3.k IS t4.a AND t4.a IN (1, 2)", "SELECT * FROM t1 RIGHT JOIN t2 JOIN t7 JOIN t3 WHERE t7.b IS t3.k AND t7.b = 1", "SELECT * FROM t1 RIGHT JOIN t3 ON t3.k = t1.a JOIN t4 WHERE t3.a = t4.a AND t4.a IN (1, 2)", "SELECT * FROM t3 RIGHT JOIN t1 ON t3.b = t1.a JOIN t4 WHERE t3.k + 1 AND t3.a IS t4.a AND t4.a IN (1, 2)", "SELECT * FROM t3, (SELECT t1.a FROM t1 RIGHT JOIN t2 UNION ALL SELECT a FROM t6) x",
+		"SELECT j.a FROM (t1 JOIN t2 USING (a)) j FULL JOIN t3 j USING (a)", "SELECT j.b FROM (t1 JOIN t2 USING (a, b)) j FULL JOIN t3 j USING (b)", "SELECT * FROM (SELECT a FROM t1 FULL JOIN t2 USING (a) UNION ALL SELECT b + 1 FROM t3) x WHERE a = '1'", "SELECT * FROM (SELECT a FROM t3 UNION ALL SELECT a FROM t1 FULL JOIN t2 USING (a) LIMIT 30) x WHERE a = '1'", "SELECT * FROM (SELECT a FROM t1 FULL JOIN t2 USING (a) UNION ALL SELECT a FROM t3 LIMIT 30) x WHERE a = '1'",
+		"SELECT * FROM t6 WHERE (k, (SELECT count(*) FROM t1 RIGHT JOIN t2), 1) = (SELECT k, 49, 1 FROM t3)",
+		// In no order.
+		"SELECT * FROM t3 RIGHT JOIN t4 ON t3.k = t4.a ORDER BY t3.k", "SELECT * FROM t3 RIGHT JOIN t4 ON t3.k = t4.a ORDER BY t3.k DESC, t4.k LIMIT 3", "SELECT DISTINCT t3.k FROM t3 FULL JOIN t4 ON t3.k = t4.a", "SELECT DISTINCT t3.k FROM t3 FULL JOIN t4 ON t3.k = t4.a ORDER BY t3.k", "SELECT t3.k, count(*) FROM t3 FULL JOIN t4 ON t3.k = t4.a GROUP BY t3.k", "SELECT min(t3.k), max(t4.k) FROM t3 RIGHT JOIN t4 ON t3.k = t4.a",
+		"SELECT max(t3.k) FROM t3 RIGHT JOIN t4 ON t3.k = t4.a", "SELECT count(*) FROM t3 FULL JOIN t4 ON t3.k = t4.a", "SELECT * FROM t3 FULL JOIN t4 ON t3.k = t4.a LIMIT 2 OFFSET 3",
+		// Views and subqueries on each side, and joins in parentheses.
+		"SELECT * FROM v1 RIGHT JOIN t3 ON t3.k = v1.a", "SELECT * FROM t3 RIGHT JOIN v1 ON t3.k = v1.a", "SELECT * FROM v3 FULL JOIN v2 ON v3.a = v2.a", "SELECT * FROM v4 FULL JOIN v5 ON v4.a = v5.a WHERE v5.b = 1", "SELECT * FROM (SELECT 1 AS a, b FROM t1) x RIGHT JOIN t2 ON x.b = t2.b", "SELECT * FROM (SELECT 1 AS a, b FROM t1) x RIGHT JOIN t2 ON x.b = t2.b WHERE x.a = 1", "SELECT * FROM t3 JOIN (SELECT t1.a, t2.c FROM t1 FULL JOIN t2 ON t1.a = t2.b) x ON x.a = t3.k",
+		"SELECT * FROM (SELECT t1.a, t2.c FROM t1 FULL JOIN t2 ON t1.a = t2.b) x JOIN t3 ON x.a = t3.k", "SELECT * FROM (VALUES (1, 2), (3, 4)) x FULL JOIN t2 ON x.column1 = t2.b", "SELECT * FROM t2 FULL JOIN (VALUES (1, 2), (3, 4)) x ON x.column1 = t2.b", "SELECT * FROM v2 RIGHT JOIN t3 ON t3.k = v2.a WHERE v2.b IS NULL", "SELECT * FROM v2 RIGHT JOIN t3 JOIN t6 ON t6.k = 1 WHERE t6.a = 1",
+		"SELECT * FROM t1 FULL JOIN (t2 FULL JOIN t3 ON t2.a = t3.k) ON t1.a = t2.b", "SELECT * FROM (t1 FULL JOIN t2 USING (a)) j FULL JOIN t3 USING (a)", "SELECT a FROM (t1 RIGHT JOIN t2 USING (a)) FULL JOIN (t3 LEFT JOIN t4 USING (a)) USING (a)",
+		// As in sqlite3, t3.k of the join in parentheses is NULL: only its k counts as read.
+		"SELECT t3.k FROM (t3 JOIN t4 USING (k)) j FULL JOIN t3 USING (k)", "SELECT t3.k FROM (t3 JOIN t4 USING (k)) j FULL JOIN (t6 JOIN t3 USING (k)) USING (k)", "SELECT t3.k FROM (t3 JOIN t4 USING (k)) j RIGHT JOIN t3 USING (k)",
+		// Elsewhere than at the top.
+		"SELECT (SELECT 1 WHERE t1.a IS t2.a) FROM t1 RIGHT JOIN t2", "SELECT (SELECT max(t1.b) FROM t1 RIGHT JOIN t2 ON t1.a = t2.b AND t2.a = t6.k) FROM t6", "SELECT * FROM t6 WHERE k IN (SELECT t1.a FROM t1 FULL JOIN t2 ON t1.a = t2.b)", "SELECT t1.a FROM t1 RIGHT JOIN t2 ON t1.a = t2.b UNION SELECT t3.k FROM t3 FULL JOIN t4 ON t3.k = t4.a", "INSERT INTO e SELECT t1.a, t3.b FROM t1 FULL JOIN t3 ON t1.a = t3.k", "DELETE FROM t7 WHERE a IN (SELECT t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.b)", "UPDATE t7 SET c = (SELECT count(*) FROM t1 FULL JOIN t3 ON t3.k = t1.a AND t1.b = t7.a)",
+	})
+	// Columns from the 64th on count as one.
+	var cols strings.Builder
+	for i := range 70 {
+		fmt.Fprintf(&cols, ", c%d", i)
+	}
+	comparePlans(t, "CREATE TABLE e(x); INSERT INTO e VALUES(1), (2); CREATE TABLE w("+cols.String()[2:]+"); INSERT INTO w(c0, c64, c65) VALUES(1, 2, 3), (4, 5, 6); CREATE INDEX wi ON w(c0, c65); CREATE INDEX wj ON w(c64);", []string{
+		"SELECT w.c65 FROM e RIGHT JOIN w ON e.x = w.c0", "SELECT w.c0, w.c65 FROM e RIGHT JOIN w ON e.x = w.c0 WHERE w.c0 > 1", "SELECT w.c64 FROM e RIGHT JOIN w ON e.x = w.c64", "SELECT w.c0 FROM e RIGHT JOIN w ON e.x = w.c0", "SELECT w.c65 FROM e FULL JOIN w ON e.x = w.c0 ORDER BY w.c65",
+	})
+	compareWrites(t, starSetup(), []string{
+		rights(64, "("+rights(38, "1")+")"), rights(64, "("+rights(30, "1")+")"), rights(64, "zz"), rights(65, "1"), "SELECT 1 FROM t1 JOIN t2 ON t3.k = 1 RIGHT JOIN t3", "SELECT 1 FROM t1 FULL JOIN t2 USING (a) WHERE a COLLATE zz = 1", "SELECT a FROM t1 FULL JOIN t2 USING (a), t3", "SELECT 1 FROM t1 RIGHT JOIN t2 ON t1.a = t2.b WHERE (t1.a, 1) = 2",
+	}, func(s, err, want string) { t.Errorf("%.200s: %s, want %s", s, err, want) })
+}
+
 // TestInnerJoinsRandom compares random inner joins of two to eight tables.
 func TestInnerJoinsRandom(t *testing.T) { randomJoins(t, joinGen{}) }
 
@@ -457,6 +493,14 @@ func TestNestedJoinsRandom(t *testing.T) {
 
 // TestExistsJoinsRandom compares random joins with EXISTS among the terms.
 func TestExistsJoinsRandom(t *testing.T) { randomJoins(t, joinGen{left: true, exists: true}) }
+
+// TestRightJoinsRandom compares random joins with RIGHT and FULL JOINs.
+func TestRightJoinsRandom(t *testing.T) { randomJoins(t, joinGen{left: true, right: true}) }
+
+// TestRightJoinSubqueriesRandom does so with all the others.
+func TestRightJoinSubqueriesRandom(t *testing.T) {
+	randomJoins(t, joinGen{left: true, sub: true, nest: true, exists: true, right: true})
+}
 
 func randomJoins(t *testing.T, g joinGen) {
 	t.Parallel()
@@ -488,10 +532,11 @@ CREATE VIEW v7 AS SELECT a, b, c FROM t7 ORDER BY b DESC LIMIT 4;
 
 // joinGen makes random joins of the tables of starSetup, LEFT JOINs too if left,
 // views and subqueries too if sub, joins in parentheses too if nest, and with an
-// EXISTS or more in the WHERE if exists.
+// EXISTS or more in the WHERE if exists. With right, most LEFT JOINs are RIGHT or
+// FULL.
 type joinGen struct {
 	*rand.Rand
-	left, sub, nest, exists bool
+	left, sub, nest, exists, right bool
 }
 
 // source is a view or subquery with columns a, b and c.
@@ -599,7 +644,9 @@ func (g joinGen) query() string {
 				tab += " " + name
 				tabs = append(tabs, name)
 			}
-			if left {
+			if left && g.right {
+				from += g.pick(" LEFT JOIN ", " RIGHT JOIN ", " RIGHT JOIN ", " FULL JOIN ")
+			} else if left {
 				from += " LEFT JOIN "
 			} else if len(old) > 0 {
 				from += g.pick(", ", " JOIN ", " JOIN ", " INNER JOIN ", ", ", " JOIN ", " CROSS JOIN ")

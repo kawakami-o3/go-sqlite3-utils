@@ -13,7 +13,7 @@ import (
 func (c *compiler) flatten(q *query) error {
 	for i := 0; q.prior == nil && i < len(q.sources()); i++ {
 		src := q.sources()[i]
-		q.reduceJoin(src)
+		q.reduceJoin(i)
 		sub, joined := src.sub, q.rest != nil
 		if sub == nil {
 			continue
@@ -29,14 +29,9 @@ func (c *compiler) flatten(q *query) error {
 		if (q.terms != nil || joined) && sub.limit == nil && !q.needsOrder {
 			sub.terms = nil
 		}
-		for p := sub; p != nil; p = p.prior {
-			if !p.plainJoin() {
-				return errJoin
-			}
-		}
 		// In a join, an ORDER BY that is left has a LIMIT or is under an
 		// aggregate, which canFlatten refuses too.
-		if sub.terms != nil && q.complex || !canFlatten(q, src) || sub.prior != nil && joined && c.numSelects > 500 {
+		if sub.terms != nil && q.complex || !canFlatten(q, i) || sub.prior != nil && joined && c.numSelects > 500 {
 			continue
 		}
 		c.flattenSubquery(q, i)
@@ -49,17 +44,24 @@ func (c *compiler) flatten(q *query) error {
 	return nil
 }
 
-// canFlatten is the restrictions of flattenSubquery on q and the subquery of src,
-// in its FROM; the numbers are those of its comment.
-func canFlatten(q *query, src *source) bool {
+// canFlatten is the restrictions of flattenSubquery on q and the subquery in term
+// i of its FROM; the numbers are those of its comment.
+func canFlatten(q *query, i int) bool {
+	src := q.sources()[i]
 	sub := src.sub
+	for p := sub; i > 0 && p != nil; p = p.prior {
+		if p.leftOfRight() { // (27a) (27b)
+			return false
+		}
+	}
 	switch {
 	case sub.tab == nil, // (7)
-		sub.distinct,                                   // (4)
-		q.terms != nil && sub.terms != nil,             // (11)
-		q.isAgg && sub.terms != nil,                    // (16)
-		src.outer() && (sub.rest != nil || q.distinct), // (3a) (3d)
-		src.outer() && sub.prior != nil,                // (17f)
+		sub.distinct,                       // (4)
+		q.terms != nil && sub.terms != nil, // (11)
+		q.isAgg && sub.terms != nil,        // (16)
+		src.right(),                        // (26)
+		src.nullable() && (sub.rest != nil || q.distinct), // (3a) (3d)
+		src.nullable() && sub.prior != nil,                // (17f)
 		sub.prior != nil && !canFlattenCompound(q, sub):
 		return false
 	case sub.limit != nil:
@@ -205,7 +207,7 @@ func (c *compiler) mergeSubquery(q *query, i int, sub *query, lead []parse.Resul
 			q.terms[i].col = 0
 		}
 	}
-	s := substitution{cur: old.cur, newCur: from[0].cur, outer: old.outer(), cols: sub.cols, lead: lead}
+	s := substitution{cur: old.cur, newCur: from[0].cur, outer: old.nullable(), cols: sub.cols, lead: lead}
 	if s.outer {
 		setJoinExpr(sub.where, s.newCur, parse.FlagOuterON)
 	}
@@ -237,7 +239,7 @@ func (q *query) recomputeColumns(src *source) {
 // substitution is SubstContext: the columns of the table of cursor cur are
 // replaced by cols, which read that of newCur, and maybe others. Their
 // collations are those of lead, the results of the first query of a compound
-// SELECT. outer is set for the right side of an outer join: cols are NULL
+// SELECT. outer is set for a table that an outer join may make NULL: cols are NULL
 // where newCur is on a row of NULLs.
 type substitution struct {
 	cur, newCur int
