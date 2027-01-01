@@ -475,7 +475,7 @@ func (c *compiler) and(l, r *parse.Expr) *parse.Expr {
 	switch {
 	case l == nil:
 		return r
-	case (l.AlwaysFalse() || r.AlwaysFalse()) && !hasFunc(l) && !hasFunc(r):
+	case (l.AlwaysFalse() || r.AlwaysFalse()) && (l.Flags|r.Flags)&parse.FlagsON == 0 && !hasFunc(l) && !hasFunc(r):
 		return &parse.Expr{Op: parse.OpInteger, Text: "0", Flags: parse.FlagIsFalse, Height: 1}
 	}
 	return c.newNode(parse.Expr{Op: parse.OpAnd, Left: l, Right: r})

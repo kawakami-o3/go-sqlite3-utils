@@ -105,7 +105,7 @@ func (c *compiler) limitToOne(q *query) {
 // makes a join.
 func (c *compiler) refuseExistsJoin(where *parse.Expr) {
 	switch {
-	case where == nil:
+	case where == nil || where.Flags&parse.FlagsON != 0:
 	case where.Op == parse.OpAnd:
 		c.refuseExistsJoin(where.Left)
 		c.refuseExistsJoin(where.Right)

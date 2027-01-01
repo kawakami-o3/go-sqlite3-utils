@@ -153,6 +153,7 @@ const (
 	OpElseEq
 	OpPermutation
 	OpIfEmpty
+	OpIfNullRow
 )
 
 var opNames = [...]string{
@@ -292,6 +293,7 @@ var opNames = [...]string{
 	OpElseEq:        "ElseEq",
 	OpPermutation:   "Permutation",
 	OpIfEmpty:       "IfEmpty",
+	OpIfNullRow:     "IfNullRow",
 }
 
 func (o Opcode) String() string {
@@ -831,10 +833,24 @@ func (vm *VM) step() (bool, error) {
 			vm.regs[op.P3] = record.IntValue(v)
 		case OpNullRow:
 			// The cursor is on no row: its columns read as NULL until it
-			// moves (OP_NullRow).
+			// moves, and there is no next one. It may not be open yet.
 			c := vm.cursors[op.P1]
+			if c == nil {
+				c = &cursor{}
+				vm.cursors[op.P1] = c
+			}
 			c.invalidate()
 			c.nullRow = true
+			if c.bt != nil {
+				c.bt.Clear()
+			} else if c.index != nil {
+				c.index.b, c.index.i = len(c.index.blocks), 0
+			}
+		case OpIfNullRow:
+			if c := vm.cursors[op.P1]; c != nil && c.nullRow {
+				vm.regs[op.P3] = null
+				vm.pc = op.P2
+			}
 		case OpNull:
 			// A P1 marks the NULLs MEM_Cleared: they then differ from a
 			// NULL under SQLITE_NULLEQ (the first row of an ordered

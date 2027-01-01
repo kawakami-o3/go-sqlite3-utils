@@ -97,11 +97,14 @@ func hasFunc(e *parse.Expr) bool {
 }
 
 // exprConst is exprIsConst: notJoin selects sqlite3ExprIsConstantNotJoin
-// (eCode 2), where a column fixed by constant propagation is not constant;
-// otherwise sqlite3ExprIsConstant (eCode 1), where it is.
+// (eCode 2), where a column fixed by constant propagation is not constant, and
+// nothing in the ON clause of an outer join is; otherwise sqlite3ExprIsConstant (eCode 1), where it is.
 func exprConst(e *parse.Expr, notJoin bool) bool {
 	if e == nil {
 		return true
+	}
+	if notJoin && e.Has(parse.FlagOuterON) {
+		return false
 	}
 	switch e.Op {
 	case parse.OpColumn, opAggColumn:
@@ -185,7 +188,7 @@ func canBeNull(e *parse.Expr) bool {
 	case parse.OpInteger, parse.OpString, parse.OpFloat, parse.OpBlob:
 		return false
 	case parse.OpColumn:
-		return e.ColIdx >= 0 && !columnOf(e).NotNull
+		return e.Has(parse.FlagCanBeNull) || e.ColIdx >= 0 && !columnOf(e).NotNull
 	}
 	return true
 }

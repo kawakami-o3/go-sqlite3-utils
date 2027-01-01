@@ -99,17 +99,17 @@ func TestJoinNames(t *testing.T) {
 		}
 		refused[strings.TrimSuffix(s, ";")] = true
 	})
-	// The rest have an error, read no join, or only an inner one of tables.
+	// The rest have an error, read no join, or only an inner or left one of tables.
 	for _, s := range []string{
-		"SELECT a.* FROM a RIGHT JOIN c USING (x), b", "SELECT k FROM a FULL JOIN b USING (k) RIGHT JOIN a t USING (k) FULL JOIN b s USING (k)", "SELECT * FROM c LEFT JOIN c USING (x, w)",
-		"SELECT y FROM (SELECT y FROM a UNION ALL SELECT z FROM a, b)", "SELECT 1 FROM a LEFT JOIN b ON a.x = b.x", "SELECT * FROM c RIGHT JOIN c USING (x, w)",
+		"SELECT a.* FROM a RIGHT JOIN c USING (x), b", "SELECT k FROM a FULL JOIN b USING (k) RIGHT JOIN a t USING (k) FULL JOIN b s USING (k)",
+		"SELECT y FROM (SELECT y FROM a UNION ALL SELECT z FROM a, b)", "SELECT * FROM c RIGHT JOIN c USING (x, w)",
 		"SELECT * FROM (SELECT y FROM a, b)", "SELECT rowid FROM v,a", "SELECT s.* FROM (SELECT x,x FROM a) s,b",
-		"SELECT 1 FROM a t LEFT JOIN b", "SELECT 1 FROM (a,b) q, c", "SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)",
+		"SELECT 1 FROM (a,b) q, c", "SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)",
 		"INSERT INTO a(x) SELECT z FROM a,b", "SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d LEFT JOIN v ON t.x) JOIN a t",
 		"CREATE VIEW w2(p) AS SELECT * FROM (a, b) x JOIN (c, d) USING (zz)", "SELECT rowid FROM a,v",
-		"SELECT b.x AS q FROM a LEFT JOIN c ON q JOIN b", "SELECT * FROM (SELECT x,x FROM a) s,b",
-		"SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d JOIN v ON t.x RIGHT JOIN d e) JOIN a t", "SELECT 1 FROM a WHERE (SELECT 1 FROM b LEFT JOIN c ON a.x JOIN d)",
-		`SELECT "(subquery-2)".x FROM (SELECT 1 x),(SELECT 2 x)`, "SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON d.p JOIN d",
+		"SELECT * FROM (SELECT x,x FROM a) s,b",
+		"SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d JOIN v ON t.x RIGHT JOIN d e) JOIN a t",
+		`SELECT "(subquery-2)".x FROM (SELECT 1 x),(SELECT 2 x)`,
 	} {
 		if !refused[s] {
 			t.Errorf("%s: not refused", s)
@@ -215,7 +215,7 @@ func TestInnerJoins(t *testing.T) {
 	}, func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
 	db := sqlitecli.NewDB(t, starSetup())
 	for _, s := range []string{
-		"SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1, (SELECT a FROM t2) x ORDER BY x.a", "SELECT * FROM (SELECT t1.a FROM t1, t2 ORDER BY t1.a)",
+		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1, (SELECT a FROM t2) x ORDER BY x.a", "SELECT * FROM (SELECT t1.a FROM t1, t2 ORDER BY t1.a)",
 	} {
 		expectRefused(t, db, s, "joins")
 	}
@@ -264,19 +264,76 @@ func TestJoinOrder(t *testing.T) {
 		func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
 }
 
+// TestLeftJoins compares the plans and rows of LEFT JOINs of tables.
+func TestLeftJoins(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	setup := starSetup() + `CREATE TABLE n(a NOT NULL, b INT NOT NULL, c);
+CREATE INDEX nab ON n(a, b);
+INSERT INTO n VALUES(1, 2, 3), ('a', 1, 2), (2, 2, NULL);
+`
+	comparePlans(t, setup, []string{
+		"SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.b", "SELECT * FROM t1 LEFT JOIN t3 ON t3.k = t1.a", "SELECT * FROM t1 LEFT JOIN e", "SELECT * FROM e LEFT JOIN t1", "SELECT * FROM t1 LEFT JOIN t3 USING (a, b)",
+		"SELECT * FROM t1 NATURAL LEFT JOIN t5", "SELECT b, t1.a FROM t3 LEFT JOIN t1 USING (b) LEFT JOIN t2 USING (b)", "SELECT t2.b FROM t1 LEFT JOIN t2 ON t2.b = t1.a", "SELECT * FROM t1 LEFT JOIN t7 ON t7.a = t1.a AND t7.b = 1", "SELECT * FROM t1 LEFT JOIN e ON e.a = t1.a",
+		// The ON clause chooses rows of the right table only.
+		"SELECT * FROM t3 LEFT JOIN t2 ON t3.k = 1", "SELECT * FROM t3 LEFT JOIN t2 ON t3.k = 1 AND t2.b = t3.a", "SELECT * FROM t3 LEFT JOIN t2 ON t3.k = t2.b", "SELECT * FROM t3 LEFT JOIN t2 ON t2.b = t3.a AND t3.b BETWEEN 1 AND 2", "SELECT * FROM t3 LEFT JOIN t2 ON 0", "SELECT * FROM t3 LEFT JOIN t2 ON NULL",
+		"SELECT * FROM t3 LEFT JOIN t2 ON 1 WHERE t3.k = 2", "SELECT * FROM t3 LEFT JOIN t2 ON t2.b = t3.a WHERE 0", "SELECT * FROM t3 LEFT JOIN t2 ON (t2.b, t2.a) = (t3.a, 1)", "SELECT * FROM t3 LEFT JOIN t2 ON t2.b LIKE 'b%'", "SELECT * FROM t3 LEFT JOIN t2 ON t2.b > t3.a AND t2.b < 3",
+		"SELECT * FROM t3 LEFT JOIN t2 ON t2.b = t3.a AND (t2.a = 1 OR t3.b = 2)", "SELECT * FROM t3 LEFT JOIN t2 ON (SELECT 1)", "SELECT * FROM t3 LEFT JOIN t2 ON EXISTS (SELECT 1 FROM e)", "SELECT * FROM t3 JOIN t2 ON EXISTS (SELECT 1 FROM t1 WHERE a = t2.b)",
+		// The WHERE clause is for the row of NULLs too, or makes the join inner.
+		"SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.b IS NULL", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.b IS NOT NULL", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a = 1", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a IS 1",
+		"SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a = 1 OR t1.b = 1", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a = 1 OR t2.c > 1", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a IN (1, 2)", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a IN (SELECT 1)",
+		"SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a BETWEEN 1 AND 3", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE 2 BETWEEN t2.a AND t2.c", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE NOT t2.a", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE (t2.a = 1) IS NOT NULL", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE CASE WHEN t2.a THEN 0 ELSE 1 END",
+		"SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t1.b = 1 AND t2.a + t1.a = 2", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a LEFT JOIN t3 ON t3.k = t2.a WHERE t3.a = 1", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a LEFT JOIN t3 ON t3.k = t2.a WHERE t2.a = 1",
+		"SELECT * FROM t1 LEFT JOIN n ON n.a = t1.a WHERE n.b IS NULL", "SELECT *, n.b IS NULL FROM t1 LEFT JOIN n ON n.a = t1.a", "SELECT * FROM t1 LEFT JOIN n ON n.a = t1.a WHERE n.b IS NULL AND n.a = 1", "SELECT * FROM t1 LEFT JOIN n ON n.a = t1.a AND n.b IS NULL", "SELECT * FROM t1 LEFT JOIN n ON n.a = t1.a JOIN t3 ON t3.k = n.b", "SELECT * FROM t1 LEFT JOIN n USING (a) WHERE a IS NULL",
+		// Equalities, and what does not follow from an ON clause.
+		"SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t1.a = 1", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND t1.a = 1 WHERE t1.b = t1.a", "SELECT * FROM t3 CROSS JOIN t7 LEFT JOIN t4 ON t4.k = t3.a AND t4.k = t7.a", "SELECT * FROM t3 LEFT JOIN t4 ON t4.a = t3.a CROSS JOIN t2 WHERE t2.b = t4.a",
+		// What only a term of an ON clause, or only one of the WHERE clause, does.
+		"SELECT * FROM t1, t2 LEFT JOIN t3 ON t1.a = t2.b AND t3.k = 1", "SELECT * FROM t1 CROSS JOIN t3 LEFT JOIN t2 ON t1.a = t3.k", "SELECT * FROM n LEFT JOIN t1 ON n.a IS NULL", "SELECT * FROM n LEFT JOIN t1 ON n.a IS NULL OR n.b = t1.a", "SELECT * FROM n JOIN t1 ON n.a IS NULL",
+		"SELECT (SELECT count(t1.b) FROM n LEFT JOIN t1 ON n.a IS NULL) FROM t6", "SELECT t1.a, count(*) FROM t1 JOIN t2 ON 0 GROUP BY t1.a HAVING t1.a = 1", "SELECT t1.a, count(*) FROM t1 LEFT JOIN t2 ON 0 GROUP BY t1.a HAVING t1.a = 1", "SELECT t1.a, count(*) FROM t1 JOIN t2 ON t2.b = 1 GROUP BY t1.a HAVING t1.a = 1 AND 0",
+		"SELECT * FROM t1 JOIN t7 ON t7.a = t1.a AND 0 AND t7.b = 1", "SELECT * FROM t1 LEFT JOIN t7 ON t7.a = t1.a AND 0 AND t7.b = 1", "SELECT * FROM t1 JOIN t7 ON t7.a = t1.a WHERE 0 AND t7.b = 1",
+		"SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE (t2.a IS NOT NULL) COLLATE nocase", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE (t2.a = 1 AND t1.a = 2) COLLATE nocase", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE CASE t2.a WHEN 1 THEN 0 ELSE 1 END",
+		"SELECT * FROM t1 LEFT JOIN t3 ON (t3.a, t3.b) IN (SELECT a, b FROM t2)", "SELECT * FROM t1 LEFT JOIN t3 ON (t3.a, t3.b) IN (SELECT a, b FROM t2) AND t3.k > t1.a LEFT JOIN t4 ON t4.k = t3.k",
+		// More tables, before and after.
+		"SELECT * FROM t1, t3 LEFT JOIN t2 ON t2.b = t1.a", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a, t3 WHERE t3.k = t1.b", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a, t3 WHERE t3.k = t2.a", "SELECT * FROM t7 CROSS JOIN t1 LEFT JOIN t2 ON t2.b = t1.a JOIN t3 ON t3.k = t7.a", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a LEFT JOIN t3 ON t3.k = t2.a LEFT JOIN t4 ON t4.a = t3.a OR t4.k = t2.a",
+		"SELECT * FROM t1 LEFT JOIN e ON e.a = t1.a, t7, t2", "SELECT * FROM t1, t7, t2 LEFT JOIN e ON e.a = t1.a, e x", "SELECT * FROM t3, t7 LEFT JOIN t2, e", "SELECT * FROM t1, t2 LEFT JOIN t3 ON t3.a = t1.a AND t3.b = t2.b LEFT JOIN t4 ON t4.a = 1 AND t4.k = 1",
+		// The loops of an index with IN, of an OR, of a LIKE, and of NULLS LAST.
+		"SELECT * FROM t1 LEFT JOIN t3 ON t3.a = t1.a AND t3.b IN (1, 2, 'a')", "SELECT * FROM t1 LEFT JOIN t3 ON t3.a = t1.a AND t3.b IN (1, 2, 'a') LEFT JOIN t2 ON t2.b = t3.b", "SELECT * FROM t1 LEFT JOIN t5 ON t5.a IN (1, 2) AND t5.b IN (SELECT b FROM t6) AND t5.c = t1.c", "SELECT * FROM t1 LEFT JOIN t3 ON t3.k IN (1, t1.a)",
+		"SELECT * FROM t1 LEFT JOIN t3 ON t3.k = t1.a OR t3.a = t1.b", "SELECT t2.b FROM t1 LEFT JOIN t2 ON t2.b = t1.a OR t2.b = t1.b", "SELECT * FROM t1 LEFT JOIN t3 ON t3.k = t1.a OR t3.a = t1.b WHERE t3.b IS NULL", "SELECT * FROM t1 LEFT JOIN t3 ON (t3.k = t1.a OR t3.a = t1.b) AND t3.b = 1", "SELECT * FROM t3 CROSS JOIN t4 LEFT JOIN t6 ON t6.k = 1 WHERE t4.k = t3.a OR t4.a = t6.a",
+		"SELECT * FROM t1 LEFT JOIN t3 ON t3.k = t1.a WHERE t1.a = 1 OR t3.k = 2", "SELECT * FROM t3 LEFT JOIN t4 ON t4.k = t3.a WHERE (t3.k = 1 OR t3.a = 2) AND (t4.k = 1 OR t4.a IS NULL)", "SELECT t2.b FROM t3 LEFT JOIN t2 WHERE t3.k = 1 ORDER BY t2.b NULLS LAST", "SELECT t2.b FROM t3 LEFT JOIN t2 ON t2.b > 1 WHERE t3.k = 1 ORDER BY t2.b DESC NULLS FIRST",
+		// Joins that change nothing are left out.
+		"SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a", "SELECT t1.a FROM t1 LEFT JOIN t4 ON t4.a = t1.a", "SELECT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a", "SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a", "SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a WHERE t2.a IS NULL", "SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a ORDER BY t3.b", "SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a ORDER BY t1.b",
+		"SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a LEFT JOIN t4 ON t4.k = t3.a", "SELECT t1.a, t4.b FROM t1 LEFT JOIN t3 ON t3.k = t1.a LEFT JOIN t4 ON t4.k = t1.b", "SELECT t1.a, t4.b FROM t1 LEFT JOIN t3 ON t3.k = t1.a LEFT JOIN t4 ON t4.k = t3.b", "SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a, t2 WHERE t2.b = t1.a", "SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a AND 0", "SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a WHERE 0",
+		"SELECT count(*) FROM t1 LEFT JOIN t3 ON t3.k = t1.a", "SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a GROUP BY t1.a", "SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a WHERE EXISTS (SELECT t3.a) OR 1",
+		// Aggregates, orders, and elsewhere than at the top.
+		"SELECT t1.a, count(t2.b) FROM t1 LEFT JOIN t2 ON t2.b = t1.a GROUP BY t1.a", "SELECT max(t2.b), min(t2.a), t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a", "SELECT max(t2.b) FROM t3 LEFT JOIN t2 ON t2.b = t3.k", "SELECT t2.b, count(*) FROM t3 LEFT JOIN t2 ON t2.b = t3.a GROUP BY t2.b", "SELECT * FROM t3 LEFT JOIN t4 ON t4.k = t3.a ORDER BY t3.k, t4.b", "SELECT * FROM t3 LEFT JOIN t4 ON t4.k = t3.a ORDER BY t3.k DESC, t4.k",
+		"SELECT * FROM t3 LEFT JOIN t4 ON t4.k = t3.k ORDER BY t4.k, t3.b", "SELECT * FROM t3 LEFT JOIN t2 ON t2.b = t3.k ORDER BY t3.k, t2.b LIMIT 4", "SELECT DISTINCT t2.b, t3.k FROM t3 LEFT JOIN t2 ON t2.b = t3.a ORDER BY t3.k", "SELECT (SELECT t2.a FROM t1 LEFT JOIN t2 ON t2.b = t6.a) FROM t6", "SELECT * FROM t6 WHERE a IN (SELECT t2.b FROM t1 LEFT JOIN t2 ON t2.b = t1.b)",
+		"SELECT t6.a, (SELECT count(*) FROM t3 WHERE t3.k = t2.a), t2.b IS NULL FROM t6 LEFT JOIN t2 ON t2.b = t6.a", "SELECT t2.b FROM t1 LEFT JOIN t2 ON t2.b = t1.b UNION SELECT a FROM t3 ORDER BY 1", "INSERT INTO e SELECT t1.a, t3.b FROM t1 LEFT JOIN t3 ON t1.a = t3.k", "DELETE FROM t7 WHERE a IN (SELECT t2.a FROM t1 LEFT JOIN t2 ON t1.a = t2.b)", "INSERT INTO e SELECT n.a, 1 FROM t1 LEFT JOIN n USING (a)",
+		"SELECT t1.a AS q FROM t1 LEFT JOIN t2 ON q = 1 JOIN t3", "SELECT * FROM t1 LEFT JOIN t2 ON (t2.b = t1.a) = 1", "SELECT * FROM t1 LEFT JOIN t2 ON true JOIN t3 ON false",
+	})
+	// The ORDER BY of 64 terms and more keeps all loops.
+	for _, n := range []int{63, 64} {
+		comparePlans(t, setup, []string{"SELECT t1.a FROM t1 LEFT JOIN t3 ON t3.k = t1.a ORDER BY t1.b" + strings.Repeat(", t1.b", n-1)})
+	}
+}
+
 var (
-	joinFrom  = flag.Int("joinfrom", 0, "first seed of TestInnerJoinsRandom")
-	joinSeeds = flag.Int("joinseeds", 8, "number of seeds of TestInnerJoinsRandom")
+	joinFrom  = flag.Int("joinfrom", 0, "first seed of TestInnerJoinsRandom and TestLeftJoinsRandom")
+	joinSeeds = flag.Int("joinseeds", 8, "number of seeds of TestInnerJoinsRandom and TestLeftJoinsRandom")
 )
 
 // TestInnerJoinsRandom compares random inner joins of two to eight tables.
-func TestInnerJoinsRandom(t *testing.T) {
+func TestInnerJoinsRandom(t *testing.T) { randomJoins(t, false) }
+
+// TestLeftJoinsRandom does so with LEFT JOINs among them.
+func TestLeftJoinsRandom(t *testing.T) { randomJoins(t, true) }
+
+func randomJoins(t *testing.T, left bool) {
 	t.Parallel()
 	requirePinned(t)
 	for seed := *joinFrom; seed < *joinFrom+*joinSeeds; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
-			g := joinGen{rand.New(rand.NewSource(int64(seed)))}
+			g := joinGen{rand.New(rand.NewSource(int64(seed))), left}
 			var stmts []string
 			for range 80 {
 				stmts = append(stmts, g.query())
@@ -286,8 +343,11 @@ func TestInnerJoinsRandom(t *testing.T) {
 	}
 }
 
-// joinGen makes random joins of the tables of starSetup.
-type joinGen struct{ *rand.Rand }
+// joinGen makes random joins of the tables of starSetup, LEFT JOINs too if left.
+type joinGen struct {
+	*rand.Rand
+	left bool
+}
 
 func (g joinGen) pick(s ...string) string { return s[g.Intn(len(s))] }
 
@@ -330,11 +390,19 @@ func (g joinGen) query() string {
 	}
 	for i := range n {
 		tab, name := g.pick("t1", "t2", "t3", "t4", "t5", "t6", "t7"), fmt.Sprintf("x%d", i)
-		if i > 0 {
+		left := i > 0 && g.left && g.Intn(5) < 3
+		if left {
+			from += " LEFT JOIN "
+		} else if i > 0 {
 			from += g.pick(", ", " JOIN ", " JOIN ", " INNER JOIN ", ", ", " JOIN ", " CROSS JOIN ")
 		}
 		from += tab + " " + name
-		if i > 0 && g.Intn(3) == 0 {
+		if left {
+			from += " ON " + cond(name, g.pick(tabs...))
+			for g.Intn(3) == 0 {
+				from += " AND " + cond(g.pick(name, g.pick(tabs...)), g.pick("", g.pick(tabs...)))
+			}
+		} else if i > 0 && g.Intn(3) == 0 {
 			from += " ON " + cond(name, g.pick(tabs...))
 		}
 		tabs = append(tabs, name)

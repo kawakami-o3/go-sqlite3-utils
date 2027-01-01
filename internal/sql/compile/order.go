@@ -307,7 +307,7 @@ func (c *compiler) termIsEquivalence(e *parse.Expr) bool {
 	if e.Op != parse.OpEq && e.Op != parse.OpIs {
 		return false
 	}
-	if hasCollate(e) {
+	if hasCollate(e) || e.Has(parse.FlagOuterON) {
 		return false
 	}
 	aff1, aff2 := affinity(e.Left), affinity(e.Right)
