@@ -444,9 +444,13 @@ func (c *compiler) orLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK bo
 	}
 	iRetInit := c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: regReturn})
 	tabs, untested := w.tabs, false
-	if len(wi.levels) > 1 {
-		tabs = nil // pOrTab
-		for _, x := range wi.levels[slices.Index(wi.levels, l):] {
+	if len(wi.levels) > 1 || l.src.exists {
+		// pOrTab. The loop of an EXISTS ends at the first row of any branch that
+		// passes all tests, that of a branch does not.
+		own := *l.src
+		own.exists = false
+		tabs = []*source{&own}
+		for _, x := range wi.levels[slices.Index(wi.levels, l)+1:] {
 			tabs = append(tabs, x.src)
 		}
 	}
@@ -942,10 +946,14 @@ func (c *compiler) whereEnd(wi *whereInfo) {
 	c.resolveLabel(wi.brk)
 }
 
-// endLoop is the end of the loop l: the continue label, Next (or the OR
-// loop's Return), the next value of each IN loop, the break label, the second
-// pass of a LIKE range, and the row of NULLs of a LEFT JOIN.
+// endLoop is the end of the loop l: the way out after the first row of an
+// EXISTS, the continue label, Next (or the OR loop's Return), the next value of
+// each IN loop, the break label, the second pass of a LIKE range, and the row of
+// NULLs of a LEFT JOIN.
 func (c *compiler) endLoop(l *whereLevel) {
+	if l.src.exists {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: l.stop, Comment: "EXISTS break"})
+	}
 	c.resolveLabel(l.cont)
 	if l.loopOp != 0 {
 		c.emit(vdbe.Op{Opcode: l.loopOp, P1: l.loopP1, P2: l.loopStart, P5: l.loopP5})

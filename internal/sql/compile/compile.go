@@ -539,13 +539,11 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if d.kind == destExists {
 		q.terms = nil // IgnorableOrderby
 	}
+	c.existsToJoin(q, q.where)
 	for _, src := range q.sources() {
 		if err := c.checkIndexes(q, src, q.distinct); err != nil {
 			return err
 		}
-	}
-	if q.limit == nil || q.limit.Right == nil {
-		c.refuseExistsJoin(q.where)
 	}
 	if q.where != nil && q.where.Op == parse.OpAnd {
 		c.propagateConstants(q.where)

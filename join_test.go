@@ -402,6 +402,45 @@ func TestNestedJoins(t *testing.T) {
 	}, func(s, err, want string) { t.Errorf("%.200s: %s, want %s", s, err, want) })
 }
 
+// TestExistsJoins compares the queries with EXISTS among the terms of their WHERE,
+// which makes its table one of the join.
+func TestExistsJoins(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	tables := func(n int) string {
+		s := "SELECT 1 FROM e x0"
+		for i := 1; i < n; i++ {
+			s += fmt.Sprintf(", e x%d", i)
+		}
+		return s
+	}
+	comparePlans(t, starSetup()+joinViews, []string{
+		"SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2)", "SELECT 1 WHERE EXISTS (SELECT 1 FROM t1)", "SELECT 1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = 1 OR b = 2)", "SELECT 1 WHERE EXISTS (SELECT 1 FROM t3 WHERE k > 1 OR a = 2)", "SELECT 1 WHERE EXISTS (SELECT 1 FROM t3 WHERE (k > 1 OR a = 2) AND c = 4)", "SELECT 1 WHERE EXISTS (SELECT 1 FROM t3 WHERE k = 2) AND EXISTS (SELECT 1 FROM t1)", "SELECT DISTINCT 1 WHERE EXISTS (SELECT 1 FROM t1)",
+		"SELECT * FROM t1, t3 WHERE t1.a = t3.a AND EXISTS (SELECT * FROM t2 WHERE t2.b = t3.k AND t2.a = t1.b)", "SELECT * FROM t1 WHERE a AND (EXISTS (SELECT 1 FROM t6 WHERE k = t1.a) AND b)", "SELECT * FROM t1 x WHERE EXISTS (SELECT 1 FROM t1 y WHERE y.a = x.b) AND EXISTS (SELECT 1 FROM t7 WHERE t7.b = x.a AND t7.c = x.b)", "SELECT * FROM t1 LEFT JOIN t3 ON t1.a = t3.k WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t3.b)", "SELECT t1.b FROM t1 LEFT JOIN t3 ON t1.a = t3.k WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b)", "SELECT * FROM t1 CROSS JOIN t7 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b)",
+		// Where to look: each kind of loop ends at its first row.
+		"SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b IN (1, 2, t1.a))", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b > t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t5 WHERE c LIKE 'b%')", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t3 WHERE k > t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t3 WHERE k IN (t1.a, t1.b))", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t3 WHERE a = t1.a AND b IN (SELECT b FROM t2))", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t5 WHERE b = t1.b)",
+		"SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a OR b = t1.b)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t3 WHERE (k = t1.a OR a = t1.b) AND c = 2)", "SELECT * FROM t1, t6 WHERE EXISTS (SELECT 1 FROM t3 WHERE k = t1.a OR a = t6.a)", "SELECT * FROM t1 WHERE (a = 1 OR b = 2) AND EXISTS (SELECT 1 FROM t3 WHERE k = t1.a OR a = t1.b)",
+		// Of what the EXISTS selects, only the columns around it count as read.
+		"SELECT b FROM t2 WHERE EXISTS (SELECT t2.c FROM t1 WHERE t1.a = t2.b)", "SELECT b FROM t2 WHERE EXISTS (SELECT t3.c FROM t3 WHERE t3.a = t2.b)", "SELECT a FROM t1 WHERE EXISTS (SELECT DISTINCT c FROM t2 WHERE b = t1.a ORDER BY c)",
+		// The others stay subqueries, or wait for the one around them.
+		"SELECT * FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE b = t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a) OR b = 1", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2, t3 WHERE t2.b = t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM (t2, t3) WHERE t2.b = t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM v1 WHERE b = t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a LIMIT 1)", "SELECT * FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE b = t1.a)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a GROUP BY a)",
+		"SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 UNION ALL SELECT 1 FROM t3)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1)", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2) LIMIT 2", "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2) LIMIT 2 OFFSET 1", "SELECT * FROM t1 JOIN t3 ON EXISTS (SELECT 1 FROM t2 WHERE b = t1.a)", "SELECT a, count(*) FROM t1 GROUP BY a HAVING EXISTS (SELECT 1 FROM t2 WHERE b = a)",
+		"SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a AND EXISTS (SELECT 1 FROM t3 WHERE k = t2.a AND b = t1.b))", tables(63) + " WHERE EXISTS (SELECT 1 FROM t1)", tables(64) + " WHERE EXISTS (SELECT 1 FROM t1)", tables(62) + " WHERE EXISTS (SELECT 1 FROM t1) AND EXISTS (SELECT 1 FROM t2) AND EXISTS (SELECT 1 FROM t3)",
+		// With an order, groups and aggregates.
+		"SELECT a FROM t3 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t3.a) ORDER BY a", "SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.a) ORDER BY b DESC LIMIT 2", "SELECT DISTINCT b FROM t2 WHERE EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.b)", "SELECT count(*) FROM t1 WHERE EXISTS (SELECT 1 FROM t2)", "SELECT count(*) WHERE EXISTS (SELECT 1 FROM t2)", "SELECT min(a) FROM t3 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t3.k)", "SELECT a, count(*) FROM t3 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t3.k) GROUP BY a",
+		// With views and subqueries, and elsewhere than at the top.
+		"SELECT * FROM v4 WHERE EXISTS (SELECT 1 FROM t3 WHERE k = v4.a)", "SELECT * FROM v2 WHERE EXISTS (SELECT 1 FROM t3 WHERE k = v2.a)", "SELECT * FROM (SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a)) JOIN t3", "SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2) UNION SELECT b FROM t2 WHERE EXISTS (SELECT 1 FROM t1 WHERE a = t2.b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a)) FROM t1",
+		"DELETE FROM t7 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t7.a AND EXISTS (SELECT 1 FROM t3))", "INSERT INTO e SELECT a, b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a)", "UPDATE t7 SET c = 1 WHERE a IN (SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = t1.a))",
+	})
+	// As in sqlite3, a row comes twice if a string and a BLOB are like the pattern.
+	comparePlans(t, "CREATE TABLE o(a); INSERT INTO o VALUES(1); CREATE TABLE i(c TEXT COLLATE NOCASE); CREATE INDEX ic ON i(c); INSERT INTO i VALUES('bx'), (x'6279');", []string{
+		"SELECT a FROM o WHERE EXISTS (SELECT 1 FROM i WHERE c LIKE 'b%')",
+	})
+	compareWrites(t, starSetup(), []string{
+		"SELECT 1 FROM t1 WHERE EXISTS (SELECT zz FROM t2)", "SELECT 1 FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = zz)", "SELECT 1 FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = sum(t1.a))", "SELECT 1 FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE b = 1 COLLATE yy) AND a = 1 COLLATE zz", tables(65) + " WHERE EXISTS (SELECT 1 FROM t2)",
+	}, func(s, err, want string) { t.Errorf("%.200s: %s, want %s", s, err, want) })
+}
+
 // TestInnerJoinsRandom compares random inner joins of two to eight tables.
 func TestInnerJoinsRandom(t *testing.T) { randomJoins(t, joinGen{}) }
 
@@ -415,6 +454,9 @@ func TestJoinSubqueriesRandom(t *testing.T) { randomJoins(t, joinGen{left: true,
 func TestNestedJoinsRandom(t *testing.T) {
 	randomJoins(t, joinGen{left: true, sub: true, nest: true})
 }
+
+// TestExistsJoinsRandom compares random joins with EXISTS among the terms.
+func TestExistsJoinsRandom(t *testing.T) { randomJoins(t, joinGen{left: true, exists: true}) }
 
 func randomJoins(t *testing.T, g joinGen) {
 	t.Parallel()
@@ -445,10 +487,11 @@ CREATE VIEW v7 AS SELECT a, b, c FROM t7 ORDER BY b DESC LIMIT 4;
 `
 
 // joinGen makes random joins of the tables of starSetup, LEFT JOINs too if left,
-// views and subqueries too if sub, and joins in parentheses too if nest.
+// views and subqueries too if sub, joins in parentheses too if nest, and with an
+// EXISTS or more in the WHERE if exists.
 type joinGen struct {
 	*rand.Rand
-	left, sub, nest bool
+	left, sub, nest, exists bool
 }
 
 // source is a view or subquery with columns a, b and c.
@@ -494,6 +537,9 @@ func (g joinGen) query() string {
 	rowid := "rowid"
 	if g.sub || g.nest {
 		n, rowid = min(n, 4), "a"
+	}
+	if g.exists {
+		n = 1 + g.Intn(3)
 	}
 	col := func(t string) string { return t + "." + g.pick("a", "b", "c", "a", "b", "c", rowid) }
 	value := func() string { return g.pick("1", "2", "3", "'a'", "'b'", "2.0", "'1'", "NULL") }
@@ -593,6 +639,25 @@ func (g joinGen) query() string {
 		}
 		where = append(where, "("+or+")")
 	}
+	var exists func(around []string) string
+	exists = func(around []string) string {
+		name := fmt.Sprintf("e%d", len(around))
+		terms := []string{cond(name, g.pick(around...))}
+		for range g.Intn(3) {
+			terms = append(terms, cond(name, g.pick("", g.pick(around...))))
+		}
+		if g.Intn(4) == 0 {
+			terms = append(terms, "("+cond(name, g.pick(around...))+" OR "+cond(name, g.pick("", g.pick(around...)))+")")
+		}
+		if g.Intn(5) == 0 {
+			terms = append(terms, exists(append(around[:len(around):len(around)], name)))
+		}
+		return g.pick("", "", "", "", "", "NOT ") + "EXISTS (SELECT " + g.pick("1", "*", col(name), col(g.pick(around...))) + " FROM " +
+			g.pick("t1", "t2", "t3", "t4", "t5", "t6", "t7") + " " + name + " WHERE " + strings.Join(terms, " AND ") + ")"
+	}
+	for i := 0; g.exists && (i == 0 || g.Intn(3) == 0); i++ {
+		where = append(where, exists(tabs))
+	}
 	list := func() string {
 		s := col(g.pick(tabs...))
 		for range g.Intn(3) {
@@ -601,7 +666,7 @@ func (g joinGen) query() string {
 		return s
 	}
 	plain := func() string { return strings.ReplaceAll(list(), " DESC", "") }
-	cols, end := g.pick("*", col(g.pick(tabs...)), plain(), "x1.*"), ""
+	cols, end := g.pick("*", col(g.pick(tabs...)), plain(), tabs[min(1, len(tabs)-1)]+".*"), ""
 	switch g.Intn(8) {
 	case 0, 1:
 		end = " ORDER BY " + list()
