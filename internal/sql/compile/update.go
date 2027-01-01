@@ -156,7 +156,8 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: regRowSet, P3: regOldRowid})
 	addrOpen := c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: iEph, P3: regRowSet})
 
-	w := &whereClause{c: c, top: true}
+	c.nColUsed = colUsed(&query{where: where}, cur)
+	w := c.newWhere()
 	if where != nil {
 		w.split(where)
 		if err := w.analyzeAll(); err != nil {
@@ -173,11 +174,11 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if chngRowid || where != nil && where.Has(parse.FlagSubquery) {
 		desire = onePassSingle
 	}
-	l := c.whereBegin(w, c.plan(w, planReq{desire: desire}), whereFlags{desire: desire}, colUsed(&query{where: where}), nCol)
-	if l == nil {
+	wi := c.whereBegin(w, c.plan(w, planReq{desire: desire}), whereFlags{desire: desire}, nCol)
+	if wi == nil {
 		return nil, c.err
 	}
-	onePass := l.onePass
+	l, onePass := wi.inner(), wi.onePass
 	if onePass != onePassSingle {
 		c.multiWrite = true // sqlite3MultiWrite (update.c 769)
 	}
@@ -196,7 +197,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		c.ops[addrOpen].Opcode = vdbe.OpNoop
 	}
 	if onePass != onePassMulti {
-		c.whereEnd(l)
+		c.whereEnd(wi)
 	}
 
 	// sqlite3OpenTableAndIndices (the one-pass loop has the table open),
@@ -225,7 +226,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	}
 	// The new row: NULL for the INTEGER PRIMARY KEY, the SET expression,
 	// or the column as it is.
-	finishSeek := l.deferred
+	finishSeek := wi.deferred
 	for i := 0; i < nCol; i++ {
 		k := regNew + i
 		switch {
@@ -287,7 +288,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	case onePassSingle:
 	case onePassMulti:
 		c.resolveLabel(labelContinue)
-		c.whereEnd(l)
+		c.whereEnd(wi)
 	default:
 		c.resolveLabel(labelContinue)
 		c.emit(vdbe.Op{Opcode: vdbe.OpNext, P1: iEph, P2: addrTop})

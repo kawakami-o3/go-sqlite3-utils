@@ -404,3 +404,28 @@ func TestIndexPlans(t *testing.T) {
 		})
 	}
 }
+
+// TestTermTablesPlans has terms whose right side reads the table itself or one
+// of the query around it, which an index can use or not.
+func TestTermTablesPlans(t *testing.T) {
+	requirePinned(t)
+	setup := `CREATE TABLE ti(k INTEGER PRIMARY KEY, a INT, b INT, c TEXT COLLATE nocase, d REAL);
+CREATE INDEX i1 ON ti(a, b, c);
+CREATE INDEX i2 ON ti(b DESC, a DESC);
+CREATE INDEX i3 ON ti(c, d);
+CREATE TABLE t(a INT, b INT, c TEXT, d REAL, k INT);
+INSERT INTO ti VALUES(1,1,1,'b',1.0),(2,1,2,'B',2.5),(3,2,2,'1',NULL),(4,NULL,5,'ab',5.0),(5,5,5,NULL,0.0);
+INSERT INTO t SELECT a, b, c, d, k FROM ti;`
+	comparePlans(t, setup, []string{
+		"SELECT b, c FROM ti WHERE a IN (b, 1) AND c > '1'",
+		"SELECT b FROM ti WHERE a = 1 AND a = b",
+		"SELECT b FROM ti WHERE a = b AND b = 2 ORDER BY a",
+		"SELECT k FROM ti WHERE a = b OR c = 'b'",
+		"SELECT max(rowid) FROM ti WHERE c = a AND k IN (2, 5)",
+		"SELECT (SELECT min(a) FROM ti AS i WHERE i.a = ti.b OR ti.d = i.a) FROM ti",
+		"SELECT (SELECT k FROM ti AS i WHERE i.b = ti.c AND i.a = i.b) FROM ti",
+		"SELECT (SELECT count(*) FROM (SELECT b AS p, d AS q FROM t WHERE b = ti.b LIMIT 9) AS s WHERE s.p = 2) FROM ti",
+		"UPDATE ti SET c = a WHERE k >= a AND d IN (b, 1)",
+		"DELETE FROM ti WHERE (c >= 'z' OR d = 0) AND (c = 1 OR a BETWEEN 1 AND 5)",
+	})
+}

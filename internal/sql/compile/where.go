@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
@@ -10,7 +9,7 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
-// WHERE handling for one table follows sqlite3's where.c / whereexpr.c /
+// WHERE handling follows sqlite3's where.c / whereexpr.c /
 // wherecode.c: the clause is split into AND terms, each term is analyzed
 // (operands commuted so that a column is on the left, virtual terms added
 // for BETWEEN), and plan.go chooses the loop from the rowid terms.
@@ -24,15 +23,16 @@ type term struct {
 	coded   bool // TERM_CODED
 	slice   bool // TERM_SLICE: from an =, IS or IN of row values
 	field   int  // iField: of an IN of row values, the element (from 1) t is for, or 0
-	usesTab bool // prereqAll != 0
+	// prereqRight and prereqAll are the tables that the right side and all of
+	// e read, as bits of whereClause.mask.
+	prereqRight, prereqAll uint64
 	// varSelect is TERM_VARSELECT: e has a correlated subquery.
 	varSelect bool
 	// equiv is WO_EQUIV: an = or IS between two columns that
 	// termIsEquivalence accepts, on the term and on its commuted copy.
 	equiv bool
 
-	// What exprAnalyze records for exprAnalyzeOrTerm, with the table being
-	// the only cursor:
+	// What exprAnalyze records for exprAnalyzeOrTerm:
 	leftCol bool // leftCursor is set: the left side is a column, of any table
 	allowed bool // allowedOp(op) held when the term was analyzed
 	single  bool // eOperator is one of WO_SINGLE
@@ -46,10 +46,10 @@ type term struct {
 	// true for a string.
 	likeCond bool
 
-	// orWc is the OR clause of an OR term (u.pOrInfo->wc), and indexable
-	// whether every alternative offers a table constraint (WO_OR).
+	// orWc is the OR clause of an OR term (u.pOrInfo->wc), and indexable the
+	// tables that every alternative offers a constraint on (WO_OR).
 	orWc      *whereClause
-	indexable bool
+	indexable uint64
 	// andWc is the AND clause of an alternative of an OR clause that is
 	// not a single comparison (WO_AND, u.pAndInfo->wc).
 	andWc *whereClause
@@ -58,13 +58,62 @@ type term struct {
 // whereClause is a WhereClause: the top-level AND clause (top), an OR
 // alternative split on AND, or an OR term split on OR (or).
 type whereClause struct {
-	c     *compiler
+	c *compiler
+	// tabs are the tables to loop over (WhereInfo.pTabList).
+	tabs  []*source
 	terms []term
 	top   bool
 	or    bool
 	// outer is pOuter: the clause the OR term of this AND clause is in,
 	// whose terms whereScanNext also visits.
 	outer *whereClause
+}
+
+// newWhere is an empty WHERE clause over the tables of the FROM clause.
+func (c *compiler) newWhere() *whereClause {
+	w := &whereClause{c: c, top: true, tabs: c.sources()}
+	if len(w.tabs) > 0 {
+		// c.scope is that of another SELECT while a subquery is coded.
+		first := *w.tabs[0]
+		w.tabs[0] = &first
+	}
+	return w
+}
+
+// mask is sqlite3WhereGetMask: the bit of the table of cursor cur, 0 if it is
+// not one of w.tabs.
+func (w *whereClause) mask(cur int) uint64 {
+	for i, src := range w.tabs {
+		if src.cur == cur {
+			return 1 << i
+		}
+	}
+	return 0
+}
+
+// usage is sqlite3WhereExprUsage: the tables that e reads (a fixed column
+// reads only its constant).
+func (w *whereClause) usage(e *parse.Expr) uint64 {
+	var m uint64
+	eachNode(e, true, w.addUsage(&m))
+	return m
+}
+
+func (w *whereClause) addUsage(m *uint64) func(e *parse.Expr) bool {
+	return func(e *parse.Expr) bool {
+		if e.Op == parse.OpColumn && e.Fixed == nil {
+			*m |= w.mask(e.Cursor)
+		}
+		return true
+	}
+}
+
+// leftMask is the mask of leftCursor: the table of the column on the left of t.
+func (w *whereClause) leftMask(t *term) uint64 {
+	if !t.leftCol {
+		return 0
+	}
+	return w.mask(t.col().Cursor)
 }
 
 // woAll reports eOperator & WO_ALL != 0 for term i: a comparison with a
@@ -271,13 +320,17 @@ func allowedOp(op parse.Op) bool {
 	return false
 }
 
-// rhsUsesTable is usesTable for the list or the SELECT of the IN e
+// inUsage is usage for the list or the SELECT of the IN e
 // (sqlite3WhereExprListUsage, exprSelectUsage).
-func (c *compiler) rhsUsesTable(e *parse.Expr) bool {
+func (w *whereClause) inUsage(e *parse.Expr) uint64 {
+	var m uint64
 	if q, ok := e.Query.(*query); ok {
-		return c.tab != nil && !q.eachNode(notColumnOf(c.cur))
+		q.eachNode(w.addUsage(&m))
 	}
-	return slices.ContainsFunc(e.List, c.usesTable)
+	for _, x := range e.List {
+		m |= w.usage(x)
+	}
+	return m
 }
 
 // analyze is exprAnalyze for term i.
@@ -285,21 +338,21 @@ func (w *whereClause) analyze(i int) error {
 restart:
 	t := &w.terms[i]
 	e := t.e
-	t.usesTab = w.c.usesTable(e)
+	t.prereqAll, t.prereqRight = w.usage(e), w.usage(e.Right)
 	t.varSelect = !eachNode(e, true, func(x *parse.Expr) bool {
 		q, ok := x.Query.(*query)
 		// sqlite3 looks into an IN that is the term, not at it.
 		return !ok || !q.correlated || x == e && e.Op == parse.OpIn
 	})
 	t.leftCol, t.allowed, t.single, t.eq = false, allowedOp(e.Op), false, false
-	t.equiv, t.orWc, t.indexable = false, nil, false
+	t.equiv, t.orWc, t.indexable = false, nil, 0
 	switch e.Op {
 	case parse.OpEq, parse.OpLt, parse.OpLe, parse.OpGt, parse.OpGe, parse.OpIs, parse.OpIsNull:
 		left, right := skipCollate(e.Left), skipCollate(e.Right)
-		prereqLeft := w.c.usesTable(e.Left)
-		// Both sides reading the table leaves only WO_EQUIV in opMask, which
+		prereqLeft := w.usage(e.Left)
+		// Both sides reading a table leaves only WO_EQUIV in opMask, which
 		// is not one of WO_SINGLE.
-		opAll := !(prereqLeft && w.c.usesTable(e.Right))
+		opAll := prereqLeft&t.prereqRight == 0
 		leftCol := comparedColumn(left, e.Op) != nil
 		if leftCol {
 			t.leftCol, t.single, t.eq = true, opAll, opAll && e.Op == parse.OpEq
@@ -316,7 +369,7 @@ restart:
 			}
 			w.commute(dup)
 			nt := &w.terms[n]
-			nt.usesTab = w.c.usesTable(dup)
+			nt.prereqRight, nt.prereqAll = prereqLeft, w.usage(dup)
 			nt.leftCol, nt.allowed, nt.single, nt.eq = true, true, opAll, opAll && dup.Op == parse.OpEq
 			nt.equiv = equiv
 		} else if e.Op == parse.OpIsNull && !canBeNull(left) {
@@ -324,7 +377,7 @@ restart:
 			// an OR loop, still reads the table by its left side.
 			*e = parse.Expr{Op: parse.OpTrueFalse, Text: "false", Left: e.Left, Flags: parse.FlagIsFalse, Pos: e.Pos, End: e.End}
 			// eOperator 0: no longer a constraint on the column.
-			t.usesTab, t.single, t.allowed, t.leftCol = false, false, false, false
+			t.prereqAll, t.single, t.allowed, t.leftCol = 0, false, false, false
 		}
 		if n := vectorSize(e.Left); n > 1 && n == vectorSize(e.Right) && (e.Op == parse.OpEq || e.Op == parse.OpIs) && !w.or &&
 			(e.Left.Op != parse.OpSelect || e.Right.Op != parse.OpSelect) {
@@ -342,10 +395,11 @@ restart:
 		if !w.c.checkIN(e) {
 			return nil // the other terms are still analyzed
 		}
+		t.prereqRight = w.inUsage(e)
 		// exprAnalyze: a column on the left makes a WO_IN term, unless the
 		// list reads the table too (opMask WO_EQUIV).
 		if skipCollate(t.left()).Op == parse.OpColumn {
-			t.leftCol, t.single = true, !(w.c.usesTable(e.Left) && w.c.rhsUsesTable(e))
+			t.leftCol, t.single = true, w.usage(e.Left)&t.prereqRight == 0
 		}
 		// A term for each element, all of the same expression. This one is
 		// not tested if an index does it for all of them.
@@ -364,7 +418,7 @@ restart:
 			// x > NULL, for a search of an index on x.
 			nt := &w.terms[w.add(&parse.Expr{Op: parse.OpGt, Left: l.Copy(), Right: &parse.Expr{Op: parse.OpNull}}, i)]
 			nt.vnull, nt.leftCol, nt.allowed, nt.single = true, true, true, true
-			nt.usesTab = w.c.usesTable(l)
+			nt.prereqAll = w.usage(l)
 		}
 	case parse.OpFunction:
 		if !w.or {
@@ -416,12 +470,12 @@ func (w *whereClause) analyzeAll() error {
 // alternative that offers no table constraint; the alternatives after it
 // are left as written.
 func (w *whereClause) orTerm(i int) error {
-	orWc := &whereClause{c: w.c, or: true, outer: w}
+	orWc := &whereClause{c: w.c, tabs: w.tabs, or: true, outer: w}
 	orWc.split(w.terms[i].e)
 	if err := orWc.analyzeAll(); err != nil {
 		return err
 	}
-	indexable, chngToIN := true, true
+	indexable, chngToIN := ^uint64(0), ^uint64(0)
 	n := len(orWc.terms)
 	// The terms of each alternative for whereNthSubterm: the alternative
 	// itself, or the terms of its AND clause (WO_AND).
@@ -429,12 +483,12 @@ func (w *whereClause) orTerm(i int) error {
 	for k := 0; k < n; k++ {
 		subterms[k] = []term{orWc.terms[k]}
 	}
-	for k := 0; k < n && indexable; k++ {
+	for k := 0; k < n && indexable != 0; k++ {
 		ot := orWc.terms[k]
 		switch {
 		case !ot.single:
-			chngToIN = false
-			andWc := &whereClause{c: w.c, outer: w}
+			chngToIN = 0
+			andWc := &whereClause{c: w.c, tabs: w.tabs, outer: w}
 			andWc.split(ot.e)
 			if err := andWc.analyzeAll(); err != nil {
 				return err
@@ -448,21 +502,30 @@ func (w *whereClause) orTerm(i int) error {
 				continue
 			}
 			subterms[k] = andWc.terms
-			b := false
-			for _, at := range andWc.terms {
-				b = b || at.allowed && at.ownCol(w.c.cur)
+			b := uint64(0)
+			for i := range andWc.terms {
+				if at := &andWc.terms[i]; at.allowed {
+					b |= w.leftMask(at)
+				}
 			}
-			indexable = b
+			indexable &= b
 		case ot.copied:
 		default:
 			// The commuted copy of a comparison counts for both sides.
-			indexable = ot.ownCol(w.c.cur) || ot.virtual && orWc.terms[ot.parent].ownCol(w.c.cur)
-			chngToIN = chngToIN && ot.eq && indexable
+			b := w.leftMask(&ot)
+			if ot.virtual {
+				b |= w.leftMask(&orWc.terms[ot.parent])
+			}
+			indexable &= b
+			if !ot.eq {
+				b = 0
+			}
+			chngToIN &= b
 		}
 	}
 	// Case 2 for a two-way OR: whereCombineDisjuncts on each pair of
 	// subterms.
-	if indexable && n == 2 {
+	if indexable != 0 && n == 2 {
 		for _, one := range subterms[0] {
 			for _, two := range subterms[1] {
 				if err := w.combineDisjuncts(one, two); err != nil {
@@ -472,8 +535,8 @@ func (w *whereClause) orTerm(i int) error {
 		}
 	}
 	w.terms[i].orWc, w.terms[i].indexable = orWc, indexable
-	if chngToIN {
-		if in := w.orToIN(orWc); in != nil {
+	if chngToIN != 0 {
+		if in := w.orToIN(orWc, chngToIN); in != nil {
 			if err := w.analyze(w.add(in, i)); err != nil {
 				return err
 			}
@@ -535,15 +598,15 @@ func (w *whereClause) combineDisjuncts(one, two term) error {
 // of every alternative, the affinities agreeing, and the same collating
 // sequence for every comparison. The list holds copies of the right sides
 // in order; the left side is a copy of the first, under a COLLATE when its
-// own collation is not the comparison's.
-func (w *whereClause) orToIN(orWc *whereClause) *parse.Expr {
+// own collation is not the comparison's. The column is one of the tables tabs.
+func (w *whereClause) orToIN(orWc *whereClause, tabs uint64) *parse.Expr {
 	var first *parse.Expr
 	var coll collation
 	var list []*parse.Expr
 	for _, ot := range orWc.terms {
 		// A constant that is a column of an outer query on the left leaves
 		// the comparison to its commuted copy.
-		if ot.virtual && orWc.terms[ot.parent].ownCol(w.c.cur) || !ot.ownCol(w.c.cur) {
+		if ot.virtual && w.leftMask(&orWc.terms[ot.parent])&tabs != 0 || w.leftMask(&ot)&tabs == 0 {
 			continue
 		}
 		e := ot.e

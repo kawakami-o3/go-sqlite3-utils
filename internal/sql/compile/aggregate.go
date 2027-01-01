@@ -3,6 +3,7 @@ package compile
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -61,7 +62,7 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool)
 	}
 	switch {
 	case e.Op == parse.OpColumn || e.Op == opAggColumn:
-		if e.Cursor == c.cur {
+		if slices.ContainsFunc(c.sources(), func(s *source) bool { return s.cur == e.Cursor }) {
 			a.column(e)
 		}
 		return
@@ -141,7 +142,7 @@ func (c *compiler) codeAggColumn(e *parse.Expr, target int) int {
 // aggregate codes a query with aggregates or a GROUP BY into o, up to the
 // loop over the sorted result. distinctGroup is set when the GROUP BY was a
 // DISTINCT. It reports false if sqlite3 stops at an error.
-func (c *compiler) aggregate(q *query, o *selOut, nColUsed int, distinctGroup bool) bool {
+func (c *compiler) aggregate(q *query, o *selOut, distinctGroup bool) bool {
 	orderByGrp := false
 	if q.group != nil && len(q.group) == len(q.terms) {
 		// sqlite3CopySortOrder: the groups come in the directions of the
@@ -184,7 +185,7 @@ func (c *compiler) aggregate(q *query, o *selOut, nColUsed int, distinctGroup bo
 
 	if q.group != nil {
 		req.sortByGroup = orderByGrp
-		if !c.groupBy(q, o, a, req, addrEnd, nColUsed, distinctGroup) {
+		if !c.groupBy(q, o, a, req, addrEnd, distinctGroup) {
 			return false
 		}
 	} else {
@@ -199,7 +200,7 @@ func (c *compiler) aggregate(q *query, o *selOut, nColUsed int, distinctGroup bo
 			c.assignAggRegs(a)
 			c.emit(vdbe.Op{Opcode: vdbe.OpCount, P1: cur, P2: a.funcReg(0)})
 			c.emit(vdbe.Op{Opcode: vdbe.OpClose, P1: cur})
-		} else if !c.oneGroup(q, a, req, nColUsed) {
+		} else if !c.oneGroup(q, a, req) {
 			return false
 		}
 		// One row: no ORDER BY and no DISTINCT, whose indexes stay open.
@@ -243,7 +244,7 @@ func (c *compiler) countIndex() *schema.Index {
 
 // oneGroup codes the aggregates of a query without a GROUP BY
 // (tag-select-0822): one loop over the rows, then the results.
-func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) bool {
+func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq) bool {
 	// regAcc is set after the first row, whose columns are kept; min() and
 	// max() choose the row themselves.
 	regAcc := 0
@@ -268,7 +269,7 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 		return false
 	}
 	pl := c.plan(w, req)
-	l := c.whereBegin(w, pl, whereFlags{}, nColUsed, 0)
+	l := c.whereBegin(w, pl, whereFlags{}, 0)
 	if l == nil {
 		return false
 	}
@@ -280,13 +281,7 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 1, P2: regAcc})
 	}
 	if pl.ordered {
-		// sqlite3WhereMinMaxOptEarlyOut: the first row has the result, or
-		// with IN the first of each value.
-		dest := l.brk
-		if l.in != nil {
-			dest = l.nxt
-		}
-		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: dest})
+		c.emit(vdbe.Op{Opcode: vdbe.OpGoto, P2: l.earlyOut()})
 	}
 	c.whereEnd(l)
 	c.finalize(a)
@@ -296,7 +291,7 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq, nColUsed int) boo
 // groupBy codes a GROUP BY (tag-select-0810): the rows in the order of the
 // groups, from the loop itself or through a sorter, and a subroutine that
 // outputs each group when the next one starts.
-func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd, nColUsed int, distinctGroup bool) bool {
+func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd int, distinctGroup bool) bool {
 	n := len(q.group)
 	if len(a.funcs) == 1 && a.funcs[0].dist != nil && len(a.funcs[0].e.List) > 0 {
 		req.distinct = append(append(req.distinct, q.group...), orderTerm{e: a.funcs[0].e.List[0]})
@@ -329,7 +324,7 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 		req.mode = distinctByMode
 	}
 	pl := c.plan(w, req)
-	l := c.whereBegin(w, pl, whereFlags{}, nColUsed, 0)
+	l := c.whereBegin(w, pl, whereFlags{}, 0)
 	if l == nil {
 		return false
 	}
