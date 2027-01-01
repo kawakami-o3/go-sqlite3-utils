@@ -160,7 +160,7 @@ func parseConstant(row []*Expr, noIs bool) bool {
 		case OpSelect, OpExists:
 			return false
 		case OpIn:
-			if e.Query != nil {
+			if e.hasQuery() {
 				return false
 			}
 		case OpID:

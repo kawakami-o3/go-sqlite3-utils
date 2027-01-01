@@ -748,7 +748,7 @@ func (c *compiler) woOf(t *term) (int, int) {
 	if !t.leftCol || !t.single {
 		return 0, 0
 	}
-	col := comparedColumn(e.Left, e.Op).ColIdx
+	col := t.col().ColIdx
 	if e.Op == parse.OpIn {
 		if c.rhsUsesTable(e) {
 			return col, 0
@@ -835,7 +835,7 @@ func (w *whereClause) scan(col, mask int, fits func(e *parse.Expr) bool) []scanH
 		for x := w; x != nil; x = x.outer {
 			for i := range x.terms {
 				t := &x.terms[i]
-				if !t.leftCol || !isColumn(comparedColumn(t.e.Left, t.e.Op), equiv[k].cur, equiv[k].col) {
+				if !t.leftCol || !isColumn(t.col(), equiv[k].cur, equiv[k].col) {
 					continue
 				}
 				if t.equiv && len(equiv) < 11 {
@@ -844,7 +844,7 @@ func (w *whereClause) scan(col, mask int, fits func(e *parse.Expr) bool) []scanH
 					}
 				}
 				_, op := w.c.woOf(t)
-				if op&mask == 0 || fits != nil && op != woNull && !fits(t.e) {
+				if op&mask == 0 || fits != nil && op != woNull && !fits(t.comparison()) {
 					continue
 				}
 				// An = or IS whose right side is the column itself, even one
@@ -885,6 +885,17 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			continue // the upper bound of a LIKE range comes with its lower
 		}
 		lt := lterm{t, h.i}
+		// The terms of an IN with a subquery are one loop, and each is used for
+		// one column only. (That of a list may be used for the rowid twice.)
+		sameIN, redundant := false, false
+		for _, x := range base.terms {
+			if t.e.Query != nil && x.t.e == t.e {
+				sameIN, redundant = true, redundant || x.t.field == t.field
+			}
+		}
+		if redundant {
+			continue
+		}
 		l := base
 		l.terms = append(slices.Clip(base.terms), lt)
 		nIn := 0
@@ -893,6 +904,9 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			nIn = logEst(uint64(len(t.e.List)))
 			if t.e.Query != nil {
 				nIn = 46 // 25 rows
+			}
+			if sameIN {
+				nIn = 0
 			}
 			l.flags |= flagIn
 		case woEq, woIs:
@@ -1307,7 +1321,7 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 			}
 			// An IN used for a later column too orders the rows by neither.
 			for _, x := range l.terms[j+1 : l.nEq] {
-				once = once && x.t != l.terms[j].t
+				once = once && x.t.e != l.terms[j].t.e
 			}
 		}
 		col, desc := -1, false

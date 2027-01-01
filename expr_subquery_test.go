@@ -145,7 +145,6 @@ func TestExprSubqueryErrors(t *testing.T) {
 	db := sqlitecli.NewDB(t, flattenSetup)
 	for want, stmts := range map[string][]string{
 		"EXISTS as a term of WHERE":                           {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
-		"row values in IN":                                    {"SELECT (1, 2) IN (SELECT 1, 2)", "SELECT (SELECT 1, 2) IN (SELECT 1, 2)", "SELECT a FROM t WHERE (a, b) IN u"},
 		"table-valued functions":                              {"SELECT 1 IN t(1)"},
 		"VALUES in an expression":                             {"SELECT (VALUES (1))", "SELECT EXISTS (VALUES (1))", "SELECT 1 NOT IN (VALUES (1))"},
 		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},

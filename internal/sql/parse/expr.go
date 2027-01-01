@@ -183,6 +183,12 @@ func (e *Expr) Copy() *Expr {
 	return &c
 }
 
+// hasQuery reports whether e itself is a subquery or an IN with one, as
+// sqlite3 makes of a list of row values.
+func (e *Expr) hasQuery() bool {
+	return e.Query != nil || e.Op == OpIn && e.Left.Op == OpVector
+}
+
 // SelectColumn is column i of the subquery sel in the place of one of n values.
 func SelectColumn(sel *Expr, i, n int) *Expr {
 	return &Expr{Op: OpSelectColumn, Left: sel, ColIdx: i, Cursor: n, Pos: sel.Pos, End: sel.End, Height: 1}
@@ -794,6 +800,13 @@ func (p *parser) in(left *Expr, not bool, opEntries int) (*Expr, error) {
 					return nil, fmt.Errorf("IN(...) element has %d term%s - expected %d", n, s, len(left.List))
 				}
 			}
+			if len(list) == 1 {
+				row := &Select{}
+				for _, x := range list[0].List {
+					row.Columns = append(row.Columns, ResultColumn{Expr: x})
+				}
+				return p.inSelect(left, p.number(row), not), nil
+			}
 		}
 		e = p.node(&Expr{Op: OpIn, Left: left, List: list, Pos: left.Pos, End: end}, true)
 	}
@@ -896,7 +909,7 @@ func parseConst(e *Expr) bool {
 				return false
 			}
 		}
-		if e.Query != nil { // of an IN
+		if e.hasQuery() { // of an IN
 			ok = false
 		}
 		return ok

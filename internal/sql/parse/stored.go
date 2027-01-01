@@ -802,7 +802,7 @@ func (r *selfResolver) walk(x *Expr) (stop, sure bool) {
 	case OpID:
 		return r.name(x), true
 	case OpSelect, OpExists, OpIn:
-		if x.Query == nil {
+		if !x.hasQuery() {
 			break
 		}
 		r.err = fmt.Errorf("subqueries prohibited in %s", r.in)

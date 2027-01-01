@@ -75,7 +75,7 @@ func TestRowValueErrors(t *testing.T) {
 		}
 	}
 	for _, c := range []struct{ sql, want string }{
-		{"SELECT (a, b) IN ((1, 2), (3, 4)) FROM t", "row values in IN"}, {"SELECT CASE WHEN (a, b) IN ((1, 2)) THEN 1 END FROM t", "row values in IN"}, {"SELECT a FROM t WHERE (a, b) IN ((1, 2), (3, 4))", "row values in IN"}, {"DELETE FROM t WHERE a = 1 AND (a, b) IN ((1, 2))", "row values in IN"},
+		{"SELECT (a, b) IN ((1, 2), (3, 4)) FROM t", "a list of row values in IN"}, {"SELECT a FROM t WHERE (a, b) IN ((1, 2), (3, 4))", "a list of row values in IN"}, {"DELETE FROM t WHERE a = 1 AND (a, b) NOT IN ((1, 2), (3, 4))", "a list of row values in IN"},
 	} {
 		expectRefused(t, db, c.sql, c.want)
 	}
@@ -119,6 +119,58 @@ func TestRowValueSubqueries(t *testing.T) {
 	}, func(s, err, want string) { t.Errorf("%s: %s, want %s", s, err, want) })
 }
 
+// rowValueIN has tables whose indexes an IN of row values can use as they are.
+const rowValueIN = "CREATE TABLE un(x INT, y INT NOT NULL, z TEXT, UNIQUE(y, x)); INSERT INTO un VALUES(3, 1, 'y'), (1, 2, 'X'), (5, 5, 'q'), (NULL, 7, 'n'), (NULL, 4, 'X');" +
+	"CREATE TABLE ud(x INT NOT NULL, y INT NOT NULL); CREATE UNIQUE INDEX udi ON ud(x DESC, y); INSERT INTO ud VALUES(3, 1), (5, 5);" +
+	"CREATE TABLE tn(k INTEGER PRIMARY KEY, a INT, b INT, c TEXT COLLATE nocase); CREATE INDEX n1 ON tn(b DESC, a, c); CREATE INDEX n2 ON tn(c, a, a);" +
+	"INSERT INTO tn VALUES(1, 1, 2, 'x'), (2, 3, 1, 'Y'), (3, 3, NULL, '3'), (4, NULL, 2, NULL), (5, 5, 5, 'X'), (6, 2, 7, '2'), (7, 3, 1, 'z');" +
+	"CREATE TABLE tk(k INTEGER PRIMARY KEY, b INT); CREATE INDEX tkb ON tk(b, k); INSERT INTO tk VALUES(1, 1), (2, 1), (3, 1), (5, 5);"
+
+// TestRowValueIN compares IN with row values.
+func TestRowValueIN(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	rights := []string{"(SELECT x, y FROM u)", "ud", "(SELECT x, y FROM un)", "(SELECT y, x FROM ud)", "(SELECT x, y FROM un WHERE y > tn.a)", "((3, 1))", "((tn.a, 2))", "(SELECT x, max(y) FROM u GROUP BY x)", "(SELECT x, count(*) FROM u GROUP BY x)", "(SELECT DISTINCT x, y FROM u ORDER BY 2 LIMIT 2)", "(SELECT rowid, x FROM un)", "(SELECT 1, 2 WHERE 0)"}
+	tails := []string{"", " AND c = 'y'", " OR k = 1", " ORDER BY a", " ORDER BY b DESC, a", " ORDER BY k DESC", " AND (b, a) IN ud", " AND b IN (1, 2)"}
+	var stmts []string
+	for i, left := range []string{"(a, b)", "(b, a)", "(k, a)", "(a, a)", "(b, a + 0)", "(3, 1)", "(SELECT x, y FROM ud)"} {
+		for j, right := range rights {
+			if strings.HasPrefix(left, "(SELECT") && strings.HasPrefix(right, "((") {
+				continue // an error
+			}
+			in := []string{" IN ", " NOT IN "}[(i+j)%2]
+			stmts = append(stmts, "SELECT "+left+in+right+" FROM tn", "SELECT * FROM tn WHERE "+left+" IN "+right+tails[(i+j)%len(tails)], "SELECT * FROM tn WHERE "+left+in+right+tails[(i+3*j+1)%len(tails)])
+		}
+	}
+	// The elements an index has, in its order, with the order of the SELECT.
+	for i, left := range []string{"(a, b, c)", "(c, b, a)", "(c, a, b)", "(k + 0, a, c)", "(k, a, c)", "(b, c, a)"} {
+		for j, right := range []string{"(SELECT x, y, z FROM un)", "(SELECT y, x, z FROM un GROUP BY 3, 1, 2)", "(SELECT x, y, z FROM un ORDER BY 3, 2 LIMIT 2)", "(SELECT a, b, c FROM tn)", "((3, 1, 'y'))"} {
+			stmts = append(stmts, "SELECT * FROM tn WHERE "+left+" IN "+right+tails[(i+j)%len(tails)])
+		}
+	}
+	comparePlans(t, rowValueSetup+rowValueIN, append(stmts,
+		// Affinities and collations.
+		"SELECT * FROM tn WHERE (c, a) IN (SELECT z, x FROM un)", "SELECT (c, a) IN (SELECT z, x FROM un), (c COLLATE binary, a) IN (SELECT z, x FROM un) FROM tn", "SELECT ('3', '1') IN ud, ('3', '1') IN ((3, 1)), (c, a) IN (SELECT 'X', '5') FROM tn",
+		// The same IN for two columns of an index, the rowid and its alias.
+		"SELECT k FROM tk WHERE k IN (1, 2, 5) AND b = 1", "SELECT k FROM tk WHERE k IN (SELECT x FROM ud) AND b = 1", "SELECT k FROM tk WHERE k IN (1, 2, 5) AND b IS 1 AND k IS NULL", "SELECT k FROM tk WHERE (k, b) IN (SELECT x, y FROM ud)", "SELECT k FROM tk WHERE (k, rowid) IN (SELECT x, y FROM ud) AND b = 1", "SELECT k, b FROM tk WHERE k IN (1, 2) AND b IN (1, 2) ORDER BY b, k",
+		// min() and max() of a column that the IN fixes.
+		"SELECT min(a) FROM tn WHERE (a, c) IN (SELECT x, z FROM un)", "SELECT max(a) FROM tn WHERE (c, a) IN (SELECT z, x FROM un)", "SELECT min(b) FROM tn WHERE (a, b) IN u", "SELECT max(a) FROM tn WHERE (a, b) IN u", "SELECT max(b) FROM tn WHERE (b, a) IN ud", "SELECT min(c) FROM tn WHERE (a, b) IN u",
+		// NULL, for which each row is looked at.
+		"SELECT k, (a, k) IN (SELECT x, y FROM un), (a + 1, c) IN (SELECT x, z FROM un), (k, a) IN (SELECT y, x FROM un) FROM tn",
+		"SELECT (a, b) IN (SELECT NULL, 1), (a, b) IN (SELECT 1, NULL), (NULL, 9) IN u, (9, NULL) IN (SELECT x, y FROM un), (NULL, NULL) IN (SELECT 1, 1 WHERE 0) FROM tn", "SELECT k FROM tn WHERE ((a, b) IN u) IS NULL", "SELECT CASE WHEN (a, b) IN ud THEN 1 WHEN (a, b) NOT IN u THEN 2 END FROM tn",
+		"SELECT max(a), (max(a), 5) IN ud FROM tn", "SELECT a FROM tn GROUP BY a HAVING (a, count(*)) IN ((3, 3))", "SELECT count(*), max(b) FROM tn WHERE (a, b) IN u", "SELECT max(k) FROM tn WHERE (k, a) IN (SELECT x, x FROM ud)", "SELECT p FROM (SELECT DISTINCT a AS p, b AS q FROM tn) WHERE (p, q) IN u",
+		"SELECT k FROM tn WHERE ((a, b) IN u AND k < 4) OR c = 'z'", "SELECT k FROM tn WHERE (k = 1 OR b = 1) AND (a, b) IN u",
+		"DELETE FROM tn WHERE (b, a) IN (SELECT b, a FROM tn WHERE k = 2)", "UPDATE tn SET a = a + 1 WHERE (a, b) IN u", "INSERT INTO ud SELECT ((a, b) IN u) IS NULL, k FROM tn",
+	))
+
+	compareWrites(t, rowValueSetup+rowValueIN, []string{
+		"DELETE FROM tn WHERE (a, b) IN (SELECT x FROM u)", "DELETE FROM tn WHERE (a, b) IN un", "DELETE FROM tn WHERE (a, zz) IN ((yy, 1))", "DELETE FROM tn WHERE (a, zz) IN ((1, 1))", "DELETE FROM tn WHERE (a, b) IN ((1, (2, 3)))", "DELETE FROM tn WHERE (a, (b, c)) IN ((1, 2))", "DELETE FROM tn WHERE (a, b COLLATE nosuch) IN ((1, 2))", "DELETE FROM tn WHERE (SELECT 1, 2) IN (1, 2)",
+		// sqlite3 makes a list of row values a subquery.
+		"CREATE TABLE q(a, b, CHECK ((a, b) IN ((1, 2), (3, 4))))", "CREATE TABLE q(a, b, CHECK ((zz, b) IN ((1, 2))))", "CREATE INDEX q ON tn(((a, b) IN ((1, 2), (3, 4))))", "CREATE INDEX q ON tn(a) WHERE (a, b) IN ((1, 2))", "CREATE TABLE q(a DEFAULT ((1, 2) IN ((1, 2), (3, 4))))", "CREATE TABLE q(a DEFAULT ((1, 2) IN ((1, 2))))",
+		"CREATE VIEW q AS SELECT (a, b) IN ((1, 2)) AS x FROM tn", "INSERT INTO u SELECT x, 1 FROM q",
+	}, func(s, err, want string) { t.Errorf("%s: %s, want %s", s, err, want) })
+}
+
 // rowValueGen writes random expressions with row values.
 type rowValueGen struct{ *rand.Rand }
 
@@ -145,7 +197,13 @@ func (g rowValueGen) scalar(depth int) string {
 	cmp := func() string {
 		return fmt.Sprintf("%s %s %s", g.vector(n, depth), g.pick("=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT"), g.vector(n, depth))
 	}
-	switch g.Intn(8) {
+	switch g.Intn(9) {
+	case 8:
+		left, in := g.vector(2, depth), g.pick("IN", "NOT IN")
+		if !strings.HasPrefix(left, "(SELECT") && g.Intn(4) == 0 {
+			return fmt.Sprintf("(%s %s (%s))", left, in, g.vector(2, depth))
+		}
+		return fmt.Sprintf("(%s %s %s)", left, in, g.pick("u", "un2", "(SELECT x, y FROM un)", "(SELECT a, b FROM ti)", "(SELECT b, a FROM ti)", "(SELECT c, max(a) FROM t GROUP BY b)"))
 	case 0:
 		return fmt.Sprintf("(%s %sBETWEEN %s AND %s)", g.vector(n, depth), g.pick("", "NOT "), g.vector(n, depth), g.vector(n, depth))
 	case 1:
@@ -206,9 +264,11 @@ func TestRowValuesRandom(t *testing.T) {
 				}
 				stmts = append(stmts, g.pick("SELECT "+x+" FROM t", "SELECT "+x+", "+g.scalar(2)+" FROM t", "SELECT a FROM t ORDER BY "+x+", rowid", "SELECT "+x+", count(*) FROM t GROUP BY 1", "SELECT max(a), sum("+x+") FROM t", "INSERT INTO r SELECT "+x+", a FROM t", "UPDATE t SET b = "+x+" WHERE a = 2",
 					"UPDATE t SET (b, a) = ("+x+", "+g.scalar(2)+") WHERE a = 2", "UPDATE t SET (a, b) = "+g.vector(2, 2),
-					"SELECT a, b FROM ti WHERE "+x, "SELECT a, b FROM ti WHERE "+g.pick("(a, b)", "(b, a)", "(c, d)", "(rowid, b)")+g.pick(" = ", " IS ", " < ", " >= ")+g.pick("(SELECT x, y FROM u)", "(SELECT x, y FROM u WHERE x = a)", "(SELECT 3, 1)", g.vector(2, 1))+g.pick("", " AND a = 3", " OR b = 2", " ORDER BY a", " ORDER BY b DESC")))
+					"SELECT a, b FROM ti WHERE "+x, "SELECT a, b FROM ti WHERE "+g.pick("(a, b)", "(b, a)", "(c, d)", "(rowid, b)")+g.pick(" = ", " IS ", " < ", " >= ")+g.pick("(SELECT x, y FROM u)", "(SELECT x, y FROM u WHERE x = a)", "(SELECT 3, 1)", g.vector(2, 1))+g.pick("", " AND a = 3", " OR b = 2", " ORDER BY a", " ORDER BY b DESC"),
+					"SELECT a, b FROM ti WHERE "+g.pick("(a, b)", "(b, a)", "(c, a)", "(rowid, b)", "(a + 0, b)")+" IN "+g.pick("u", "un2", "(SELECT x, y FROM un)", "(SELECT c, d FROM t)", "(SELECT x, y FROM u WHERE x = a)", "("+g.vector(2, 1)+")")+g.pick("", " AND a = 3", " AND (b, a) IN un2", " OR b = 2", " ORDER BY a", " ORDER BY b DESC"),
+					"SELECT a, b FROM ti WHERE "+g.pick("(a, b, c)", "(c, b, a)", "(d, c, a)", "(c, 1, a)", "(rowid, a, b)")+" IN "+g.pick("(SELECT x, y, z FROM un)", "(SELECT a, b, c FROM t)", "(SELECT c, d, b FROM ti ORDER BY 2, 1 LIMIT 4)", "(SELECT c, b, a FROM ti)")+g.pick("", " AND a = 3", " ORDER BY a", " ORDER BY c, a DESC")))
 			}
-			comparePlans(t, rowValueSetup+rowValueIndexed, stmts)
+			comparePlans(t, rowValueSetup+rowValueIndexed+rowValueIN+"CREATE VIEW un2 AS SELECT y, x FROM un;", stmts)
 		})
 	}
 }

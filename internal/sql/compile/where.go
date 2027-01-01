@@ -22,7 +22,8 @@ type term struct {
 	parent  int  // index of the parent term, or -1
 	nChild  int  // children not yet disabled
 	coded   bool // TERM_CODED
-	slice   bool // TERM_SLICE: from an = or IS of two row values
+	slice   bool // TERM_SLICE: from an =, IS or IN of row values
+	field   int  // iField: of an IN of row values, the element (from 1) t is for, or 0
 	usesTab bool // prereqAll != 0
 	// varSelect is TERM_VARSELECT: e has a correlated subquery.
 	varSelect bool
@@ -78,7 +79,27 @@ func (w *whereClause) woAll(i int) bool {
 // ownCol reports whether the column on the left of t is one of the table of
 // cursor cur (leftCursor).
 func (t *term) ownCol(cur int) bool {
-	return t.leftCol && comparedColumn(t.e.Left, t.e.Op).Cursor == cur
+	return t.leftCol && t.col().Cursor == cur
+}
+
+// left is the left side of t, or the element of it t is for.
+func (t *term) left() *parse.Expr {
+	if t.field > 0 {
+		return t.e.Left.List[t.field-1]
+	}
+	return t.e.Left
+}
+
+// col is the column on the left of t, which has one (leftCol).
+func (t *term) col() *parse.Expr { return comparedColumn(t.left(), t.e.Op) }
+
+// comparison is the comparison of t, whose affinity and collation an index is
+// to have: for an element of an IN that with the column of the SELECT.
+func (t *term) comparison() *parse.Expr {
+	if t.field > 0 {
+		return &parse.Expr{Op: parse.OpEq, Left: t.left(), Right: t.e.Query.(*query).cols[t.field-1].Expr}
+	}
+	return t.e
 }
 
 // propagateConstants is sqlite3's propagateConstants (with constInsert,
@@ -325,8 +346,20 @@ restart:
 		}
 		// exprAnalyze: a column on the left makes a WO_IN term, unless the
 		// list reads the table too (opMask WO_EQUIV).
-		if skipCollate(e.Left).Op == parse.OpColumn {
+		if skipCollate(t.left()).Op == parse.OpColumn {
 			t.leftCol, t.single = true, !(w.c.usesTable(e.Left) && w.c.rhsUsesTable(e))
+		}
+		// A term for each element, all of the same expression. This one is
+		// not tested if an index does it for all of them.
+		q, ok := e.Query.(*query)
+		if n := vectorSize(e.Left); ok && t.field == 0 && e.Left.Op == parse.OpVector && !q.minMaxAgg && !w.or && n <= 255 {
+			for k := range n {
+				nt := &w.terms[w.add(e, i)]
+				nt.slice, nt.field = true, k+1
+				if err := w.analyze(len(w.terms) - 1); err != nil {
+					return err
+				}
+			}
 		}
 	case parse.OpNotNull:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 {
