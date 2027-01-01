@@ -169,6 +169,7 @@ type query struct {
 	distinct bool
 	limit    *parse.Expr
 	cols     []parse.ResultColumn // with * expanded
+	nested   []nestedColumn       // what cols are in a join in parentheses, or nil
 	where    *parse.Expr
 	terms    []orderTerm // ORDER BY, or nil
 	group    []orderTerm // GROUP BY, or nil
@@ -308,7 +309,7 @@ func (c *compiler) expandOne(s *parse.Select) (*query, error) {
 	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool {
 		return hasFunc(rc.Expr) || rc.Expr != nil && rc.Expr.Has(parse.FlagSubquery)
 	})
-	q.cols = c.expandColumns(s.Columns)
+	q.cols = c.expandColumns(q)
 	// SQLITE_MAX_COLUMN, after * is expanded.
 	if len(q.cols) > maxColumns {
 		return nil, fmt.Errorf("too many columns in result set")
@@ -344,16 +345,17 @@ func (c *compiler) fromTable(src *source, f *parse.TableRef, inView bool) error 
 		} else if err := expandSub(f.Sub, inView); err != nil {
 			return err
 		}
-		names := viewColumnNames(src.sub.first().cols)
-		if names == nil {
-			return fmt.Errorf("unsupported: a subquery with several columns of the same name")
-		}
+		names := viewColumnNames(src.sub.first().cols, src.sub.nested)
 		// The name of the table is no schema's.
 		src.tab, src.tabName = viewTable("", names), f.Alias
 		if f.Alias == "" {
-			src.tabName = fmt.Sprintf("(subquery-%d)", src.sub.id)
-			if src.sub.sel.MultiValue {
+			switch sel := src.sub.sel; {
+			case sel.Nested:
+				src.tabName = fmt.Sprintf("(join-%d)", src.sub.id)
+			case sel.MultiValue:
 				src.tabName = "0-ROW VALUES CLAUSE"
+			default:
+				src.tabName = fmt.Sprintf("(subquery-%d)", src.sub.id)
 			}
 		}
 		return nil
@@ -584,7 +586,12 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		o.sort.addrIndex = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: o.sort.cursor,
 			P2: len(q.terms) + 1 + len(q.cols), P4: ki})
 	}
+	isTable := d.open
 	c.openTable(d, len(q.cols))
+	if isTable && q.nested != nil {
+		q.dropUnused()
+		o.cols = q.cols
+	}
 	iEnd := c.newLabel()
 	q.nRow = 320
 	limit := q.limit

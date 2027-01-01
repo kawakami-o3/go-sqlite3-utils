@@ -119,7 +119,8 @@ func needsRow(e *parse.Expr, cur int) bool {
 
 // unsetJoinExpr is unsetJoinExpr: the ON clause of the table of cursor cur is
 // that of an inner join, and the columns of the table are NULL only if they
-// have a NULL. With cur -1, e is no longer part of any ON clause. Like sqlite3, it does not look into lists but for arguments.
+// have a NULL. With cur -1, e is no longer part of any ON clause. Like sqlite3,
+// it does not look into lists but for arguments.
 func unsetJoinExpr(e *parse.Expr, cur int) {
 	for ; e != nil; e = e.Right {
 		if cur < 0 {

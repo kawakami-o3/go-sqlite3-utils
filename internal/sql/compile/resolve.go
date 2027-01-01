@@ -66,43 +66,118 @@ func isRowidName(name string) bool {
 		parse.EqualName(name, "_rowid_")
 }
 
-// expandColumns replaces * and t.* by the columns of the tables. An error is
-// left in c.prior.
-func (c *compiler) expandColumns(cols []parse.ResultColumn) []parse.ResultColumn {
+// nestedColumn is what a result column of a join in parentheses stands for:
+// a column of one of its tables, by the names it has there (ENAME_TAB), or its
+// rowid (ENAME_ROWID).
+type nestedColumn struct {
+	schema, table, column string
+	rowid                 bool
+	// using is set for the column of all tables joined with USING
+	// (bUsingTerm), and hidden for one that * leaves out (COLFLAG_NOEXPAND).
+	using, hidden bool
+	used          bool // bUsed
+}
+
+// matches is sqlite3MatchEName: whether e may name the column.
+func (n *nestedColumn) matches(e *parse.Expr) bool {
+	return (e.Schema == "" || parse.EqualName(e.Schema, n.schema)) && (e.Table == "" || parse.EqualName(e.Table, n.table)) &&
+		(n.rowid && isRowidName(e.Column) || parse.EqualName(n.column, e.Column))
+}
+
+// nested are the columns of s if it is a join in parentheses, or nil.
+func (s *source) nested() []nestedColumn {
+	if s.sub == nil {
+		return nil
+	}
+	return s.sub.nested
+}
+
+// dropUnused leaves out the last columns of a join in parentheses that nothing
+// reads, and makes the others NULL.
+func (q *query) dropUnused() {
+	n := len(q.cols)
+	for n > 1 && !q.nested[n-1].used {
+		n--
+	}
+	q.cols = q.cols[:n]
+	for i, rc := range q.cols {
+		if !q.nested[i].used {
+			rc.Expr.Op = parse.OpNull
+		}
+	}
+}
+
+// expandColumns replaces * and t.* in the result of q by the columns of the
+// tables. An error is left in c.prior.
+func (c *compiler) expandColumns(q *query) []parse.ResultColumn {
 	var out []parse.ResultColumn
-	for _, rc := range cols {
+	for _, rc := range q.sel.Columns {
 		if !rc.Star {
 			out = append(out, rc)
 			continue
 		}
-		srcs, seen := c.sources(), false
+		srcs, seen := q.sources(), false
 		for i, src := range srcs {
-			if rc.Table != "" && !parse.EqualName(rc.Table, src.tabName) {
+			nested := src.nested()
+			if nested == nil && rc.Table != "" && !parse.EqualName(rc.Table, src.tabName) {
 				continue
 			}
-			seen = true
+			if q.sel.Nested && i+1 < len(srcs) {
+				for _, name := range srcs[i+1].using {
+					out = append(out, parse.ResultColumn{Expr: &parse.Expr{Op: parse.OpID, Column: name, Height: 1}})
+					q.nested = append(q.nested, nestedColumn{column: name, using: true})
+				}
+			}
 			for j, col := range src.tab.Columns {
+				hidden := false
+				if nested != nil {
+					n := nested[j]
+					if hidden = n.hidden; n.rowid || rc.Table != "" && !parse.EqualName(rc.Table, n.table) || hidden && rc.Table == "" && !q.sel.Nested {
+						continue
+					}
+				}
+				seen = true
+				if q.sel.Nested {
+					n := nestedColumn{schema: "main", table: src.tabName, column: col.Name}
+					if nested != nil {
+						n = nested[j]
+					} else if src.tab.Name == "" {
+						n.schema = "*"
+					}
+					n.using, n.used = false, false
+					n.hidden = hidden || src.usesColumn(col.Name) || i+1 < len(srcs) && srcs[i+1].usesColumn(col.Name)
+					q.nested = append(q.nested, n)
+					out = append(out, parse.ResultColumn{Expr: src.qualified(col.Name)})
+					continue
+				}
 				if rc.Table == "" && src.usesColumn(col.Name) {
 					continue // that of the table on the left
 				}
 				// selectExpander names each column (ENAME_NAME), so that ORDER BY
 				// matches it as it matches an AS name.
 				x := parse.ResultColumn{Alias: col.Name}
-				if len(srcs) == 1 {
+				if len(srcs) == 1 && nested == nil {
 					x.Expr = src.columnExpr(j)
 				} else {
 					x.Expr = &parse.Expr{Op: parse.OpID, Column: col.Name, Height: 1}
 					// For a column that the tables of a RIGHT JOIN share, the name
 					// stands for all of them.
 					inUsing := slices.ContainsFunc(srcs[i+1:], func(s *source) bool { return s.usesColumn(col.Name) })
-					if src.join&parse.JoinLTORJ == 0 || rc.Table != "" || !inUsing {
-						x.Expr.Schema, x.Expr.Table, x.Expr.Height = "main", src.tabName, 3
-						if src.tab.Name == "" {
-							x.Expr.Schema = "*"
-						}
+					if len(srcs) > 1 && (src.join&parse.JoinLTORJ == 0 || rc.Table != "" || !inUsing) {
+						x.Expr = src.qualified(col.Name)
 					}
 				}
 				out = append(out, x)
+			}
+			if q.sel.Nested && !src.tab.IsView { // VisibleRowid
+				// sqlite3RowidAlias.
+				for _, name := range []string{"_ROWID_", "ROWID", "OID"} {
+					if src.columnIndex(name) < 0 {
+						q.nested = append(q.nested, nestedColumn{schema: "main", table: src.tabName, column: name, rowid: true})
+						out = append(out, parse.ResultColumn{Expr: src.qualified(name)})
+						break
+					}
+				}
 			}
 		}
 		if !seen {
@@ -113,6 +188,17 @@ func (c *compiler) expandColumns(cols []parse.ResultColumn) []parse.ResultColumn
 		}
 	}
 	return out
+}
+
+// qualified is the name of a column of s with those of its schema and table.
+func (s *source) qualified(name string) *parse.Expr {
+	e := &parse.Expr{Op: parse.OpID, Schema: "main", Table: s.tabName, Column: name, Height: 3}
+	if s.nested() != nil {
+		e.Schema, e.Height = "", 2
+	} else if s.tab.Name == "" {
+		e.Schema = "*"
+	}
+	return e
 }
 
 // bindColumn turns e into a reference to column i of the table (the
@@ -136,6 +222,9 @@ func (s *source) markRead(i int) {
 		s.colsRead = map[int]bool{}
 	}
 	s.colsRead[i] = true
+	if n := s.nested(); n != nil {
+		n[i].used = true
+	}
 }
 
 // columnOf is the column that the OpColumn e reads, or nil for the rowid.
@@ -411,24 +500,57 @@ type columnMatch struct {
 func (s *scope) column(e *parse.Expr) columnMatch {
 	var m columnMatch
 	nRowid := 0
+	// found counts column i of src, unless a table on the left has it too.
+	found := func(src *source, i int, again bool) bool {
+		if m.n > 0 {
+			switch {
+			case !src.usesColumn(e.Column) || again: // ambiguous
+			case src.join&parse.JoinRight == 0:
+				return false
+			case src.join&parse.JoinLeft == 0:
+				m.n, m.full = 0, nil
+			default:
+				m.full = append(m.full, m.src.columnExpr(m.col))
+			}
+		}
+		m.n++
+		m.src, m.col = src, i
+		return true
+	}
 	for _, src := range s.sources() {
+		if nested := src.nested(); nested != nil {
+			// The names inside the parentheses come before the one they have as
+			// a whole.
+			hit := false
+			for i := range nested {
+				n := &nested[i]
+				switch {
+				case !n.matches(e):
+					continue
+				case !n.rowid:
+					if !found(src, i, m.src == src) {
+						continue
+					}
+					hit = true
+				case m.n > 0:
+					continue
+				default:
+					nRowid++
+					m.src, m.col = src, i
+				}
+				if n.using {
+					break
+				}
+			}
+			if hit || e.Table == "" {
+				continue
+			}
+		}
 		if !src.hasTable(e) {
 			continue
 		}
-		if i := src.columnIndex(e.Column); i >= 0 {
-			if m.n > 0 {
-				switch {
-				case !src.usesColumn(e.Column): // ambiguous
-				case src.join&parse.JoinRight == 0:
-					continue // the table on the left has it
-				case src.join&parse.JoinLeft == 0:
-					m.n, m.full = 0, nil
-				default:
-					m.full = append(m.full, m.src.columnExpr(m.col))
-				}
-			}
-			m.n++
-			m.src, m.col = src, i
+		if i := src.columnIndex(e.Column); i >= 0 && !found(src, i, false) {
+			continue
 		}
 		if m.n == 0 && !src.tab.IsView { // VisibleRowid
 			nRowid++
@@ -436,7 +558,10 @@ func (s *scope) column(e *parse.Expr) columnMatch {
 		}
 	}
 	if m.n == 0 && isRowidName(e.Column) {
-		m.n, m.col = nRowid, -1
+		m.n = nRowid
+		if m.src != nil && m.src.nested() == nil {
+			m.col = -1
+		}
 	}
 	return m
 }
