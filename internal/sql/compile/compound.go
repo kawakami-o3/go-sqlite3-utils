@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -17,6 +16,27 @@ import (
 // unionAll is the operator that keeps duplicates.
 const unionAll = "UNION ALL"
 
+// orderedByCollate reports whether s is a compound SELECT that is merged and has
+// a COLLATE in its ORDER BY, which convertCompoundSelectToSubquery makes a
+// subquery. It does not do so for a view.
+func orderedByCollate(s *parse.Select) bool {
+	merged := false
+	for p := s; p.Prior != nil; p = p.Prior {
+		merged = merged || p.Op != unionAll
+	}
+	return merged && slices.ContainsFunc(s.OrderBy, func(t parse.OrderTerm) bool { return hasCollate(t.Expr) })
+}
+
+// selectAll is SELECT * from the compound SELECT s, with the ORDER BY and LIMIT
+// of s. As in sqlite3, the GROUP BY of its last query moves out with them.
+func selectAll(s *parse.Select) *parse.Select {
+	outer, inner := *s, *s
+	inner.GroupBy, inner.Having, inner.OrderBy, inner.Limit = nil, nil, nil, nil
+	outer.Prior, outer.Op, outer.Where = nil, "", nil
+	outer.Columns, outer.From = []parse.ResultColumn{{Star: true}}, &parse.TableRef{Sub: &inner}
+	return &outer
+}
+
 // resolveCompoundOrderBy finds the result column each ORDER BY term of the
 // compound SELECT q stands for, in its first query that has one.
 func (c *compiler) resolveCompoundOrderBy(q *query) error {
@@ -25,14 +45,8 @@ func (c *compiler) resolveCompoundOrderBy(q *query) error {
 		return fmt.Errorf("too many terms in ORDER BY clause")
 	}
 	var arms []*query
-	merged := false
 	for p := q; p != nil; p = p.prior {
 		arms = append(arms, p)
-		merged = merged || p.prior != nil && p.sel.Op != unionAll
-	}
-	if merged && slices.ContainsFunc(items, func(t parse.OrderTerm) bool { return hasCollate(t.Expr) }) {
-		// convertCompoundSelectToSubquery.
-		return errors.New("unsupported: ORDER BY of a compound SELECT with COLLATE")
 	}
 	terms := make([]orderTerm, len(items))
 	for _, arm := range slices.Backward(arms) {

@@ -33,6 +33,9 @@ const (
 	// NoAffinity is that of a column of a view or subquery that is an
 	// expression without one (SQLITE_AFF_NONE).
 	NoAffinity
+	// FlexNum is that of a column of a compound SELECT with a CAST to a number
+	// (SQLITE_AFF_FLEXNUM).
+	FlexNum
 )
 
 // Trigger is what a trigger fires on: the statement (DELETE, INSERT or

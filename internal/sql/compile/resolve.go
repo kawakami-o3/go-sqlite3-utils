@@ -23,6 +23,8 @@ func colAffinity(a schema.Affinity) byte {
 		return byte(vdbe.AffInteger)
 	case schema.Real:
 		return byte(vdbe.AffReal)
+	case schema.FlexNum:
+		return byte(vdbe.AffFlexnum)
 	case schema.NoAffinity:
 		return byte(vdbe.AffNone)
 	}

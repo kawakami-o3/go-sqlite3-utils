@@ -22,17 +22,84 @@ import (
 type coroutine struct{ yield, start, base, nRow int }
 
 // setColumnTypes is sqlite3SubqueryColumnTypes: the columns of tab get the
-// affinities and collations of cols, the results of its SELECT.
-func (c *compiler) setColumnTypes(tab *schema.Table, cols []parse.ResultColumn) {
-	for i := range min(len(tab.Columns), len(cols)) {
-		col, aff := &tab.Columns[i], affinity(cols[i].Expr)
-		for _, a := range []schema.Affinity{schema.Blob, schema.Text, schema.Numeric, schema.Integer, schema.Real} {
+// affinities and collations of the results of q, its SELECT. In a compound
+// SELECT the first query with an affinity gives it, unless another one has
+// values of a type it would change.
+func (c *compiler) setColumnTypes(tab *schema.Table, q *query) {
+	var arms []*query
+	for p := q; p != nil; p = p.prior {
+		arms = append(arms, p)
+	}
+	slices.Reverse(arms)
+	for i := range min(len(tab.Columns), len(q.cols)) {
+		first := arms[0].cols[i].Expr
+		aff, types, n := affinity(first), 0, 1
+		for ; aff <= byte(vdbe.AffNone) && n < len(arms); n++ {
+			types |= dataType(arms[n-1].cols[i].Expr)
+			aff = affinity(arms[n].cols[i].Expr)
+		}
+		if aff >= byte(vdbe.AffText) && len(arms) > 1 {
+			for _, p := range arms[n:] {
+				types |= dataType(p.cols[i].Expr)
+			}
+			numeric := aff >= byte(vdbe.AffNumeric)
+			switch {
+			case !numeric && types&typeNumber != 0, numeric && types&typeText != 0:
+				aff = byte(vdbe.AffBlob)
+			case numeric && first.Op == parse.OpCast:
+				aff = byte(vdbe.AffFlexnum)
+			}
+		}
+		col := &tab.Columns[i]
+		for _, a := range []schema.Affinity{schema.Blob, schema.Text, schema.Numeric, schema.Integer, schema.Real, schema.FlexNum} {
 			if aff == colAffinity(a) {
 				col.Affinity = a
 			}
 		}
-		col.Collate = c.collSeq(cols[i].Expr).name
+		col.Collate = c.collSeq(first).name
 	}
+}
+
+// The types of dataType.
+const (
+	typeNumber = 1 << iota
+	typeText
+	typeBlob
+)
+
+// dataType is sqlite3ExprDataType: the types that the value of e may have.
+func dataType(e *parse.Expr) int {
+	switch e.Op {
+	case parse.OpCollate, parse.OpUPlus:
+		return dataType(e.Left)
+	case parse.OpNull:
+		return 0
+	case parse.OpString:
+		return typeText
+	case parse.OpBlob:
+		return typeBlob
+	case parse.OpConcat:
+		return typeText | typeBlob
+	case parse.OpFunction:
+		return typeNumber | typeText | typeBlob
+	case parse.OpColumn, opAggColumn, parse.OpSelect, parse.OpCast, parse.OpSelectColumn, parse.OpVector:
+		switch aff := affinity(e); {
+		case aff >= byte(vdbe.AffNumeric):
+			return typeNumber | typeBlob
+		case aff == byte(vdbe.AffText):
+			return typeText | typeBlob
+		}
+		return typeNumber | typeText | typeBlob
+	case parse.OpCase:
+		types := 0
+		for i, x := range e.List {
+			if i%2 == 1 || i == len(e.List)-1 {
+				types |= dataType(x)
+			}
+		}
+		return types
+	}
+	return typeNumber
 }
 
 // addTypes is sqlite3SelectAddTypeInfo: it sets the column types of the FROM
@@ -50,7 +117,7 @@ func (c *compiler) addTypes(q *query) {
 	}
 	c.addTypes(q.sub)
 	if q.tab.Name == "" {
-		c.setColumnTypes(q.tab, q.sub.first().cols)
+		c.setColumnTypes(q.tab, q.sub)
 	}
 }
 
@@ -81,7 +148,7 @@ func (c *compiler) codeSub(q *query) error {
 // tested in q.sub too.
 func (c *compiler) pushDown(q *query, where *parse.Expr) {
 	sub := q.sub
-	if where == nil || sub.limit != nil {
+	if where == nil || sub.limit != nil || sub.merged() && !c.binaryColumns(sub) {
 		return
 	}
 	for ; where.Op == parse.OpAnd; where = where.Left {
@@ -90,16 +157,42 @@ func (c *compiler) pushDown(q *query, where *parse.Expr) {
 	if !tableConst(where, q.cur) {
 		return
 	}
-	e := c.subst(where.Copy(), q.cur, sub.cols, 0)
-	if in, ok := e.Query.(*query); ok && e.Op == parse.OpIn {
-		in.clonedIn = true
-		where.Query.(*query).clonedIn = true
+	for lead := sub.first().cols; sub != nil; sub = sub.prior {
+		e := c.subst(where.Copy(), substitution{q.cur, sub.cols, lead}, 0)
+		if in, ok := e.Query.(*query); ok && e.Op == parse.OpIn {
+			in.clonedIn = true
+			where.Query.(*query).clonedIn = true
+		}
+		if sub.isAgg {
+			sub.having = c.and(sub.having, e)
+		} else {
+			sub.where = c.and(sub.where, e)
+		}
 	}
-	if sub.isAgg {
-		sub.having = c.and(sub.having, e)
-	} else {
-		sub.where = c.and(sub.where, e)
+}
+
+// merged reports whether an operator of the compound SELECT q is another than
+// UNION ALL.
+func (q *query) merged() bool {
+	for ; q.prior != nil; q = q.prior {
+		if q.sel.Op != unionAll {
+			return true
+		}
 	}
+	return false
+}
+
+// binaryColumns reports whether no result column of q has another collation
+// than BINARY.
+func (c *compiler) binaryColumns(q *query) bool {
+	for ; q != nil; q = q.prior {
+		for _, rc := range q.cols {
+			if !c.collSeq(rc.Expr).isBinary() {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // tableConst is sqlite3ExprIsTableConstant: e reads no table but that of cursor
@@ -122,8 +215,13 @@ func tableConst(e *parse.Expr, cur int) bool {
 // that q does not read become NULL. Their operands stay, for colsRead.
 func (q *query) disableUnused() {
 	sub := q.sub
-	if q.subCorrelated || sub.distinct || sub.isAgg {
+	if q.subCorrelated || sub.merged() {
 		return
+	}
+	for p := sub; p != nil; p = p.prior {
+		if p.distinct || p.isAgg {
+			return
+		}
 	}
 	bit := func(col int) int { return min(col, bms-1) } // of colUsed
 	used := map[int]bool{}
@@ -135,9 +233,11 @@ func (q *query) disableUnused() {
 			used[bit(t.col-1)] = true
 		}
 	}
-	for i, rc := range sub.cols {
-		if !used[bit(i)] {
-			rc.Expr.Op = parse.OpNull
+	for p := sub; p != nil; p = p.prior {
+		for i, rc := range p.cols {
+			if !used[bit(i)] {
+				rc.Expr.Op = parse.OpNull
+			}
 		}
 	}
 }

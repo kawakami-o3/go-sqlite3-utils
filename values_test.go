@@ -75,9 +75,6 @@ func TestMultiValues(t *testing.T) {
 	check("VALUES (1)" + strings.Repeat(", ((SELECT 2))", 600) + " UNION ALL SELECT 1")
 	check("VALUES (1)" + strings.Repeat(", ((SELECT 2))", 600) + " foo")
 
-	for _, s := range []string{"SELECT * FROM (VALUES (1), ((SELECT 2)))", "SELECT 3 UNION ALL VALUES (1), ((SELECT 2))", "INSERT INTO e SELECT * FROM (VALUES (1, 2), ((SELECT 2), 3))"} {
-		expectRefused(t, deep, s, "a compound SELECT in FROM")
-	}
 	expectRefused(t, deep, "CREATE VIEW x AS VALUES (1), (abs(1))", "function abs")
 }
 
