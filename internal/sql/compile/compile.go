@@ -504,25 +504,26 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if err := c.flatten(q); err != nil {
 		return err
 	}
+	if q.prior != nil {
+		return c.codeCompound(q, d) // flatten made it one
+	}
 	if d.kind == destExists {
 		q.terms = nil // IgnorableOrderby
-	}
-	if q.tab != nil && q.tab.Name != "" {
-		c.readsDB = true
 	}
 	if err := c.checkIndexes(q, q.distinct); err != nil {
 		return err
 	}
-	nColUsed := colUsed(q)
 	if q.limit == nil || q.limit.Right == nil {
 		c.refuseExistsJoin(q.where)
 	}
 	if q.where != nil && q.where.Op == parse.OpAnd {
 		c.propagateConstants(q.where)
 	}
-	if countOfView(q) {
-		return fmt.Errorf("unsupported: count(*) of a UNION ALL in FROM")
+	c.countOfView(q)
+	if q.tab != nil && q.tab.Name != "" {
+		c.readsDB = true
 	}
+	nColUsed := colUsed(q)
 	if q.sub != nil && q.co == nil {
 		if err := c.codeSub(q); err != nil {
 			return err
