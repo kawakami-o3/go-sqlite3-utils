@@ -13,12 +13,12 @@ index where it would. `Open` creates the file if it does not exist, and opens
 a file it cannot write read-only.
 Views and subqueries in `FROM` can be read, merged with the query around them
 or run as co-routines as `sqlite3` would. So can inner joins and left joins of
-tables, views and subqueries. `(SELECT ...)` and `EXISTS` work in
-expressions, `IN (SELECT ...)` and `IN table` too, and may read the query
-around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`.
-What is not implemented yet (right and full joins, joins in parentheses,
-`WITH`, indexes on expressions, `WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
-"unsupported:" and leaves the file unchanged.
+tables, views and subqueries, also in parentheses. `(SELECT ...)` and `EXISTS`
+work in expressions, `IN (SELECT ...)` and `IN table` too, and may read the
+query around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`.
+What is not implemented yet (right and full joins, `WITH`, indexes on
+expressions, `WITHOUT ROWID` tables, WAL databases, ...) returns an error
+starting with "unsupported:" and leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
 that fails in a transaction is undone alone, but for the errors that end the

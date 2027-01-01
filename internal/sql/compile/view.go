@@ -3,6 +3,7 @@ package compile
 import (
 	"cmp"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 
@@ -56,9 +57,8 @@ type viewInfo struct {
 // newViewInfo is sqlite3ViewGetColumnNames for view t. The error is that
 // of resolving its SELECT, as sqlite3ResultSetOfSelect does. The result is
 // nil when the columns are not known: the SELECT is of a form this package
-// cannot resolve (sqlite3 may report an error in it), or sqlite3 gives a
-// column a random name. views holds the views resolved so far, with nil for
-// those being resolved.
+// cannot resolve (sqlite3 may report an error in it). views holds the views
+// resolved so far, with nil for those being resolved.
 func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*viewInfo) (*viewInfo, error) {
 	if v, ok := views[t]; v != nil {
 		return v, nil
@@ -105,10 +105,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 			cols = append(cols, parse.ResultColumn{Alias: n})
 		}
 	}
-	names := viewColumnNames(cols)
-	if names == nil {
-		return nil, nil
-	}
+	names := viewColumnNames(cols, nil)
 	v.tab = viewTable(t.Name, names)
 	c.setColumnTypes(v.tab, q)
 	views[t] = v
@@ -176,11 +173,12 @@ func skipCollateAndLikely(e *parse.Expr) *parse.Expr {
 }
 
 // viewColumnNames names the columns of a view as sqlite3ColumnsFromExprList
-// does. It returns nil if sqlite3 would make a name with a random number,
-// as it does after three that are taken.
-func viewColumnNames(cols []parse.ResultColumn) []string {
+// does: after four names that are taken, it tries random numbers. nested is set
+// for a join in parentheses: a column whose name is taken by that of a USING is
+// hidden, which may be one of another USING.
+func viewColumnNames(cols []parse.ResultColumn, nested []nestedColumn) []string {
 	var names []string
-	taken := map[string]bool{}
+	taken := map[string]int{}
 	for i, rc := range cols {
 		if rc.Alias == "" {
 			rc.Expr = skipCollateAndLikely(rc.Expr)
@@ -192,9 +190,16 @@ func viewColumnNames(cols []parse.ResultColumn) []string {
 		if name == "" && rc.Alias == "" || parse.EqualName(name, "true") || parse.EqualName(name, "false") {
 			name = fmt.Sprintf("column%d", i+1)
 		}
-		for cnt := 1; taken[parse.FoldName(name)]; cnt++ {
+		for cnt := uint32(1); ; cnt++ {
+			k, ok := taken[parse.FoldName(name)]
+			if !ok {
+				break
+			}
+			if nested != nil && nested[k].using {
+				nested[i].hidden = true
+			}
 			if cnt > 4 {
-				return nil
+				cnt = rand.Uint32()
 			}
 			// Drop a ":digits" at the end.
 			if j := strings.LastIndexByte(name, ':'); j >= 0 && strings.Trim(name[j+1:], "0123456789") == "" {
@@ -202,7 +207,7 @@ func viewColumnNames(cols []parse.ResultColumn) []string {
 			}
 			name = fmt.Sprintf("%s:%d", name, cnt)
 		}
-		taken[parse.FoldName(name)] = true
+		taken[parse.FoldName(name)] = i
 		names = append(names, name)
 	}
 	return names

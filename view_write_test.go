@@ -65,11 +65,12 @@ func TestViewWriteErrors(t *testing.T) {
 		"SELECT t.a FROM t JOIN t AS s USING (a, zz)",
 		"SELECT a FROM t, t AS s",
 		"SELECT * FROM t NATURAL JOIN good",
+		"SELECT t.a FROM t, (t AS s JOIN u)",
 	}
 	// Views of a form this package cannot resolve, broken in a way sqlite3
 	// reports: they are written to as views without errors (issue #16).
 	fallback := []string{
-		"SELECT t.a FROM t, (t AS s JOIN u)",
+		"WITH q AS (SELECT 1) SELECT nope FROM q",
 	}
 	views = append(views, fallback...)
 	setup := "CREATE TABLE t(a, b); CREATE VIEW bad AS SELECT * FROM nope; CREATE VIEW good AS SELECT a FROM t;" +
@@ -196,8 +197,6 @@ func TestTriggeredViewErrors(t *testing.T) {
 	}
 	// Statements this package refuses though sqlite3 reports an error.
 	refused := map[string]bool{
-		// Column names with random numbers.
-		"UPDATE random SET zz = 1": true,
 		// Two unknown collations: either may be the one reported.
 		"DELETE FROM collwhere WHERE a = 'x' COLLATE nope2": true,
 		// A false term, under which sqlite3 may drop the view's WHERE.

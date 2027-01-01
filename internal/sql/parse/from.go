@@ -1,7 +1,6 @@
 package parse
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 )
@@ -42,7 +41,12 @@ const maxFrom = 200
 // from parses what follows FROM.
 func (p *parser) from() ([]*TableRef, error) {
 	list, err := p.tables(stkFromParen)
-	// sqlite3SrcListShiftJoinType.
+	markLeftOfRight(list)
+	return list, err
+}
+
+// markLeftOfRight is the JoinLTORJ of sqlite3SrcListShiftJoinType.
+func markLeftOfRight(list []*TableRef) {
 	right := false
 	for _, t := range slices.Backward(list) {
 		if right {
@@ -50,7 +54,6 @@ func (p *parser) from() ([]*TableRef, error) {
 		}
 		right = right || t.Join&JoinRight != 0
 	}
-	return list, err
 }
 
 // tables parses a seltablist. stk counts the stack entries up to and with a "("
@@ -218,7 +221,8 @@ func (p *parser) fromItem(stk int, first bool) ([]*TableRef, error) {
 		// The alias inside the parentheses is lost.
 		ref = inner[0]
 	case inner != nil:
-		return nil, errors.New("unsupported: joins in parentheses")
+		markLeftOfRight(inner)
+		ref.Sub = p.number(&Select{Columns: []ResultColumn{{Star: true}}, From: inner, Nested: true})
 	}
 	ref.Alias, ref.On, ref.Using = alias, on, using
 	return []*TableRef{ref}, nil

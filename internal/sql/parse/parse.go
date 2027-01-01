@@ -26,12 +26,15 @@ type Select struct {
 	Values, MultiValue bool
 	// Distinct is SELECT DISTINCT (SF_Distinct), All SELECT ALL (SF_All).
 	Distinct, All bool
-	Columns       []ResultColumn
-	From          []*TableRef // nil without FROM
-	Where         *Expr
-	GroupBy       []*Expr
-	Having        *Expr
-	OrderBy       []OrderTerm
+	// Nested is set for the SELECT * that stands for a join in parentheses
+	// (SF_NestedFrom).
+	Nested  bool
+	Columns []ResultColumn
+	From    []*TableRef // nil without FROM
+	Where   *Expr
+	GroupBy []*Expr
+	Having  *Expr
+	OrderBy []OrderTerm
 	// Limit is the OpLimit node of LIMIT (Left) and OFFSET (Right, or
 	// nil), or nil.
 	Limit *Expr

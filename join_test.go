@@ -103,8 +103,7 @@ func TestJoinNames(t *testing.T) {
 	for _, s := range []string{
 		"SELECT a.* FROM a RIGHT JOIN c USING (x), b", "SELECT k FROM a FULL JOIN b USING (k) RIGHT JOIN a t USING (k) FULL JOIN b s USING (k)",
 		"SELECT * FROM c RIGHT JOIN c USING (x, w)",
-		"SELECT 1 FROM (a,b) q, c", "SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)", "INSERT INTO a(x) SELECT z FROM a,b",
-		"CREATE VIEW w2(p) AS SELECT * FROM (a, b) x JOIN (c, d) USING (zz)",
+		"SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)", "INSERT INTO a(x) SELECT z FROM a,b",
 		"SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d JOIN v ON t.x RIGHT JOIN d e) JOIN a t",
 	} {
 		if !refused[s] {
@@ -370,6 +369,39 @@ func TestJoinSubqueries(t *testing.T) {
 	}, func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
 }
 
+// TestNestedJoins compares joins in parentheses.
+func TestNestedJoins(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	comparePlans(t, starSetup()+joinViews, []string{
+		// Merged into the join around them.
+		"SELECT * FROM t1 JOIN (t2 JOIN t3 ON t2.a = t3.k) ON t1.a = t2.b", "SELECT t3.b FROM t1, (t2, t3) WHERE t3.k = t1.a", "SELECT * FROM t1 CROSS JOIN (t2 CROSS JOIN t3)", "SELECT * FROM (t1 JOIN t2 USING (a)) j JOIN t3 ON t3.k = j.a",
+		"SELECT * FROM (t1 LEFT JOIN t2 ON t1.a = t2.b) j, t3 WHERE t3.k = t1.a", "SELECT * FROM t1 JOIN (t2 JOIN (t3 JOIN t4 USING (k)) USING (a)) USING (b)", "SELECT x1.a FROM (v1 x1 JOIN v3 x2 ON x1.a = x2.a) j JOIN t6 ON t6.k = x2.b",
+		"SELECT t2.a, count(*) FROM t1 JOIN (t2 JOIN t3 ON t2.a = t3.k) ON t1.a = t2.b GROUP BY t2.a ORDER BY 2", "SELECT * FROM (t1, t2) j, t6 ORDER BY j.a, t2.b LIMIT 4",
+		// Materialized: the last columns that nothing reads are left out, others are NULL.
+		"SELECT * FROM t1 LEFT JOIN (t2 JOIN t3 ON t2.a = t3.k) ON t1.a = t2.b", "SELECT t2.b FROM t1 LEFT JOIN (t2 JOIN t3) ON t1.a = t2.b", "SELECT t3.b FROM t1 LEFT JOIN (t2 JOIN t3) ON t1.a = t3.b", "SELECT count(*) FROM t1 LEFT JOIN (t2 JOIN t3)",
+		"SELECT t3.rowid, t2.rowid FROM t1 LEFT JOIN (t2 JOIN t3 ON t2.a = t3.k) ON t1.a = t2.b", "SELECT * FROM t1 LEFT JOIN (t2 LEFT JOIN (t3 JOIN t4 USING (k)) ON t2.a = t3.a) USING (b)", "SELECT t4.b FROM t1 LEFT JOIN (t2 JOIN (t3 JOIN t4 USING (k)) USING (a)) USING (b)",
+		"SELECT a FROM t1 LEFT JOIN (t2 JOIN t3 USING (a)) USING (a) ORDER BY a", "SELECT x.b FROM t1 LEFT JOIN (v2 x JOIN v5 y ON x.a = y.a) ON y.b = t1.b", "SELECT * FROM t1 LEFT JOIN (v4 x, t6) ON x.a = t1.a AND t6.k = 1", "SELECT (SELECT t3.b FROM t1 LEFT JOIN (t2 JOIN t3 ON t3.k = t6.k) ON t1.a = t2.b LIMIT 1) FROM t6",
+		"SELECT t1.a FROM t1 LEFT JOIN (t2 JOIN t3 ON t2.a = t3.k) ON t1.a = t2.b WHERE t3.k IS NULL", "SELECT DISTINCT t3.a FROM t1 LEFT JOIN (t2 JOIN t3) ON t1.a = t3.k AND t2.b = 1", "SELECT * FROM t1 NATURAL LEFT JOIN (t2 NATURAL JOIN t7)",
+		// Elsewhere than at the top.
+		"INSERT INTO e SELECT t2.a, t3.b FROM t1 JOIN (t2 JOIN t3 ON t2.a = t3.k) ON t1.a = t2.b", "DELETE FROM t7 WHERE a IN (SELECT t2.b FROM t1 LEFT JOIN (t2 JOIN t3) USING (a))", "SELECT t2.a FROM t1, (t2, t3) UNION SELECT t3.a FROM (t3 JOIN t1 USING (a)) LIMIT 5",
+	})
+	// The names of the columns.
+	diffQueries(t, sqlitecli.NewDB(t, joinSetup+"INSERT INTO a VALUES(1, 2, 3), (2, 3, 4); INSERT INTO b VALUES(1, 2, 5), (3, 3, 6); INSERT INTO c VALUES(2, 7), (3, 8); INSERT INTO d VALUES(9, 10);"+
+		"CREATE TABLE r(_rowid_, x); INSERT INTO r VALUES(11, 2); CREATE TABLE s(rowid, x); INSERT INTO s VALUES(12, 2);"), []string{
+		"SELECT * FROM a JOIN (b JOIN c)", "SELECT * FROM a JOIN (b JOIN c USING (x))", "SELECT * FROM a JOIN (b JOIN c USING (x)) USING (x)", "SELECT * FROM a JOIN (b JOIN (a t JOIN c USING (x)) USING (k))", "SELECT * FROM (a, b) j NATURAL JOIN (c, d) k", "SELECT b.*, a.* FROM a JOIN (b JOIN c) AS j", "SELECT j.x, b.x, x FROM d JOIN (b JOIN c USING (x)) AS j",
+		"SELECT b.rowid, c.rowid, b._rowid_ FROM a JOIN (b JOIN c USING (x))", "SELECT rowid FROM (b JOIN v) j", "SELECT main.b.x, j.\"x:1\" FROM a JOIN (b JOIN c) AS j", "SELECT * FROM (SELECT * FROM (a, b) j, d)", "SELECT * FROM a JOIN ((SELECT 1 AS x, 2 AS r) s JOIN c USING (x)) USING (x)", "SELECT s.* FROM a, ((SELECT 1 AS x, 2 AS r) s, c)", "SELECT * FROM a LEFT JOIN (b LEFT JOIN c USING (x)) ON a.x = b.k ORDER BY w",
+		"SELECT c.*, b.* FROM a JOIN (b JOIN c USING (x))", "SELECT * FROM ((a NATURAL JOIN b) NATURAL JOIN c) j", "SELECT * FROM d, (a JOIN b USING (x) JOIN c USING (x))", "SELECT * FROM d, (b JOIN c USING (x), a)", "SELECT oid, r.rowid, r._rowid_ FROM v, (r, v u)", "SELECT rowid FROM d, (s, c)", "SELECT * FROM d, (r, s)", "SELECT r.oid, s.oid, s.rowid FROM d, (r, s)",
+		"SELECT 1 FROM a t1, (a t2, a t3, a t4, a t5, a t6, a t7)", "SELECT t7.x AS q FROM a t1, (a t2, a t3, a t4, a t5, a t6, a t7)", "SELECT x AS q FROM (SELECT x, x, x, x, x, x, x FROM a)",
+	})
+	// An error in each.
+	compareWrites(t, joinSetup, []string{
+		"SELECT j.* FROM a JOIN (b JOIN c) AS j", "SELECT zz.* FROM a JOIN (b JOIN c)", "SELECT * FROM (a, b) j", "SELECT x FROM a JOIN (b JOIN c)", "SELECT rowid FROM (a, b) j", "SELECT c.rowid FROM a JOIN (b JOIN (c JOIN d))", "SELECT j.rowid FROM a JOIN (b JOIN c) j", "SELECT temp.b.x FROM a, (b, c)", "SELECT main.s.x FROM a, ((SELECT 1 AS x) s, c)", "SELECT j.zz FROM a, (b, c) j", "SELECT \"x:1\" FROM a, (b, c)",
+		"SELECT 1 FROM a JOIN (b JOIN c ON a.x) ON 1", "SELECT 1 FROM a JOIN (b JOIN c USING (zz))", "SELECT 1 FROM a JOIN (b JOIN c) USING (x, zz)", "SELECT 1 FROM a, (b, nosuch)", "SELECT \"(join-1)\".x, zz FROM a, (b, c)", "SELECT \"(join-2)\".x, zz FROM a, (b JOIN c ON (SELECT 1))", "SELECT \"(join-3)\".x, zz FROM a, (b JOIN c) ON (SELECT 1) OR (SELECT 2)", "SELECT 1 FROM (a, (b, c) j) ON 1", "SELECT 1 FROM a, (b JOIN c ON zz)",
+		"SELECT 1 FROM (a, b) q, c WHERE q.zz", "SELECT 1 FROM a LEFT JOIN (b JOIN c ON d.p) ON 1 JOIN d", "SELECT sum(b.x) FROM a, (b, c) WHERE sum(c.x)", "CREATE VIEW w(p) AS SELECT * FROM a, (b, c)", "CREATE VIEW w AS SELECT * FROM a, (b, c) j; SELECT zz FROM w",
+	}, func(s, err, want string) { t.Errorf("%.200s: %s, want %s", s, err, want) })
+}
+
 // TestInnerJoinsRandom compares random inner joins of two to eight tables.
 func TestInnerJoinsRandom(t *testing.T) { randomJoins(t, joinGen{}) }
 
@@ -378,6 +410,11 @@ func TestLeftJoinsRandom(t *testing.T) { randomJoins(t, joinGen{left: true}) }
 
 // TestJoinSubqueriesRandom compares random joins of views and subqueries.
 func TestJoinSubqueriesRandom(t *testing.T) { randomJoins(t, joinGen{left: true, sub: true}) }
+
+// TestNestedJoinsRandom compares random joins with joins in parentheses.
+func TestNestedJoinsRandom(t *testing.T) {
+	randomJoins(t, joinGen{left: true, sub: true, nest: true})
+}
 
 func randomJoins(t *testing.T, g joinGen) {
 	t.Parallel()
@@ -408,10 +445,10 @@ CREATE VIEW v7 AS SELECT a, b, c FROM t7 ORDER BY b DESC LIMIT 4;
 `
 
 // joinGen makes random joins of the tables of starSetup, LEFT JOINs too if left,
-// and views and subqueries too if sub.
+// views and subqueries too if sub, and joins in parentheses too if nest.
 type joinGen struct {
 	*rand.Rand
-	left, sub bool
+	left, sub, nest bool
 }
 
 // source is a view or subquery with columns a, b and c.
@@ -453,10 +490,9 @@ func (g joinGen) query() string {
 	if g.Intn(3) == 0 {
 		n = 4 + g.Intn(5)
 	}
-	var from string
 	var tabs, where []string
 	rowid := "rowid"
-	if g.sub {
+	if g.sub || g.nest {
 		n, rowid = min(n, 4), "a"
 	}
 	col := func(t string) string { return t + "." + g.pick("a", "b", "c", "a", "b", "c", rowid) }
@@ -489,28 +525,52 @@ func (g joinGen) query() string {
 		}
 		return c + " = " + col(y)
 	}
-	for i := range n {
-		tab, name := g.pick("t1", "t2", "t3", "t4", "t5", "t6", "t7"), fmt.Sprintf("x%d", i)
-		if g.sub && g.Intn(3) > 0 {
-			tab = g.source()
-		}
-		left := i > 0 && g.left && g.Intn(5) < 3
-		if left {
-			from += " LEFT JOIN "
-		} else if i > 0 {
-			from += g.pick(", ", " JOIN ", " JOIN ", " INNER JOIN ", ", ", " JOIN ", " CROSS JOIN ")
-		}
-		from += tab + " " + name
-		if left {
-			from += " ON " + cond(name, g.pick(tabs...))
-			for g.Intn(3) == 0 {
-				from += " AND " + cond(g.pick(name, g.pick(tabs...)), g.pick("", g.pick(tabs...)))
+	// join is a join of n of the tables; only those in it can be read there.
+	var join func(n int) string
+	join = func(n int) string {
+		first := len(tabs)
+		from := ""
+		for len(tabs) < first+n {
+			old, left := tabs[first:], false
+			tab, name := "", ""
+			if rest := first + n - len(tabs); g.nest && (rest > 2 || rest == 2 && len(old) > 0) && g.Intn(2) == 0 {
+				left = len(old) > 0 && g.Intn(2) == 0
+				size := rest
+				if len(old) == 0 {
+					size-- // sqlite3 takes the names in a * from a single one as ambiguous
+				}
+				tab = "(" + join(2+g.Intn(size-1)) + ")"
+				name = tabs[len(tabs)-1]
+				if g.Intn(3) == 0 {
+					tab += " AS j" + name
+				}
+			} else {
+				tab, name = g.pick("t1", "t2", "t3", "t4", "t5", "t6", "t7"), fmt.Sprintf("x%d", len(tabs))
+				if g.sub && g.Intn(3) > 0 {
+					tab = g.source()
+				}
+				left = len(old) > 0 && g.left && g.Intn(5) < 3
+				tab += " " + name
+				tabs = append(tabs, name)
 			}
-		} else if i > 0 && g.Intn(3) == 0 {
-			from += " ON " + cond(name, g.pick(tabs...))
+			if left {
+				from += " LEFT JOIN "
+			} else if len(old) > 0 {
+				from += g.pick(", ", " JOIN ", " JOIN ", " INNER JOIN ", ", ", " JOIN ", " CROSS JOIN ")
+			}
+			from += tab
+			if left {
+				from += " ON " + cond(name, g.pick(old...))
+				for g.Intn(3) == 0 {
+					from += " AND " + cond(g.pick(name, g.pick(old...)), g.pick("", g.pick(old...)))
+				}
+			} else if len(old) > 0 && g.Intn(3) == 0 {
+				from += " ON " + cond(name, g.pick(old...))
+			}
 		}
-		tabs = append(tabs, name)
+		return from
 	}
+	from := join(n)
 	if n > 3 && g.Intn(3) > 0 {
 		fact := g.pick(tabs...)
 		for _, x := range tabs {
