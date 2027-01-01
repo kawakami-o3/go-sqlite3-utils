@@ -152,6 +152,13 @@ func (l *wloop) constraint() bool {
 	return l.flags&(flagEq|flagIn|flagNull|flagBtm|flagTop) != 0
 }
 
+// oneIfExists makes l one row at most if it is on the table of an EXISTS.
+func (l *wloop) oneIfExists() {
+	if l.src.exists {
+		l.nOut = 0
+	}
+}
+
 // pathLoop is a loop of a plan.
 type pathLoop struct {
 	*wloop
@@ -781,6 +788,13 @@ func (p *planner) addAll() {
 			// those after a CROSS JOIN.
 			prereq |= prior
 			crossed = crossed || src.join&parse.JoinCross != 0
+		} else if src.exists {
+			// It stays to the right of the tables its terms read.
+			for k := range p.w.terms[:p.w.nBase] {
+				if t := &p.w.terms[k]; t.prereqAll&(1<<i) != 0 {
+					prereq |= t.prereqAll & (1<<i - 1)
+				}
+			}
 		} else if !crossed {
 			prereq = 0
 		}
@@ -804,6 +818,7 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 	scan := base
 	scan.kind, scan.sortIdx, scan.rRun, scan.nOut = loopScan, sortIdx, rows+16, rows
 	p.outputAdjust(wc, &scan)
+	scan.oneIfExists()
 	p.insert(&scan)
 	search := base
 	search.sortIdx, search.nOut = sortIdx, rows
@@ -826,6 +841,7 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 				l.rRun = logEstAdd(l.rRun, p.lookups(src, ix))
 			}
 			p.outputAdjust(wc, &l)
+			l.oneIfExists()
 			p.insert(&l)
 		}
 		p.addSearches(wc, ix, base, 0)
@@ -1113,6 +1129,7 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 		l.rRun += nInMul + nIn
 		l.nOut += nInMul + nIn
 		p.outputAdjust(wc, &l)
+		l.oneIfExists()
 		p.insert(&l)
 		if l.flags&flagTop == 0 && (ix == nil && isRange || ix != nil && l.nEq <= nKey) {
 			p.addSearches(wc, ix, next, nInMul+nIn)

@@ -220,12 +220,18 @@ func (c *compiler) mergeSubquery(q *query, i int, sub *query, lead []parse.Resul
 	if sub.limit != nil {
 		q.limit = sub.limit
 	}
-	for _, src := range q.sources()[i : i+len(from)] { // recomputeColumnsUsed
-		src.colsRead = map[int]bool{}
-		q.eachExpr(func(e *parse.Expr) {
-			eachColumn(e, src.cur, true, func(col int) { src.colsRead[col] = true })
-		})
+	for _, src := range q.sources()[i : i+len(from)] {
+		q.recomputeColumns(src)
 	}
+}
+
+// recomputeColumns is recomputeColumnsUsed: it sets the columns of src, a table
+// of q, that q reads.
+func (q *query) recomputeColumns(src *source) {
+	src.colsRead = map[int]bool{}
+	q.eachExpr(func(e *parse.Expr) {
+		eachColumn(e, src.cur, true, func(col int) { src.colsRead[col] = true })
+	})
 }
 
 // substitution is SubstContext: the columns of the table of cursor cur are

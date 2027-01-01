@@ -41,6 +41,8 @@ type source struct {
 	// the columns of its USING, or of its NATURAL JOIN.
 	join  parse.JoinType
 	using []string
+	// exists is fg.fromExists: the table was that of an EXISTS, see existsToJoin.
+	exists bool
 }
 
 // sources are the tables of the FROM clause, from left to right.

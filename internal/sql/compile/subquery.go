@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -101,19 +100,41 @@ func (c *compiler) limitToOne(q *query) {
 	}
 }
 
-// refuseExistsJoin refuses a query with a term of its WHERE that existsToJoin
-// makes a join.
-func (c *compiler) refuseExistsJoin(where *parse.Expr) {
-	switch {
-	case where == nil || where.Flags&parse.FlagsON != 0:
-	case where.Op == parse.OpAnd:
-		c.refuseExistsJoin(where.Left)
-		c.refuseExistsJoin(where.Right)
-	case where.Op == parse.OpExists:
-		if q := where.Query.(*query); q.tab != nil && q.rest == nil && q.prior == nil && q.sub == nil && !q.isAgg && q.limit == nil {
-			c.unsupported = errors.New("unsupported: EXISTS as a term of WHERE")
-		}
+// existsToJoin is existsToJoin: each EXISTS (SELECT ... FROM table ...) among the
+// terms of where, a part of the WHERE of q, becomes one more table of the join,
+// whose loop ends at the first row it finds.
+func (c *compiler) existsToJoin(q *query, where *parse.Expr) {
+	if c.err != nil || where == nil || where.Flags&parse.FlagsON != 0 || len(q.sources()) >= bms || q.limit != nil && q.limit.Right != nil {
+		return
 	}
+	if where.Op == parse.OpAnd {
+		c.existsToJoin(q, where.Left)
+		c.existsToJoin(q, where.Right)
+		return
+	}
+	if where.Op != parse.OpExists {
+		return
+	}
+	sub := where.Query.(*query)
+	if sub.tab == nil || sub.rest != nil || sub.sub != nil || sub.isAgg || sub.limit != nil || sub.prior != nil {
+		return
+	}
+	// The EXISTS may be a copy of another one.
+	c.renumber(sub, -1)
+	// Not marked as true: sqlite3 codes the test of this 1.
+	*where = parse.Expr{Op: parse.OpInteger, Text: "1", Pos: where.Pos, End: where.End}
+	src := sub.source
+	src.exists = true
+	if q.tab == nil {
+		q.source = src
+	} else {
+		q.rest = append(slices.Clip(q.rest), &src)
+	}
+	if sub.where != nil {
+		q.where = c.newNode(parse.Expr{Op: parse.OpAnd, Left: q.where, Right: sub.where})
+	}
+	srcs := q.sources()
+	q.recomputeColumns(srcs[len(srcs)-1])
 }
 
 // CopyQuery implements parse.Query.

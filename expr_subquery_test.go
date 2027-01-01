@@ -144,7 +144,6 @@ func TestExprSubqueryErrors(t *testing.T) {
 
 	db := sqlitecli.NewDB(t, flattenSetup)
 	for want, stmts := range map[string][]string{
-		"EXISTS as a term of WHERE":                           {"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE b = c)", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "SELECT a FROM t WHERE a AND (EXISTS (SELECT 1 FROM u) AND b)", "SELECT (SELECT 1 WHERE EXISTS (SELECT 1 FROM t))"},
 		"table-valued functions":                              {"SELECT 1 IN t(1)"},
 		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
 		"INSERT ... SELECT reading the table it inserts into": {"INSERT INTO e SELECT (SELECT max(x) FROM e), 1", "INSERT INTO e VALUES (3, 4), ((SELECT max(x) FROM e), 2)"},
@@ -273,7 +272,6 @@ func compareExprSubqueries(t *testing.T, g flattenGen, setup string) {
 	for len(stmts) < 80 {
 		s, _ := g.subquery(g.Intn(3), true)
 		s = g.putSubqueries(s, 2)
-		// A column that is an EXISTS can end up as a term of WHERE.
 		ops, err := goExplain(db, s)
 		correlated := strings.Count(fmt.Sprint(ops), "BeginSubrtn") > strings.Count(fmt.Sprint(ops), "Once")
 		switch got := errString(err); {
@@ -282,7 +280,7 @@ func compareExprSubqueries(t *testing.T, g flattenGen, setup string) {
 			if len(wrong) < 8 {
 				wrong = append(wrong, s)
 			}
-		case !strings.HasSuffix(got, "EXISTS as a term of WHERE"):
+		default:
 			stmts = append(stmts, s)
 		}
 	}
