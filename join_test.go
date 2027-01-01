@@ -1,7 +1,9 @@
 package sqlite3utils_test
 
 import (
+	"flag"
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -23,7 +25,7 @@ CREATE VIEW j6 AS SELECT 1 FROM a LEFT JOIN b ON c.x JOIN c;
 CREATE VIEW j7 AS SELECT * FROM a JOIN b USING (k) JOIN c ON a.x = c.x;`
 
 // TestJoinNames compares the errors of statements with joins, in the order
-// sqlite3 finds them. A join that has none is not run yet.
+// sqlite3 finds them. A join that has none may not be run yet.
 func TestJoinNames(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -92,22 +94,22 @@ func TestJoinNames(t *testing.T) {
 	}
 	refused := map[string]bool{}
 	compareWrites(t, joinSetup, stmts, func(s, err, want string) {
-		if want != "" || !strings.HasPrefix(err, "unsupported: joins") {
+		if want != "" || !strings.HasPrefix(err, "unsupported: joins") && !strings.Contains(err, "reading the table it inserts into") {
 			t.Errorf("%.300s: %s, want %s", s, err, want)
 		}
 		refused[strings.TrimSuffix(s, ";")] = true
 	})
-	// The rest have an error, or read no join.
+	// The rest have an error, read no join, or only an inner one of tables.
 	for _, s := range []string{
 		"SELECT a.* FROM a RIGHT JOIN c USING (x), b", "SELECT k FROM a FULL JOIN b USING (k) RIGHT JOIN a t USING (k) FULL JOIN b s USING (k)", "SELECT * FROM c LEFT JOIN c USING (x, w)",
-		"SELECT y FROM (SELECT y FROM a UNION ALL SELECT z FROM a, b)", "SELECT 1 FROM a LEFT JOIN b ON a.x = b.x", "SELECT * FROM a JOIN c USING (x), b", "SELECT * FROM c RIGHT JOIN c USING (x, w)",
-		"SELECT * FROM (SELECT y FROM a, b)", "SELECT rowid FROM v,a", "SELECT s.* FROM (SELECT x,x FROM a) s,b", "SELECT 1 FROM a WHERE k IN (SELECT w FROM b,c WHERE a.y=z)",
-		"SELECT 1 FROM a t LEFT JOIN b", "SELECT 1 FROM (a,b)", "SELECT 1 FROM (a,b),c", "SELECT 1 FROM (a,b) q, c", "SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)",
-		"SELECT r.x FROM (a AS q) AS r,c", "INSERT INTO a(x) SELECT z FROM a,b", "SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d LEFT JOIN v ON t.x) JOIN a t",
-		"CREATE VIEW w2(p) AS SELECT * FROM (a, b) x JOIN (c, d) USING (zz)", "SELECT rowid FROM a,v", "SELECT a.x FROM c,(a AS q)", "SELECT q.x FROM (a AS q),c",
-		"SELECT b.x AS q FROM a LEFT JOIN c ON q JOIN b", "SELECT * FROM (SELECT x,x FROM a) s,b", "SELECT 1 FROM a 'LEFT' JOIN b",
+		"SELECT y FROM (SELECT y FROM a UNION ALL SELECT z FROM a, b)", "SELECT 1 FROM a LEFT JOIN b ON a.x = b.x", "SELECT * FROM c RIGHT JOIN c USING (x, w)",
+		"SELECT * FROM (SELECT y FROM a, b)", "SELECT rowid FROM v,a", "SELECT s.* FROM (SELECT x,x FROM a) s,b",
+		"SELECT 1 FROM a t LEFT JOIN b", "SELECT 1 FROM (a,b) q, c", "SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)",
+		"INSERT INTO a(x) SELECT z FROM a,b", "SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d LEFT JOIN v ON t.x) JOIN a t",
+		"CREATE VIEW w2(p) AS SELECT * FROM (a, b) x JOIN (c, d) USING (zz)", "SELECT rowid FROM a,v",
+		"SELECT b.x AS q FROM a LEFT JOIN c ON q JOIN b", "SELECT * FROM (SELECT x,x FROM a) s,b",
 		"SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d JOIN v ON t.x RIGHT JOIN d e) JOIN a t", "SELECT 1 FROM a WHERE (SELECT 1 FROM b LEFT JOIN c ON a.x JOIN d)",
-		`SELECT "(subquery-2)".x FROM (SELECT 1 x),(SELECT 2 x)`, "SELECT 1 FROM a JOIN b ON a.k=c.x JOIN c", "SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON d.p JOIN d",
+		`SELECT "(subquery-2)".x FROM (SELECT 1 x),(SELECT 2 x)`, "SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON d.p JOIN d",
 	} {
 		if !refused[s] {
 			t.Errorf("%s: not refused", s)
@@ -139,4 +141,182 @@ func TestJoinNames(t *testing.T) {
 			}
 		}
 	}
+}
+
+// starSetup has tables of a few rows with equal values of several types, so that
+// the order of the loops shows in that of the rows.
+func starSetup() string {
+	s := `CREATE TABLE t1(a, b, c);
+CREATE TABLE t2(a, b, c);
+CREATE INDEX t2b ON t2(b);
+CREATE TABLE t3(k INTEGER PRIMARY KEY, a INT, b, c);
+CREATE INDEX t3ab ON t3(a, b);
+CREATE TABLE t4(k INTEGER PRIMARY KEY, a INT UNIQUE, b, c TEXT);
+CREATE TABLE t5(a INT, b TEXT, c TEXT COLLATE NOCASE);
+CREATE INDEX t5c ON t5(c);
+CREATE INDEX t5abc ON t5(a, b, c);
+CREATE TABLE t6(k INTEGER PRIMARY KEY, a, b TEXT, c);
+CREATE TABLE t7(a, b, c);
+CREATE TABLE e(a, b);
+`
+	r := rand.New(rand.NewSource(3))
+	vals := []string{"1", "2", "3", "1", "2", "4", "'a'", "'B'", "'1'", "NULL", "2.0", "'b'"}
+	v := func() string { return vals[r.Intn(len(vals))] }
+	for i := range 7 {
+		for _, t := range []string{"t1", "t2", "t5", "t7"} {
+			s += fmt.Sprintf("INSERT INTO %s VALUES(%s, %s, %s);\n", t, v(), v(), v())
+		}
+		for _, t := range []string{"t3", "t4", "t6"} {
+			s += fmt.Sprintf("INSERT OR IGNORE INTO %s VALUES(%d, %s, %s, %s);\n", t, i+1, v(), v(), v())
+		}
+	}
+	return s
+}
+
+// TestInnerJoins compares the plans and rows of inner joins of tables.
+func TestInnerJoins(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	many := func(n int) string {
+		s := "SELECT 1 FROM e x0"
+		for i := 1; i < n; i++ {
+			s += fmt.Sprintf(", e x%d", i)
+		}
+		return s
+	}
+	comparePlans(t, starSetup(), []string{
+		"SELECT * FROM t1, t2", "SELECT * FROM t1, e", "SELECT * FROM t1, t2, e", "SELECT * FROM t1, t2, t3, t6", many(64),
+		"SELECT * FROM t1 JOIN t2 ON t1.a = t2.b", "SELECT * FROM t2 JOIN t1 ON t1.a = t2.b", "SELECT * FROM t1 CROSS JOIN t2 WHERE t2.a = t1.b", "SELECT * FROM t2 CROSS JOIN t1 WHERE t1.a = t2.b",
+		"SELECT * FROM t1 CROSS JOIN t3 JOIN t4 WHERE t3.k = t4.a AND t1.a = t4.k", "SELECT * FROM t1, t3 CROSS JOIN t4, t6 WHERE t6.k = t3.a AND t1.b = t6.a AND t4.k = t1.a",
+		"SELECT * FROM t1 JOIN t3 USING (a, b)", "SELECT * FROM t1 NATURAL JOIN t5", "SELECT b, t1.a, t3.a FROM t3 JOIN t1 USING (b) JOIN t2 USING (b)",
+		// The index, or the one made for the query.
+		"SELECT * FROM t1 JOIN t7 ON t1.a = t7.b", "SELECT t1.a FROM t1 JOIN t7 ON t1.a = t7.b AND t7.a = 1", "SELECT * FROM t1 JOIN t7 ON t1.a = t7.b COLLATE nocase", "SELECT * FROM t1 JOIN t5 ON t1.a = t5.c", "SELECT t5.a, t1.c FROM t1, t5 WHERE t5.a = t1.a AND t5.b > t1.b",
+		"SELECT * FROM t1, t3 WHERE t3.k > t1.a", "SELECT * FROM t1, t3 WHERE t3.k BETWEEN t1.a AND t1.b", "SELECT * FROM t1, t3 WHERE t3.k IN (t1.a, t1.b, 3)", "SELECT * FROM t1, t2 WHERE t2.b > t1.a AND t2.b < 'b'", "SELECT * FROM t1, t2 WHERE t2.b LIKE 'b%' AND t1.a = t2.a",
+		"SELECT * FROM t1, t3 WHERE (t3.a, t3.b) = (t1.a, t1.b)", "SELECT * FROM t1, t3 WHERE (t3.a, t3.b) > (t1.a, t1.b)", "SELECT * FROM t1, t2, t6 WHERE (t1.a, t1.b) = (t6.k, 1) AND t2.a = t1.a",
+		// What follows from several equalities.
+		"SELECT * FROM t3, t4 WHERE t3.a = t4.a AND t4.a = 1", "SELECT * FROM t1, t7, t2 WHERE t1.a = t7.a AND t7.a = t2.a AND t2.a = 1", "SELECT * FROM t1 x CROSS JOIN t1 y CROSS JOIN t1 z WHERE x.a = y.a AND y.a = z.a AND z.a IN (1, 2)",
+		"SELECT * FROM t3 CROSS JOIN t4 WHERE t3.a = t4.a AND t4.a IN (SELECT a FROM t2)", "SELECT * FROM t3 CROSS JOIN t4 WHERE t3.a IS t4.a AND t4.a IS 2", "SELECT * FROM t3 x CROSS JOIN t3 y WHERE x.a = y.a AND y.a = 2 AND y.b = x.b",
+		"SELECT * FROM t1, t2 WHERE t1.a = t2.c OR t2.c = t1.a", "SELECT * FROM t1, t2 WHERE t1.a = t2.c OR t1.b = t2.c", "SELECT * FROM t1, t2 WHERE t1.a = t2.c OR t1.a = t2.a", "SELECT * FROM t1, t2 WHERE t1.a = 1 OR t1.a = 2",
+		"SELECT * FROM t1 CROSS JOIN t7 WHERE (t7.b, t7.b) IN (SELECT a, b FROM t2) AND t1.a = t7.b",
+		"SELECT * FROM t1, t2 WHERE 0", "SELECT * FROM t1, t2 WHERE (1, 1) = (1, 1) AND t1.a = 1", "SELECT * FROM t1, t2 WHERE t1.a = 1 AND t2.b = 2 LIMIT 3 OFFSET 1",
+		// A table that others are joined to.
+		"SELECT * FROM t1, t6, t3, t4, t2 WHERE t1.a = t6.k AND t1.b = t3.k AND t1.c = t4.k AND t2.b = t1.a", "SELECT * FROM t3, t4, t6, t1 WHERE t1.a = t3.k AND t1.b = t4.k AND t1.c = t6.k",
+		"SELECT * FROM t7, t2, t5, t6 CROSS JOIN t1, t3 WHERE t7.a = t2.a AND t7.b = t5.a AND t7.c = t6.a AND t3.b = t7.a AND t1.a = t7.a", "SELECT * FROM t1, t1 x, t1 y, t1 z, t7 WHERE t1.a = x.a AND t1.b = y.a AND t1.c = z.a AND t7.a = t1.a",
+		// Elsewhere than at the top.
+		"SELECT (SELECT t1.b FROM t1, t2 WHERE t1.a = t2.b AND t2.a = t6.a) FROM t6", "SELECT * FROM t6 WHERE a IN (SELECT t1.a FROM t1, t2 WHERE t1.b = t2.b)", "SELECT * FROM t6 WHERE EXISTS (SELECT 1 FROM t1, t2 WHERE t1.a = t6.k AND t2.b = t6.a)",
+		"SELECT t1.a FROM t1, t2 UNION ALL SELECT t3.k FROM t3, t4 WHERE t3.k = t4.a", "INSERT INTO e SELECT t1.a, t3.b FROM t1, t3 WHERE t1.a = t3.k", "UPDATE t7 SET c = (SELECT t1.a FROM t1, t3 WHERE t3.k = t7.a AND t1.a = t3.b)", "DELETE FROM t7 WHERE a IN (SELECT t1.a FROM t1, t2 WHERE t1.a = t2.b)",
+	})
+	compareWrites(t, starSetup(), []string{
+		many(65), many(65) + " ORDER BY 1", many(65) + " WHERE (SELECT zz)", "SELECT count(*)" + many(65)[8:], "SELECT 1 FROM t1 WHERE a IN (" + many(65) + ")",
+		"SELECT 1 FROM t1, t2 WHERE t1.a = t2.b COLLATE zz AND t1.b = 1 COLLATE yy", "SELECT 1 FROM t1, t2 WHERE (t1.a, 1) = t2.b", "SELECT 1 FROM t1, t2 LIMIT 1.5",
+		// Which query an aggregate belongs to.
+		"SELECT 1 FROM t1, t2 WHERE (SELECT sum(t2.b) FROM t3)", "SELECT 1 FROM t1, t2 WHERE (SELECT (SELECT sum(t2.b) FROM t6) FROM t3)", "SELECT 1 FROM t1, t2 WHERE (SELECT sum(t2.b + t3.b) FROM t3 ORDER BY zz)",
+		"SELECT t1.a COLLATE zz FROM t1, t2 WHERE t1.a = t2.a COLLATE yy",
+	}, func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
+	db := sqlitecli.NewDB(t, starSetup())
+	for _, s := range []string{
+		"SELECT * FROM t1, t2 ORDER BY t1.a", "SELECT DISTINCT t1.a FROM t1, t2", "SELECT count(*) FROM t1, t2", "SELECT * FROM t1, t2 GROUP BY t1.a", "SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a",
+		"SELECT (SELECT sum(t2.b) FROM t1, t2) FROM t6", "SELECT 1 FROM t6 WHERE (SELECT sum(t2.b + t6.b) FROM t1, t2)", "SELECT * FROM t1 JOIN t3 ON t1.a = t3.k OR t1.b = t3.k",
+	} {
+		expectRefused(t, db, s, "joins")
+	}
+}
+
+var (
+	joinFrom  = flag.Int("joinfrom", 0, "first seed of TestInnerJoinsRandom")
+	joinSeeds = flag.Int("joinseeds", 8, "number of seeds of TestInnerJoinsRandom")
+)
+
+// TestInnerJoinsRandom compares random inner joins of two to eight tables.
+func TestInnerJoinsRandom(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	for seed := *joinFrom; seed < *joinFrom+*joinSeeds; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			g := joinGen{rand.New(rand.NewSource(int64(seed)))}
+			var stmts []string
+			for range 80 {
+				stmts = append(stmts, g.query())
+			}
+			comparePlans(t, starSetup(), stmts)
+		})
+	}
+}
+
+// joinGen makes random joins of the tables of starSetup.
+type joinGen struct{ *rand.Rand }
+
+func (g joinGen) pick(s ...string) string { return s[g.Intn(len(s))] }
+
+func (g joinGen) query() string {
+	n := 2 + g.Intn(3)
+	if g.Intn(3) == 0 {
+		n = 4 + g.Intn(5)
+	}
+	var from string
+	var tabs, where []string
+	col := func(t string) string { return t + "." + g.pick("a", "b", "c", "a", "b", "c", "rowid") }
+	value := func() string { return g.pick("1", "2", "3", "'a'", "'b'", "2.0", "'1'", "NULL") }
+	// cond is a condition on x, and on y too when it is not empty.
+	cond := func(x, y string) string {
+		c := col(x)
+		if y == "" {
+			switch g.Intn(6) {
+			case 0:
+				return c + g.pick(" < ", " > ", " <= ", " >= ") + value()
+			case 1:
+				return c + " IN (" + value() + ", " + value() + ")"
+			case 2:
+				return c + g.pick(" IS NULL", " IS NOT NULL", " LIKE 'b%'", " GLOB 'a*'")
+			}
+			return c + " = " + value()
+		}
+		switch g.Intn(12) {
+		case 0:
+			return c + g.pick(" < ", " > ", " <= ", " >= ", " <> ", " IS ") + col(y)
+		case 1:
+			return c + " BETWEEN " + col(y) + " AND " + g.pick(col(y), value())
+		case 2:
+			return c + " IN (" + col(y) + ", " + value() + ")"
+		case 3:
+			return "(" + c + ", " + col(x) + ") = (" + col(y) + ", " + g.pick(col(y), value()) + ")"
+		case 4:
+			return c + " = " + col(y) + " + 0"
+		}
+		return c + " = " + col(y)
+	}
+	for i := range n {
+		tab, name := g.pick("t1", "t2", "t3", "t4", "t5", "t6", "t7"), fmt.Sprintf("x%d", i)
+		if i > 0 {
+			from += g.pick(", ", " JOIN ", " JOIN ", " INNER JOIN ", ", ", " JOIN ", " CROSS JOIN ")
+		}
+		from += tab + " " + name
+		if i > 0 && g.Intn(3) == 0 {
+			from += " ON " + cond(name, g.pick(tabs...))
+		}
+		tabs = append(tabs, name)
+	}
+	if n > 3 && g.Intn(3) > 0 {
+		fact := g.pick(tabs...)
+		for _, x := range tabs {
+			if x != fact {
+				where = append(where, col(fact)+" = "+col(x))
+			}
+		}
+	}
+	for range g.Intn(4) {
+		where = append(where, cond(g.pick(tabs...), g.pick("", g.pick(tabs...))))
+	}
+	for i := 0; n > 4 && i < n; i++ { // not too many rows
+		where = append(where, tabs[i]+".rowid < 4")
+	}
+	s := "SELECT " + g.pick("*", col(g.pick(tabs...)), col(g.pick(tabs...))+", "+col(g.pick(tabs...)), "x1.*") + " FROM " + from
+	if where != nil {
+		s += " WHERE " + strings.Join(where, " AND ")
+	}
+	if g.Intn(8) == 0 {
+		s += " LIMIT 5"
+	}
+	return s
 }

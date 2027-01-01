@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
@@ -62,6 +63,7 @@ type whereClause struct {
 	// tabs are the tables to loop over (WhereInfo.pTabList).
 	tabs  []*source
 	terms []term
+	nBase int // the terms from here on are virtual
 	top   bool
 	or    bool
 	// outer is pOuter: the clause the OR term of this AND clause is in,
@@ -267,6 +269,7 @@ func (w *whereClause) split(e *parse.Expr) {
 	}
 	// whereClauseInsert stores the term without a COLLATE on top.
 	w.terms = append(w.terms, term{e: skipCollate(e), parent: -1})
+	w.nBase = len(w.terms)
 }
 
 // add inserts a virtual term; with parent >= 0 it is marked as that term's
@@ -385,6 +388,7 @@ restart:
 			for k := range n {
 				x := w.c.newNode(parse.Expr{Op: e.Op, Left: fieldExpr(e.Left, k), Right: fieldExpr(e.Right, k)})
 				w.terms = append(w.terms, term{e: x, parent: -1, slice: true})
+				w.nBase = len(w.terms)
 				if err := w.analyze(len(w.terms) - 1); err != nil {
 					return err
 				}
@@ -600,33 +604,39 @@ func (w *whereClause) combineDisjuncts(one, two term) error {
 // in order; the left side is a copy of the first, under a COLLATE when its
 // own collation is not the comparison's. The column is one of the tables tabs.
 func (w *whereClause) orToIN(orWc *whereClause, tabs uint64) *parse.Expr {
-	var first *parse.Expr
-	var coll collation
+	var in []*parse.Expr // the alternatives with the column on the left
+	var col *parse.Expr
+	// Both sides of the first alternative may be columns of tabs: the second
+	// try is with the column of another table.
+	for try := 0; try < 2 && in == nil; try++ {
+		i := slices.IndexFunc(orWc.terms, func(t term) bool {
+			return w.leftMask(&t)&tabs != 0 && (col == nil || !t.ownCol(col.Cursor))
+		})
+		if i < 0 {
+			return nil
+		}
+		col = orWc.terms[i].col()
+		for _, t := range orWc.terms[i:] {
+			if !t.ownCol(col.Cursor) {
+				continue
+			}
+			if aff := affinity(t.e.Right); t.col().ColIdx != col.ColIdx || aff != 0 && aff != affinity(t.e.Left) {
+				in = nil
+				break
+			}
+			in = append(in, t.e)
+		}
+	}
+	if in == nil {
+		return nil
+	}
+	first, coll := in[0], w.c.compareCollSeq(in[0])
 	var list []*parse.Expr
-	for _, ot := range orWc.terms {
-		// A constant that is a column of an outer query on the left leaves
-		// the comparison to its commuted copy.
-		if ot.virtual && w.leftMask(&orWc.terms[ot.parent])&tabs != 0 || w.leftMask(&ot)&tabs == 0 {
-			continue
-		}
-		e := ot.e
-		l := skipCollate(e.Left)
-		if first != nil && !isColumn(skipCollate(first.Left), l.Cursor, l.ColIdx) {
-			return nil
-		}
-		if ar := affinity(e.Right); ar != 0 && ar != affinity(e.Left) {
-			return nil
-		}
-		k := w.c.compareCollSeq(e)
-		if first == nil {
-			first, coll = e, k
-		} else if !parse.EqualName(k.name, coll.name) {
+	for _, e := range in {
+		if !parse.EqualName(w.c.compareCollSeq(e).name, coll.name) {
 			return nil
 		}
 		list = append(list, e.Right.Copy())
-	}
-	if first == nil {
-		return nil
 	}
 	left := first.Left.Copy()
 	if coll.name != "" && !parse.EqualName(w.c.collSeq(left).name, coll.name) {
@@ -827,9 +837,10 @@ func cstring(s string) string {
 // disable is disableTerm. A LIKE reached through its range terms gets
 // TERM_LIKECOND instead of TERM_CODED, and is still tested, in an index loop
 // only on the pass over the BLOBs: a range holds strings and BLOBs alike, which
-// the LIKE tells apart.
-func (w *whereClause) disable(i int) {
-	for nLoop := 0; !w.terms[i].coded; nLoop++ {
+// the LIKE tells apart. A term that reads a table whose loop is inside that of l
+// stays.
+func (w *whereClause) disable(l *whereLevel, i int) {
+	for nLoop := 0; !w.terms[i].coded && w.terms[i].prereqAll&l.notReady == 0; nLoop++ {
 		if nLoop > 0 && w.terms[i].like {
 			w.terms[i].likeCond = true
 			return

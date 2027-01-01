@@ -74,11 +74,11 @@ func (r *resolver) function(e *parse.Expr) error {
 func (r *resolver) ownAgg(e *parse.Expr) {
 	owner := r
 	e.AggDepth = 0
-	if r.c.tab == nil || !readsCursor(e, r.c.cur) {
+	if !r.c.readBy(e) {
 		depth := 0
 		for o := r.c.outer; o != nil; o = o.next {
 			depth += 1 + o.nested
-			if o.tab != nil && readsCursor(e, o.cur) {
+			if o.readBy(e) {
 				owner, e.AggDepth = o.r, depth
 				break
 			}
@@ -92,6 +92,11 @@ func (r *resolver) ownAgg(e *parse.Expr) {
 	default:
 		owner.orderAgg = true
 	}
+}
+
+// readBy reports whether e reads one of the tables of s.
+func (s *scope) readBy(e *parse.Expr) bool {
+	return slices.ContainsFunc(s.sources(), func(src *source) bool { return readsCursor(e, src.cur) })
 }
 
 // isProbability is whether exprProbability takes e: a literal with a

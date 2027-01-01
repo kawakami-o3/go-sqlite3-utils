@@ -693,11 +693,11 @@ func TestUnsupported(t *testing.T) {
 		"SELECT 'a' REGEXP 'a'",
 		"SELECT 'a' -> 'a'",
 		"SELECT CURRENT_TIME",
-		"SELECT q.a FROM p, p AS q",
+		"SELECT DISTINCT q.a FROM p, p AS q",
 		"SELECT * FROM pragma_table_info('p')",
 		"SELECT * FROM sqlite_temp_master",
 		"SELECT * FROM temp.sqlite_schema",
-		"SELECT * FROM p NATURAL JOIN p",
+		"SELECT * FROM p NATURAL LEFT JOIN p",
 	}
 	for _, q := range queries {
 		_, _, err := query(t, db, q)
