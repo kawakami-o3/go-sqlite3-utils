@@ -516,7 +516,10 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if q.prior != nil {
 		return c.codeCompound(q, d)
 	}
-	if q.rest != nil {
+	if q.rest != nil && !q.plainJoin() {
+		if len(q.sources()) > bms {
+			return errTooManyTables
+		}
 		return errJoin
 	}
 	if err := c.flatten(q); err != nil {
@@ -635,6 +638,10 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 // which sqlite3WhereBegin gives up.
 func (c *compiler) beginWhere(where *parse.Expr) *whereClause {
 	w := c.newWhere()
+	if len(w.tabs) > bms {
+		c.fail(errTooManyTables)
+		return nil
+	}
 	if where != nil {
 		w.split(where)
 		if err := w.analyzeAll(); err != nil {
@@ -957,7 +964,7 @@ func isJump(op vdbe.Opcode) bool {
 		vdbe.OpIdxLE, vdbe.OpIfNotZero, vdbe.OpIfPos, vdbe.OpDecrJumpZero,
 		vdbe.OpSeekLT, vdbe.OpSeekLE, vdbe.OpFound, vdbe.OpNotFound, vdbe.OpGosub,
 		vdbe.OpRowSetTest, vdbe.OpJump, vdbe.OpNoConflict,
-		vdbe.OpIdxGT, vdbe.OpIdxLT, vdbe.OpIdxGE, vdbe.OpIfNoHope, vdbe.OpFilter:
+		vdbe.OpIdxGT, vdbe.OpIdxLT, vdbe.OpIdxGE, vdbe.OpIfNoHope, vdbe.OpFilter, vdbe.OpIfEmpty:
 		return true
 	}
 	return false

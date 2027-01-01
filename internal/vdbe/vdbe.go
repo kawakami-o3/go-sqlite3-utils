@@ -152,6 +152,7 @@ const (
 	OpReopenIdx
 	OpElseEq
 	OpPermutation
+	OpIfEmpty
 )
 
 var opNames = [...]string{
@@ -290,6 +291,7 @@ var opNames = [...]string{
 	OpReopenIdx:     "ReopenIdx",
 	OpElseEq:        "ElseEq",
 	OpPermutation:   "Permutation",
+	OpIfEmpty:       "IfEmpty",
 }
 
 func (o Opcode) String() string {
@@ -654,6 +656,16 @@ func (vm *VM) step() (bool, error) {
 				}
 				break
 			}
+			if err := c.bt.First(); err != nil {
+				return false, err
+			}
+			c.invalidate()
+			if c.bt.Eof() {
+				vm.pc = op.P2
+			}
+		case OpIfEmpty:
+			// The cursor was just opened: it is on no row yet.
+			c := vm.cursors[op.P1]
 			if err := c.bt.First(); err != nil {
 				return false, err
 			}
