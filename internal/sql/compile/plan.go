@@ -295,9 +295,9 @@ func (p *planner) indexes(src *source) []*schema.Index {
 }
 
 // rowEstimate is nRowLogEst of the table.
-func (s *source) rowEstimate() int {
-	if s.co != nil {
-		return s.co.nRow
+func (c *compiler) rowEstimate(s *source) int {
+	if n, ok := c.subRows[s.tab]; ok {
+		return n
 	}
 	return rowLogEst
 }
@@ -795,7 +795,7 @@ func (p *planner) addAll() {
 // automatic indexes, the full scan and the searches by rowid, then for each
 // index its scan and its searches.
 func (p *planner) addBtree(wc *whereClause, base wloop) {
-	src, rows := base.src, base.src.rowEstimate()
+	src, rows := base.src, p.c.rowEstimate(base.src)
 	if p.orSet == nil && !p.orSub {
 		p.addAutoIndexes(wc, base)
 	}
@@ -836,13 +836,13 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 // can only be chosen for a query that runs more than once, but it takes a place
 // in the list of loops that a later one may take over.
 func (p *planner) addAutoIndexes(wc *whereClause, base wloop) {
-	src, rows := base.src, base.src.rowEstimate()
+	src, rows := base.src, p.c.rowEstimate(base.src)
 	if src.subCorrelated {
 		return
 	}
 	rLogSize := estLog(rows)
 	setup := 28
-	if src.co != nil {
+	if src.sub != nil {
 		setup = -25
 	}
 	for i := range wc.terms {
@@ -1216,7 +1216,7 @@ func (p *planner) outputAdjust(wc *whereClause, l *wloop) {
 			}
 		}
 	}
-	l.nOut = min(l.nOut, l.src.rowEstimate()-iReduce)
+	l.nOut = min(l.nOut, p.c.rowEstimate(l.src)-iReduce)
 }
 
 // patternLength is estLikePatternLength: the most characters other than
@@ -1599,9 +1599,8 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 		nKey = len(ix.Cols)
 		orderDistinct = ix.Unique
 	}
-	if src.co != nil {
-		src.matchSubOrder(terms, mode, sat)
-		return false, false
+	if src.sub != nil {
+		return false, src.matchSubOrder(terms, mode, sat)
 	}
 	revSet := false
 	for j := 0; j <= nKey; j++ {

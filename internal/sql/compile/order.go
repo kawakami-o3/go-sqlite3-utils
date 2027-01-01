@@ -244,7 +244,7 @@ func exprCompare(a, b *parse.Expr) int {
 		if a.ColIdx != b.ColIdx || (a.Op == parse.OpTruth && a.Not != b.Not) {
 			return 2
 		}
-		if (a.Op == parse.OpColumn || a.Op == opAggColumn) && a.Cursor != b.Cursor {
+		if (a.Op == parse.OpColumn || a.Op == opAggColumn || a.Op == opIfNullRow) && a.Cursor != b.Cursor {
 			return 2
 		}
 	}
@@ -502,6 +502,12 @@ func (c *compiler) generateSortTail(s *sortCtx, o *selOut) {
 			c.emit(vdbe.Op{Opcode: vdbe.OpAddImm, P1: iLimit, P2: -1})
 		}
 	}
+	if o.dest.kind == destTable {
+		r := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iSortTab, P2: nKey + bSeq, P3: r})
+		c.insertRow(o.dest, r)
+		nColumn = 0
+	}
 	iCol := nKey + bSeq - 1
 	for _, k := range obCol {
 		if k == 0 {
@@ -516,7 +522,9 @@ func (c *compiler) generateSortTail(s *sortCtx, o *selOut) {
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: iSortTab, P2: iRead, P3: regRow + i})
 	}
-	c.codeRow(o.dest, nColumn)
+	if nColumn > 0 {
+		c.codeRow(o.dest, nColumn)
+	}
 	c.resolveLabel(cont)
 	if s.useSorter {
 		c.emit(vdbe.Op{Opcode: vdbe.OpSorterNext, P1: s.cursor, P2: addr})

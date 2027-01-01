@@ -61,11 +61,13 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool)
 		return
 	}
 	switch {
-	case e.Op == parse.OpColumn || e.Op == opAggColumn:
+	case e.Op == parse.OpColumn || e.Op == opAggColumn || e.Op == opIfNullRow:
 		if slices.ContainsFunc(c.sources(), func(s *source) bool { return s.cur == e.Cursor }) {
 			c.aggColumn(a, e)
 		}
-		return
+		if e.Op != opIfNullRow {
+			return
+		}
 	case e.Has(parse.FlagAgg) && !inArgs && e.AggDepth == depth && e.AggInfo == nil:
 		i := 0
 		for i < len(a.funcs) && exprCompare(a.funcs[i].e, e) != 0 {
@@ -97,11 +99,15 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool)
 	}
 }
 
-// aggColumn is findOrCreateAggInfoColumn.
+// aggColumn is findOrCreateAggInfoColumn. An opIfNullRow is a column of its own
+// each time.
 func (c *compiler) aggColumn(a *aggInfo, e *parse.Expr) {
-	e.Op, e.AggInfo = opAggColumn, a
+	column := e.Op != opIfNullRow
+	if e.AggInfo = a; column {
+		e.Op = opAggColumn
+	}
 	for i, col := range a.cols {
-		if col.e.ColIdx == e.ColIdx && col.e.Cursor == e.Cursor {
+		if column && col.e.ColIdx == e.ColIdx && col.e.Cursor == e.Cursor {
 			e.Agg = i
 			return
 		}
@@ -383,7 +389,12 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 		if t.col > 0 {
 			// The result column the term is a copy of reads the key.
 			x := q.cols[t.col-1].Expr
-			if b := skipCollate(x); b.Op != opAggColumn && b.Op != opRegister {
+			b := skipCollate(x)
+			for b.Op == opIfNullRow {
+				x = b.Left
+				b = skipCollate(x)
+			}
+			if b.Op != opAggColumn && b.Op != opRegister {
 				toRegister(x, aMem+j)
 			}
 		}
@@ -493,7 +504,7 @@ func (c *compiler) constOrGroupBy(e *parse.Expr, group []orderTerm) bool {
 		}
 	}
 	switch e.Op {
-	case parse.OpSelect, parse.OpExists:
+	case parse.OpSelect, parse.OpExists, opIfNullRow:
 		return false
 	case parse.OpColumn, opAggColumn:
 		return e.Fixed != nil

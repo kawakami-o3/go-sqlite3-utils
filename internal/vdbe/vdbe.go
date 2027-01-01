@@ -365,7 +365,7 @@ type cursor struct {
 	bt     *btree.Cursor
 	root   int        // the root page of bt
 	ki     *KeyInfo   // set with bt for an index
-	eph    *ephemeral // set for OP_OpenEphemeral of a rowid table, in place of bt
+	eph    *ephemeral // set for OP_OpenEphemeral of a table, in place of bt
 	index  *index     // set for OP_OpenEphemeral of an index
 	sorter *sorter    // set for OP_SorterOpen
 	// pseudo is the register holding the row of an OP_OpenPseudo cursor.
@@ -653,6 +653,7 @@ func (vm *VM) step() (bool, error) {
 				break
 			}
 			if c.eph != nil {
+				c.invalidate()
 				if c.eph.first(); c.eph.eof() {
 					vm.pc = op.P2
 				}
@@ -686,6 +687,7 @@ func (vm *VM) step() (bool, error) {
 				break
 			}
 			if c.eph != nil {
+				c.invalidate()
 				if c.eph.next(); !c.eph.eof() {
 					vm.pc = op.P2
 				}
@@ -833,16 +835,19 @@ func (vm *VM) step() (bool, error) {
 			vm.regs[op.P3] = record.IntValue(v)
 		case OpNullRow:
 			// The cursor is on no row: its columns read as NULL until it
-			// moves, and there is no next one. It may not be open yet.
+			// moves, and there is no next one. It may not be open yet. With P2,
+			// it stands for a co-routine, which is on a row.
 			c := vm.cursors[op.P1]
 			if c == nil {
 				c = &cursor{}
 				vm.cursors[op.P1] = c
 			}
 			c.invalidate()
-			c.nullRow = true
+			c.nullRow = op.P2 == 0
 			if c.bt != nil {
 				c.bt.Clear()
+			} else if c.eph != nil {
+				c.eph.end()
 			} else if c.index != nil {
 				c.index.b, c.index.i = len(c.index.blocks), 0
 			}

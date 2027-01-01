@@ -32,6 +32,9 @@ type source struct {
 	// nColUsed is the P4 of OpenRead (colUsed).
 	nColUsed int
 	sub      *query // the SELECT of a view or subquery, or nil
+	// fill is the subroutine that puts the rows of sub in the ephemeral table
+	// of cur, or nil.
+	fill *subRtn
 	// subCorrelated is fg.isCorrelated: sub reads a query around this one.
 	subCorrelated bool
 	// join is how the table is joined to those to the left of it, and using
@@ -48,14 +51,16 @@ func (s *scope) sources() []*source {
 	return append([]*source{&s.source}, s.rest...)
 }
 
-// plainJoin reports whether q is a join that can be coded: of tables, without a
-// RIGHT or FULL JOIN.
+// plainJoin reports whether q can be coded: it is no RIGHT or FULL JOIN.
 func (q *query) plainJoin() bool {
-	return !slices.ContainsFunc(q.sources(), func(s *source) bool { return s.sub != nil || s.join&parse.JoinRight != 0 })
+	return !slices.ContainsFunc(q.sources(), func(s *source) bool { return s.join&parse.JoinRight != 0 })
 }
 
 // left reports whether s is on the right of a LEFT JOIN.
 func (s *source) left() bool { return s.join&parse.JoinLeft != 0 }
+
+// outer reports whether s is on the right of an outer join.
+func (s *source) outer() bool { return s.join&parse.JoinOuter != 0 }
 
 // accepts is constraintCompatibleWithOuterJoin: whether the term e may choose
 // the rows of s. For the table of a LEFT JOIN, only its ON clause does.
@@ -63,14 +68,12 @@ func (s *source) accepts(e *parse.Expr) bool {
 	return !s.left() || e.Has(parse.FlagOuterON) && e.Join == s.cur
 }
 
-// reduceJoins is the outer join strength reduction (tag-select-0220): a LEFT
+// reduceJoin is the outer join strength reduction (tag-select-0220): a LEFT
 // JOIN whose row of NULLs the WHERE never lets through is an inner join.
-func (q *query) reduceJoins() {
-	for _, s := range q.rest {
-		if s.left() && impliesNonNullRow(q.where, s.cur) {
-			s.join &^= parse.JoinLeft | parse.JoinOuter
-			unsetJoinExpr(q.where, s.cur)
-		}
+func (q *query) reduceJoin(s *source) {
+	if s.left() && impliesNonNullRow(q.where, s.cur) {
+		s.join &^= parse.JoinLeft | parse.JoinOuter
+		unsetJoinExpr(q.where, s.cur)
 	}
 }
 
@@ -116,10 +119,12 @@ func needsRow(e *parse.Expr, cur int) bool {
 
 // unsetJoinExpr is unsetJoinExpr: the ON clause of the table of cursor cur is
 // that of an inner join, and the columns of the table are NULL only if they
-// have a NULL. Like sqlite3, it does not look into lists but for arguments.
+// have a NULL. With cur -1, e is no longer part of any ON clause. Like sqlite3, it does not look into lists but for arguments.
 func unsetJoinExpr(e *parse.Expr, cur int) {
 	for ; e != nil; e = e.Right {
-		if e.Has(parse.FlagOuterON) && e.Join == cur {
+		if cur < 0 {
+			e.Flags &^= parse.FlagsON
+		} else if e.Has(parse.FlagOuterON) && e.Join == cur {
 			e.Flags = e.Flags&^parse.FlagsON | parse.FlagInnerON
 		}
 		if e.Op == parse.OpColumn && e.Cursor == cur {

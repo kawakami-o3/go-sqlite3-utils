@@ -18,7 +18,7 @@ type rowSource struct {
 // rest of it, as the parser of sqlite3 does in sqlite3MultiValues.
 func (c *compiler) codeCoroutines(refs []*parse.TableRef) error {
 	for _, ref := range refs {
-		co := &coroutine{yield: c.newReg(), start: c.addr() + 1, nRow: 200}
+		co := &coroutine{yield: c.newReg(), start: c.addr() + 1}
 		c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: co.yield, P3: co.start})
 		first := ref.Sub
 		// Two registers before the row are for an INSERT to use.

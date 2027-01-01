@@ -118,6 +118,19 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		c.emit(vdbe.Op{Opcode: vdbe.OpBlob, P1: len(b), P2: target, P4: b})
 	case opRegister:
 		return e.Cursor
+	case opIfNullRow:
+		if e.AggInfo != nil {
+			if r := c.codeAggColumn(e, target); r != 0 {
+				return r
+			}
+		}
+		skip := c.emit(vdbe.Op{Opcode: vdbe.OpIfNullRow, P1: e.Cursor, P3: target})
+		// The NULL would overwrite the register of a constant.
+		ok := c.okConstFactor
+		c.okConstFactor = false
+		c.code(e.Left, target)
+		c.okConstFactor = ok
+		c.jumpHere(skip)
 	case parse.OpCast:
 		c.code(e.Left, target)
 		c.emit(vdbe.Op{Opcode: vdbe.OpCast, P1: target, P2: int(affinityType(e.Text))})

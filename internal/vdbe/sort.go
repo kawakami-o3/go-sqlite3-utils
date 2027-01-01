@@ -246,6 +246,9 @@ func (vm *VM) decodeRow(c *cursor) error {
 		if !c.index.eof() {
 			c.row = c.index.cur().vals
 		}
+	case c.eph != nil:
+		row := c.eph.rows[c.eph.idx]
+		c.row, c.rec = nil, record.NewRow(row, row[0])
 	case c.pseudo != 0:
 		row, err := record.Decode(vm.regs[c.pseudo].Bytes)
 		if err != nil {
@@ -354,6 +357,9 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		if c.index != nil {
 			c.index.last()
 			empty = c.index.eof()
+		} else if c.eph != nil {
+			c.eph.last()
+			empty = c.eph.eof()
 		} else {
 			if err := c.bt.Last(); err != nil {
 				return true, err
@@ -368,6 +374,12 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		c.invalidate()
 		if c.index != nil {
 			if c.index.prev(); !c.index.eof() {
+				vm.pc = op.P2
+			}
+			break
+		}
+		if c.eph != nil {
+			if c.eph.prev(); !c.eph.eof() {
 				vm.pc = op.P2
 			}
 			break

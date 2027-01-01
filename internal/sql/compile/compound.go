@@ -131,6 +131,7 @@ func (q *query) unionLimitOne() bool {
 
 // codeCompound is multiSelect.
 func (c *compiler) codeCompound(q *query, to *selDest) error {
+	c.openTable(to, len(q.cols))
 	if q.sel.MultiValue {
 		return c.codeMultiValue(q, to)
 	}
