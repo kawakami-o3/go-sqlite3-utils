@@ -103,7 +103,7 @@ func (w *whereClause) usage(e *parse.Expr) uint64 {
 
 func (w *whereClause) addUsage(m *uint64) func(e *parse.Expr) bool {
 	return func(e *parse.Expr) bool {
-		if e.Op == parse.OpColumn && e.Fixed == nil {
+		if e.Op == parse.OpColumn && e.Fixed == nil || e.Op == opIfNullRow {
 			*m |= w.mask(e.Cursor)
 		}
 		return true

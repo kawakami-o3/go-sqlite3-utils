@@ -10,16 +10,14 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
-// A view or subquery in FROM that is not flattened is a co-routine: its code
-// comes first and yields a row at a time, which the loop of the outer query
-// reads from registers.
-//
-// sqlite3 also passes the estimated number of rows (nSelectRow) to the plan
-// of the outer query. Without joins that plan is a scan whatever it costs.
+// A view or subquery in FROM that is not flattened is a co-routine, if its rows
+// are read once: its code comes first and yields a row at a time, which the loop
+// of the outer query reads from registers. Otherwise it is a subroutine that
+// puts the rows in an ephemeral table.
 
 // coroutine is a subquery coded as one: the register with its return address,
-// its first instruction, the first register of a row, and the estimated rows.
-type coroutine struct{ yield, start, base, nRow int }
+// its first instruction, and the first register of a row.
+type coroutine struct{ yield, start, base int }
 
 // setColumnTypes is sqlite3SubqueryColumnTypes: the columns of tab get the
 // affinities and collations of the results of q, its SELECT. In a compound
@@ -70,7 +68,7 @@ const (
 // dataType is sqlite3ExprDataType: the types that the value of e may have.
 func dataType(e *parse.Expr) int {
 	switch e.Op {
-	case parse.OpCollate, parse.OpUPlus:
+	case parse.OpCollate, parse.OpUPlus, opIfNullRow:
 		return dataType(e.Left)
 	case parse.OpNull:
 		return 0
@@ -123,44 +121,113 @@ func (c *compiler) addTypes(q *query) {
 	}
 }
 
-// codeSub codes q.sub as a co-routine (tag-select-0400). An error in it is
-// left in c.err: sqlite3 goes on with q, where another may replace it.
-func (c *compiler) codeSub(q *query) error {
-	c.pushDown(q, q.where)
-	q.disableUnused()
-	co := &coroutine{yield: c.newReg(), start: c.addr() + 1}
-	c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: co.yield, P3: co.start})
-	d := &selDest{kind: destCoroutine, parm: co.yield}
-	if err := c.codeQuery(q.sub, d); err != nil {
-		if strings.HasPrefix(err.Error(), "unsupported:") {
+// codeSub codes the subquery of term i of the FROM of q (tag-select-0400): as a
+// co-routine, or as a subroutine that puts its rows in an ephemeral table, which
+// two uses of a view share. An error in it is left in c.err: sqlite3 goes on with
+// q, where another may replace it.
+func (c *compiler) codeSub(q *query, i int) error {
+	srcs := q.sources()
+	src := srcs[i]
+	sub := src.sub
+	c.pushDown(src, q.where)
+	src.disableUnused()
+	code := func(d *selDest) error {
+		err := c.codeQuery(sub, d)
+		if err != nil {
+			if strings.HasPrefix(err.Error(), "unsupported:") {
+				return err
+			}
+			c.fail(err)
+		}
+		if c.subRows == nil {
+			c.subRows = map[*schema.Table]int{}
+		}
+		c.subRows[src.tab] = sub.nRow
+		return nil
+	}
+	if canBeCoroutine(srcs, i) {
+		co := &coroutine{yield: c.newReg(), start: c.addr() + 1}
+		c.emit(vdbe.Op{Opcode: vdbe.OpInitCoroutine, P1: co.yield, P3: co.start})
+		d := &selDest{kind: destCoroutine, parm: co.yield}
+		if err := code(d); err != nil {
 			return err
 		}
-		c.fail(err)
+		co.base = d.base
+		c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: co.yield})
+		c.jumpHere(co.start - 1)
+		src.co = co
+		return nil
 	}
-	co.base = d.base
-	c.emit(vdbe.Op{Opcode: vdbe.OpEndCoroutine, P1: co.yield})
-	c.jumpHere(co.start - 1)
-	co.nRow = q.sub.nRow
-	q.co = co
-	c.enter(q)
+	if prior := src.sameView(srcs[:i]); prior != nil {
+		if prior.fill != nil {
+			c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: prior.fill.regReturn, P2: prior.fill.iAddr})
+		}
+		c.emit(vdbe.Op{Opcode: vdbe.OpOpenDup, P1: src.cur, P2: prior.cur})
+		return nil
+	}
+	s := &subRtn{c: c, regReturn: c.newReg()}
+	top := c.emit(vdbe.Op{Opcode: vdbe.OpGoto})
+	s.iAddr = top + 1
+	src.fill = s
+	once := -1
+	if src.subCorrelated {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNoop})
+	} else {
+		once = c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+	}
+	if err := code(&selDest{kind: destTable, parm: src.cur, open: true}); err != nil {
+		return err
+	}
+	if once >= 0 {
+		c.jumpHere(once)
+	}
+	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: s.regReturn, P2: s.iAddr})
+	c.jumpHere(top)
 	return nil
 }
 
-// pushDown is pushDownWhereTerms: the terms of where, the WHERE of q, are
-// tested in q.sub too.
-func (c *compiler) pushDown(q *query, where *parse.Expr) {
-	sub := q.sub
+// canBeCoroutine is fromClauseTermCanBeCoroutine: the rows of term i of srcs, a
+// subquery, are read once, in the order they are made.
+func canBeCoroutine(srcs []*source, i int) bool {
+	if srcs[i].sameView(srcs[i+1:]) != nil {
+		return false
+	}
+	return i == 0 || srcs[i].join&(parse.JoinOuter|parse.JoinCross) == 0 &&
+		!slices.ContainsFunc(srcs[:i], func(s *source) bool { return s.sub != nil || s.join&(parse.JoinOuter|parse.JoinCross) != 0 })
+}
+
+// sameView is isSelfJoinView: the one of srcs that is the view s is too, with the
+// same rows, or nil. Neither is a co-routine then.
+func (s *source) sameView(srcs []*source) *source {
+	if s.sub.pushed || s.tab.Name == "" {
+		return nil
+	}
+	for _, o := range srcs {
+		if o.sub != nil && !o.sub.pushed && parse.EqualName(o.tab.Name, s.tab.Name) {
+			return o
+		}
+	}
+	return nil
+}
+
+// pushDown is pushDownWhereTerms: the terms of where, the WHERE around src, are
+// tested in its subquery too.
+func (c *compiler) pushDown(src *source, where *parse.Expr) {
+	sub := src.sub
 	if where == nil || sub.merged() && !c.binaryColumns(sub) || sub.limit != nil {
 		return
 	}
 	for ; where.Op == parse.OpAnd; where = where.Left {
-		c.pushDown(q, where.Right)
+		c.pushDown(src, where.Right)
 	}
-	if !tableConst(where, q.cur) {
+	if !src.decides(where) {
 		return
 	}
+	sub.pushed = true
 	for lead := sub.first().cols; sub != nil; sub = sub.prior {
-		e := c.subst(where.Copy(), substitution{q.cur, sub.cols, lead}, 0)
+		e := where.Copy()
+		unsetJoinExpr(e, -1)
+		e = c.subst(e, substitution{cur: src.cur, newCur: src.cur, cols: sub.cols, lead: lead}, 0)
 		if in, ok := e.Query.(*query); ok && e.Op == parse.OpIn {
 			in.clonedIn = true
 			where.Query.(*query).clonedIn = true
@@ -207,17 +274,20 @@ func tableConst(e *parse.Expr, cur int) bool {
 			return e.Fixed != nil || e.Cursor == cur
 		case parse.OpFunction:
 			return function.Constant(e.Text, len(e.List))
+		case opIfNullRow:
+			return false
 		}
 		q, ok := e.Query.(*query)
 		return !ok || !q.correlated
 	})
 }
 
-// disableUnused is disableUnusedSubqueryResultColumns: the results of q.sub
-// that q does not read become NULL. Their operands stay, for colsRead.
-func (q *query) disableUnused() {
-	sub := q.sub
-	if q.subCorrelated || sub.merged() {
+// disableUnused is disableUnusedSubqueryResultColumns: the results of the
+// subquery of s that are not read become NULL. Their operands stay, for
+// colsRead.
+func (s *source) disableUnused() {
+	sub := s.sub
+	if s.subCorrelated || sub.merged() {
 		return
 	}
 	for p := sub; p != nil; p = p.prior {
@@ -227,7 +297,7 @@ func (q *query) disableUnused() {
 	}
 	bit := func(col int) int { return min(col, bms-1) } // of colUsed
 	used := map[int]bool{}
-	for col := range q.colsRead {
+	for col := range s.colsRead {
 		used[bit(col)] = true
 	}
 	for _, t := range sub.terms {
@@ -237,32 +307,39 @@ func (q *query) disableUnused() {
 	}
 	for p := sub; p != nil; p = p.prior {
 		for i, rc := range p.cols {
-			if !used[bit(i)] {
+			if !used[bit(i)] && rc.Expr.Op != parse.OpNull {
 				rc.Expr.Op = parse.OpNull
+				p.pushed = true
 			}
 		}
 	}
 }
 
 // matchSubOrder is wherePathMatchSubqueryOB: it sets sat for the terms that
-// the ORDER BY of the subquery satisfies.
-func (s *source) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) {
+// the ORDER BY of the subquery satisfies, and returns whether the loop runs
+// backwards.
+func (s *source) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) (rev bool) {
 	i := 0
 	for i < len(sat) && sat[i] {
 		i++
 	}
-	for _, o := range s.sub.terms {
-		if i == len(terms) {
-			return
+	for j, o := range s.sub.terms {
+		if i == len(terms) || o.col == 0 || !isTableColumn(terms[i].e, s.cur, o.col-1) {
+			return rev
 		}
-		// A co-routine cannot run backwards.
-		t := terms[i]
-		if !isTableColumn(t.e, s.cur, o.col-1) || mode&groupByMode == 0 && t.flags != o.flags {
-			return
+		if mode&groupByMode == 0 {
+			diff := terms[i].flags ^ o.flags
+			back := diff&vdbe.OrderDesc != 0
+			// A co-routine cannot run backwards.
+			if diff&vdbe.OrderBigNull != 0 || back && s.co != nil || j > 0 && back != rev {
+				return rev
+			}
+			rev = back
 		}
 		sat[i] = true
 		i++
 	}
+	return rev
 }
 
 // resumeSub starts the loop over the rows of the co-routine co, which goes to

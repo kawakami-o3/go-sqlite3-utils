@@ -99,17 +99,13 @@ func TestJoinNames(t *testing.T) {
 		}
 		refused[strings.TrimSuffix(s, ";")] = true
 	})
-	// The rest have an error, read no join, or only an inner or left one of tables.
+	// The rest have an error, read no join, or no right one.
 	for _, s := range []string{
 		"SELECT a.* FROM a RIGHT JOIN c USING (x), b", "SELECT k FROM a FULL JOIN b USING (k) RIGHT JOIN a t USING (k) FULL JOIN b s USING (k)",
-		"SELECT y FROM (SELECT y FROM a UNION ALL SELECT z FROM a, b)", "SELECT * FROM c RIGHT JOIN c USING (x, w)",
-		"SELECT * FROM (SELECT y FROM a, b)", "SELECT rowid FROM v,a", "SELECT s.* FROM (SELECT x,x FROM a) s,b",
-		"SELECT 1 FROM (a,b) q, c", "SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)",
-		"INSERT INTO a(x) SELECT z FROM a,b", "SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d LEFT JOIN v ON t.x) JOIN a t",
-		"CREATE VIEW w2(p) AS SELECT * FROM (a, b) x JOIN (c, d) USING (zz)", "SELECT rowid FROM a,v",
-		"SELECT * FROM (SELECT x,x FROM a) s,b",
+		"SELECT * FROM c RIGHT JOIN c USING (x, w)",
+		"SELECT 1 FROM (a,b) q, c", "SELECT k FROM a FULL JOIN b USING(k) FULL JOIN a t USING(k)", "INSERT INTO a(x) SELECT z FROM a,b",
+		"CREATE VIEW w2(p) AS SELECT * FROM (a, b) x JOIN (c, d) USING (zz)",
 		"SELECT 1 FROM a LEFT JOIN b ON 1 JOIN c ON (SELECT 1 FROM d JOIN v ON t.x RIGHT JOIN d e) JOIN a t",
-		`SELECT "(subquery-2)".x FROM (SELECT 1 x),(SELECT 2 x)`,
 	} {
 		if !refused[s] {
 			t.Errorf("%s: not refused", s)
@@ -215,7 +211,7 @@ func TestInnerJoins(t *testing.T) {
 	}, func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
 	db := sqlitecli.NewDB(t, starSetup())
 	for _, s := range []string{
-		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1, (SELECT a FROM t2) x ORDER BY x.a", "SELECT * FROM (SELECT t1.a FROM t1, t2 ORDER BY t1.a)",
+		"SELECT * FROM t1 RIGHT JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1 FULL JOIN t2 ON t1.a = t2.a", "SELECT * FROM t1, (SELECT t2.a FROM t2 RIGHT JOIN t3) x",
 	} {
 		expectRefused(t, db, s, "joins")
 	}
@@ -321,32 +317,133 @@ var (
 	joinSeeds = flag.Int("joinseeds", 8, "number of seeds of TestInnerJoinsRandom and TestLeftJoinsRandom")
 )
 
+// TestJoinSubqueries compares the plans and rows of joins of views and
+// subqueries.
+func TestJoinSubqueries(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	setup := starSetup() + joinViews + "CREATE TABLE n(a NOT NULL, b INT NOT NULL); INSERT INTO n VALUES(1, 2), (2, 2);"
+	union := func(n int) string {
+		return "(SELECT a, b FROM t1" + strings.Repeat(" UNION ALL SELECT b, a FROM t1", n-1) + ")"
+	}
+	comparePlans(t, setup, []string{
+		// Merged into the join.
+		"SELECT * FROM v1 JOIN t2 ON v1.b = t2.b", "SELECT * FROM t2 JOIN v1 ON v1.b = t2.b", "SELECT * FROM v3, t6 WHERE v3.a = t6.k", "SELECT * FROM t6, v3 WHERE v3.a = t6.k", "SELECT * FROM v1 x, v1 y WHERE x.a = y.b", "SELECT * FROM t1 CROSS JOIN v3", "SELECT * FROM t3 CROSS JOIN (SELECT * FROM t1 JOIN t2 USING (b)) x ON x.b = t3.a",
+		"SELECT x.a, count(*) FROM v1 x JOIN t3 ON t3.k = x.a GROUP BY x.a", "SELECT * FROM (SELECT a + 1 AS a FROM t1) x JOIN t3 ON t3.k = x.a ORDER BY x.a", "SELECT * FROM t1, (SELECT a FROM t2) x ORDER BY x.a", "SELECT * FROM (SELECT t1.a FROM t1, t2 ORDER BY t1.a)", "SELECT * FROM (SELECT t1.a FROM t1, t2 ORDER BY t1.a) x, t6",
+		"SELECT * FROM (SELECT a FROM t1 ORDER BY b) x, t6", "SELECT * FROM (SELECT a FROM t1 ORDER BY b LIMIT 2) x, t6", "SELECT * FROM (SELECT t1.a, t2.b FROM t1, t2 LIMIT 3)", "SELECT (SELECT max(x.a) FROM v1 x, t3 WHERE t3.k = t6.k) FROM t6", "SELECT * FROM t6, (SELECT (SELECT t1.b FROM t1 WHERE t1.a = t3.k) AS q FROM t3) x WHERE x.q = t6.a",
+		// On the right of a LEFT JOIN: NULL with the row of NULLs.
+		"SELECT * FROM t1 LEFT JOIN v1 ON v1.b = t1.a", "SELECT x.q, x.a FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a", "SELECT x.q FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a AND x.q = 5 WHERE x.q IS NULL", "SELECT * FROM t1 LEFT JOIN (SELECT a IS NULL AS n, a FROM t2 WHERE b = 1) x ON x.a = t1.a WHERE x.n IS NOT 0",
+		"SELECT * FROM t1 LEFT JOIN (SELECT a IS NULL AS n, a FROM t2 WHERE b = 1) x ON x.a = t1.a WHERE x.n = 1", "SELECT x.q, count(*), max(x.q) FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a GROUP BY x.q", "SELECT t1.a, max(x.q), sum(x.q) FROM t1 LEFT JOIN (SELECT b + 1 AS q, a FROM t2) x ON x.a = t1.a GROUP BY t1.a HAVING max(x.q) IS NOT x.q",
+		"SELECT t1.a, x.q FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a GROUP BY t1.a, x.q + 1 ORDER BY x.q", "SELECT DISTINCT x.q FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a", "SELECT x.q FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a ORDER BY x.q, t1.b", "SELECT x.q || 'z', -x.a FROM t1 LEFT JOIN (SELECT b COLLATE nocase AS q, a FROM t2) x ON x.a = t1.a WHERE x.q = 'B' OR x.q IS NULL",
+		"SELECT t1.a, y.r FROM t1 LEFT JOIN (SELECT x.q + 1 AS r, x.a FROM (SELECT 5 AS q, a FROM t2) x) y ON y.a = t1.a", "SELECT * FROM t1 LEFT JOIN (SELECT 5 AS q, k FROM t3) x ON x.k = t1.a LEFT JOIN (SELECT 6 AS q, k FROM t4) y ON y.k = x.k", "SELECT x.q FROM t1 LEFT JOIN (SELECT b AS q, 7 AS r FROM t2) x ON x.q = t1.a AND x.r = t1.b", "SELECT * FROM t1 LEFT JOIN (SELECT true AS q, a FROM t2) x ON x.a = t1.a WHERE x.q IS NOT TRUE",
+		"SELECT * FROM t1 LEFT JOIN v3 ON v3.a = t1.a", "SELECT DISTINCT t1.a, x.b FROM t1 LEFT JOIN (SELECT a, b FROM t2) x ON x.a = t1.a", "SELECT (SELECT x.q FROM t3 WHERE k = 1) FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a", "SELECT * FROM v6 LEFT JOIN v6 y ON y.b = v6.a", "SELECT * FROM t1 LEFT JOIN v1 ON v1.b = t1.a WHERE v1.a = 1",
+		"SELECT (SELECT x.q FROM t1 LEFT JOIN (SELECT t3.k AS q, a FROM t2) x ON x.a = t1.a LIMIT 1) FROM t3", "SELECT t3.k, (SELECT count(x.q) FROM t1 LEFT JOIN (SELECT t3.k AS q, a FROM t2) x ON x.a = t1.a) FROM t3", "SELECT * FROM t1 LEFT JOIN (SELECT a, b FROM n) x ON x.a = t1.a WHERE x.b IS NULL", "SELECT x.k IS NULL FROM t1 LEFT JOIN (SELECT k FROM t3) x ON x.k = t1.a WHERE x.k IS NULL",
+		"SELECT x.q, y.q FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a LEFT JOIN (SELECT 5 AS q, a FROM t7) y ON y.a = t1.a GROUP BY x.q, y.q", "SELECT x.q, count(*) FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a LEFT JOIN (SELECT 5 AS q, a FROM t7) y ON y.a = t1.a GROUP BY x.q ORDER BY y.q",
+		"SELECT x.q FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a LEFT JOIN (SELECT 5 AS q, a FROM t7) y ON y.a = t1.a ORDER BY x.q, y.q", "SELECT max(x.q + 1), max(y.q + 1) FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a LEFT JOIN (SELECT 5 AS q, a FROM t7) y ON y.a = t1.a", "SELECT t1.a, count(*) FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a GROUP BY t1.a HAVING x.q IS NULL",
+		"SELECT t1.a, count(*) FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a GROUP BY t1.a HAVING x.q", "SELECT x.q, x.a FROM t1 LEFT JOIN (SELECT 5 AS q, z.column1 AS a FROM (VALUES(1), (2)) z) x ON x.a = t1.a", "SELECT x.q, x.a FROM t1 LEFT JOIN (SELECT 5 AS q, z.column1 AS a FROM (VALUES(1), (2)) z) x ON x.a <> t1.a",
+		// UNION ALL: a copy of the join for each query.
+		"SELECT x.q, v4.a FROM t1 LEFT JOIN (SELECT 5 AS q, a FROM t2) x ON x.a = t1.a JOIN v4 ON v4.b = t1.b", "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.a JOIN v4 ON v4.b = t1.b", "SELECT * FROM v4 LEFT JOIN t2 ON t2.b = v4.a AND t2.a > 1", "SELECT * FROM v4, v2 WHERE v2.a = v4.a", "SELECT * FROM v4, (SELECT DISTINCT x.a FROM t1 x, t2 WHERE t2.b = x.a) y WHERE y.a = v4.a",
+		"SELECT * FROM v4 JOIN t2 ON t2.b = v4.a", "SELECT * FROM t2 JOIN v4 ON t2.b = v4.a ORDER BY 1, 2", "SELECT x.a, y.a FROM v4 x, v4 y WHERE x.a = y.c", "SELECT * FROM v4 x LEFT JOIN t2 ON t2.b = x.a LEFT JOIN (SELECT 5 AS q, a FROM t3) y ON y.a = x.b", "SELECT * FROM t1 LEFT JOIN v4 ON v4.a = t1.a", "SELECT count(*) FROM v4 JOIN t2 ON t2.b = v4.a", "SELECT count(*) FROM v4, t2", "SELECT x.a, y.n FROM v4 x JOIN (SELECT b, count(*) AS n FROM t2 GROUP BY b) y ON x.a = y.b LIMIT 4",
+		"SELECT x.a, (SELECT count(*) FROM t3 WHERE t3.k = y.b) FROM v4 x JOIN t2 y", "SELECT x.a FROM v4 x JOIN t2 ON x.b = t2.b AND (SELECT 1 FROM t3 WHERE k = t2.a)",
+		"SELECT x.a FROM " + union(30) + " x JOIN " + union(20) + " y ON x.b = y.b", "SELECT x.a FROM " + union(499) + " x JOIN t2 ON t2.b = 1", "SELECT x.a FROM " + union(500) + " x JOIN t2 ON t2.b = 1", "SELECT x.a FROM " + union(500) + " x WHERE x.b = 1",
+		"SELECT x.a FROM " + union(20) + " x, " + union(3) + " y ORDER BY 1 LIMIT 2",
+		// Co-routines, which only the first term and inner joins can have.
+		"SELECT * FROM v2 JOIN t3 ON t3.k = v2.b", "SELECT * FROM t3 JOIN v2 ON t3.k = v2.b", "SELECT * FROM t3 LEFT JOIN v2 ON t3.k = v2.b", "SELECT * FROM v2 LEFT JOIN t3 ON t3.k = v2.b", "SELECT * FROM t3 CROSS JOIN v2", "SELECT * FROM v2, v5", "SELECT * FROM v5, v2, v7", "SELECT * FROM t1, t3, v2 WHERE t1.a = t3.k AND v2.a = t3.a", "SELECT * FROM t1 LEFT JOIN t3 ON t3.k = t1.a, v2",
+		"SELECT * FROM (VALUES(1, 2), (2, 'a'), (NULL, 3)) x JOIN t1 ON t1.a = x.column1", "SELECT * FROM t1 LEFT JOIN (VALUES(1, 2), (2, 'a'), (NULL, 3)) x ON t1.a = x.column1", "SELECT t1.a, x.column1 IS NULL FROM t1 LEFT JOIN (VALUES(1), (2)) x ON t1.a = x.column1 ORDER BY t1.b",
+		// The rows of views that are used twice are made once, if they are the same.
+		"SELECT * FROM v2 x JOIN v2 y ON x.a = y.b", "SELECT * FROM v2 x LEFT JOIN v2 y ON x.a = y.b LEFT JOIN v2 z ON z.a = y.b", "SELECT * FROM v2 x JOIN v2 y ON x.a = y.b WHERE x.a = 1", "SELECT x.a FROM v5 x, v5 y", "SELECT x.a, x.b, y.a, y.b FROM v8 x, v8 y", "SELECT x.a, x.b, x.c, y.a, y.b, y.c FROM v5 x, v5 y", "SELECT * FROM v7 x, v7 y, v5", "SELECT * FROM v7 x, t1, v7 y WHERE x.a = t1.a", "SELECT * FROM v2 x, v5, v2 y WHERE y.a = x.a",
+		// Ephemeral tables, with each way to make and read their rows.
+		"SELECT * FROM t1 LEFT JOIN v7 ON v7.a = t1.a", "SELECT * FROM t1 LEFT JOIN v5 ON v5.a = t1.a ORDER BY v5.b", "SELECT * FROM t6 LEFT JOIN (SELECT DISTINCT a, b FROM t3 ORDER BY b LIMIT 3 OFFSET 1) x ON x.b = t6.k", "SELECT * FROM t6 LEFT JOIN (SELECT a FROM t1 UNION SELECT b FROM t2) x ON x.a = t6.k", "SELECT * FROM t6 LEFT JOIN (SELECT a FROM t1 UNION ALL SELECT b FROM t2 ORDER BY 1) x ON x.a = t6.k",
+		"SELECT * FROM t6 LEFT JOIN (SELECT a, b FROM t1 EXCEPT SELECT b, a FROM t2 ORDER BY 2 LIMIT 3) x ON x.a = t6.k", "SELECT * FROM t6 CROSS JOIN (SELECT a, count(*) FROM t3 GROUP BY a ORDER BY 2, 1) x", "SELECT * FROM t3 WHERE k IN (SELECT x.b FROM t6, v2 x WHERE x.a = t3.a)", "SELECT (SELECT count(*) FROM v5, (SELECT a FROM t1 WHERE b = t3.a LIMIT 2) y) FROM t3", "SELECT k, (SELECT y.n FROM t6 LEFT JOIN (SELECT count(*) AS n FROM t1 WHERE b = t3.a) y LIMIT 1) FROM t3",
+		"SELECT * FROM t3, v2 x, v5 y WHERE y.a = x.a AND t3.a = y.b", "SELECT t1.a FROM t1 LEFT JOIN (SELECT DISTINCT a FROM t2) x ON x.a = t1.a", "SELECT * FROM t1 CROSS JOIN v7 WHERE v7.a = t1.a OR v7.b = t1.b",
+		// In the order of the subquery, forwards and backwards.
+		"SELECT * FROM v7 x, t3 WHERE t3.k = 1 ORDER BY x.b DESC", "SELECT * FROM v7 x, t3 WHERE t3.k = 1 ORDER BY x.b", "SELECT * FROM v5, v7 x WHERE v5.a = 1 ORDER BY x.b", "SELECT x.b FROM t3 CROSS JOIN v7 x WHERE t3.k = 1 ORDER BY x.b", "SELECT x.b FROM t3 CROSS JOIN v7 x WHERE t3.k = 1 ORDER BY x.b DESC", "SELECT x.b, count(*) FROM t3 CROSS JOIN v7 x WHERE t3.k = 1 GROUP BY x.b",
+		"SELECT x.a, x.b FROM t3 CROSS JOIN (SELECT a, b FROM t1 ORDER BY a, b DESC LIMIT 5) x WHERE t3.k = 1 ORDER BY x.a DESC, x.b", "SELECT x.a, x.b FROM t3 CROSS JOIN (SELECT a, b FROM t1 ORDER BY a, b DESC LIMIT 5) x WHERE t3.k = 1 ORDER BY x.a DESC, x.b DESC", "SELECT x.a FROM t3 CROSS JOIN (SELECT a, b FROM t1 ORDER BY a NULLS LAST LIMIT 5) x WHERE t3.k = 1 ORDER BY x.a",
+		// Conditions tested in the subquery, and columns left out of it.
+		"SELECT * FROM t3 JOIN v2 ON v2.a = 1", "SELECT * FROM t3 LEFT JOIN v2 ON v2.a = 1", "SELECT * FROM t3 LEFT JOIN v2 ON v2.a = 1 WHERE v2.b > 0", "SELECT * FROM t3 LEFT JOIN v2 ON t3.k = v2.b WHERE v2.a IS NULL", "SELECT v2.a FROM t3 LEFT JOIN v2 ON v2.a = 1 AND v2.b > 1", "SELECT * FROM t3 JOIN v5 ON v5.a IN (SELECT a FROM t1) AND v5.b = t3.k", "SELECT x.a FROM t3 JOIN (SELECT a, b FROM t1 UNION SELECT b, a FROM t2) x ON x.a = 1 AND x.b = t3.k",
+		// Elsewhere than at the top.
+		"INSERT INTO e SELECT v1.a, v2.b FROM v1 JOIN v2 ON v1.a = v2.a", "UPDATE t7 SET c = (SELECT y.b FROM t3 LEFT JOIN v2 y ON y.a = t3.a WHERE t3.k = t7.a)", "DELETE FROM t7 WHERE a IN (SELECT y.b FROM v4 x LEFT JOIN v2 y ON y.a = x.a)", "SELECT v3.a, v2.b FROM v3 JOIN v2 USING (a) UNION SELECT v4.a, v1.b FROM v4, v1 LIMIT 5",
+	})
+	join := func(n int) string { return "SELECT 1 FROM t1, (SELECT 1 FROM e" + strings.Repeat(", e", n-1) + ")" }
+	compareWrites(t, setup+"CREATE VIEW w(p, q) AS SELECT a FROM t1;", []string{
+		join(63), join(64), "SELECT * FROM t1, w", "SELECT * FROM t1 LEFT JOIN w ON zz", "SELECT * FROM (SELECT x.a COLLATE zz FROM t1 x), v1", "SELECT * FROM v1, (SELECT sum(t1.a) FROM t2) x", "SELECT v2.rowid FROM t1, v2", "SELECT x.rowid FROM t1, (SELECT a FROM t2) x",
+	}, func(s, err, want string) { t.Errorf("%.100s: %s, want %s", s, err, want) })
+}
+
 // TestInnerJoinsRandom compares random inner joins of two to eight tables.
-func TestInnerJoinsRandom(t *testing.T) { randomJoins(t, false) }
+func TestInnerJoinsRandom(t *testing.T) { randomJoins(t, joinGen{}) }
 
 // TestLeftJoinsRandom does so with LEFT JOINs among them.
-func TestLeftJoinsRandom(t *testing.T) { randomJoins(t, true) }
+func TestLeftJoinsRandom(t *testing.T) { randomJoins(t, joinGen{left: true}) }
 
-func randomJoins(t *testing.T, left bool) {
+// TestJoinSubqueriesRandom compares random joins of views and subqueries.
+func TestJoinSubqueriesRandom(t *testing.T) { randomJoins(t, joinGen{left: true, sub: true}) }
+
+func randomJoins(t *testing.T, g joinGen) {
 	t.Parallel()
 	requirePinned(t)
 	for seed := *joinFrom; seed < *joinFrom+*joinSeeds; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
-			g := joinGen{rand.New(rand.NewSource(int64(seed))), left}
+			g := g
+			g.Rand = rand.New(rand.NewSource(int64(seed)))
 			var stmts []string
 			for range 80 {
 				stmts = append(stmts, g.query())
 			}
-			comparePlans(t, starSetup(), stmts)
+			comparePlans(t, starSetup()+joinViews, stmts)
 		})
 	}
 }
 
-// joinGen makes random joins of the tables of starSetup, LEFT JOINs too if left.
+// joinViews are views of the tables of starSetup, with columns a, b and c.
+const joinViews = `CREATE VIEW v8 AS SELECT a, b, NULL AS c FROM t2 LIMIT 4;
+CREATE VIEW v1 AS SELECT a, b + 1 AS b, c FROM t1 WHERE b > 0;
+CREATE VIEW v2 AS SELECT b AS a, count(*) AS b, max(c) AS c FROM t2 GROUP BY b;
+CREATE VIEW v3 AS SELECT x.a, y.b, x.c FROM t1 x JOIN t2 y ON x.b = y.b;
+CREATE VIEW v4 AS SELECT a, b, c FROM t1 UNION ALL SELECT b, a, c FROM t2;
+CREATE VIEW v5 AS SELECT DISTINCT a, b, c FROM t2;
+CREATE VIEW v6 AS SELECT t4.a, t3.b, t3.c IS NULL AS c FROM t4 LEFT JOIN t3 ON t3.k = t4.a;
+CREATE VIEW v7 AS SELECT a, b, c FROM t7 ORDER BY b DESC LIMIT 4;
+`
+
+// joinGen makes random joins of the tables of starSetup, LEFT JOINs too if left,
+// and views and subqueries too if sub.
 type joinGen struct {
 	*rand.Rand
-	left bool
+	left, sub bool
+}
+
+// source is a view or subquery with columns a, b and c.
+func (g joinGen) source() string {
+	if g.Intn(2) == 0 {
+		return g.pick("v1", "v2", "v3", "v4", "v5", "v6", "v7")
+	}
+	expr := func() string {
+		c := "x." + g.pick("a", "b", "c")
+		return g.pick(c, c, c+" + 1", "-"+c, "5", "NULL", c+" IS NULL", c+" COLLATE nocase", "(SELECT max(z.b) FROM t6 z WHERE z.k = "+c+")")
+	}
+	one := func() string {
+		s := " " + expr() + " AS a, " + expr() + " AS b, " + expr() + " AS c FROM " + g.pick("t1", "t2", "t3", "t4", "t5", "v1", "v4") + " x"
+		if g.Intn(4) == 0 {
+			s += g.pick(" JOIN ", " LEFT JOIN ") + g.pick("t3", "t6", "v2") + " y ON y.a = x.a"
+		}
+		if g.Intn(3) == 0 {
+			s += " WHERE x." + g.pick("a", "b") + g.pick(" = 1", " > 1", " IS NOT NULL")
+		}
+		return s
+	}
+	s := "SELECT" + g.pick("", "", "", " DISTINCT") + one()
+	switch g.Intn(8) {
+	case 0:
+		s = "SELECT x.a, count(*) AS b, max(x.b) AS c FROM t3 x GROUP BY x.a"
+	case 1, 2:
+		s += g.pick(" UNION ALL ", " UNION ALL ", " UNION ALL ", " UNION ", " EXCEPT ") + "SELECT" + one()
+	case 3:
+		s = "SELECT a, b, c FROM t7 UNION ALL SELECT x.b, y.c, x.a FROM t1 x JOIN t2 y ON x.c = y.c UNION ALL SELECT b, c, a FROM t1 WHERE a = 1"
+	}
+	s += g.pick("", "", "", "", " ORDER BY b", " ORDER BY a DESC, c", " ORDER BY 1 LIMIT 3")
+	return "(" + s + ")"
 }
 
 func (g joinGen) pick(s ...string) string { return s[g.Intn(len(s))] }
@@ -358,7 +455,11 @@ func (g joinGen) query() string {
 	}
 	var from string
 	var tabs, where []string
-	col := func(t string) string { return t + "." + g.pick("a", "b", "c", "a", "b", "c", "rowid") }
+	rowid := "rowid"
+	if g.sub {
+		n, rowid = min(n, 4), "a"
+	}
+	col := func(t string) string { return t + "." + g.pick("a", "b", "c", "a", "b", "c", rowid) }
 	value := func() string { return g.pick("1", "2", "3", "'a'", "'b'", "2.0", "'1'", "NULL") }
 	// cond is a condition on x, and on y too when it is not empty.
 	cond := func(x, y string) string {
@@ -390,6 +491,9 @@ func (g joinGen) query() string {
 	}
 	for i := range n {
 		tab, name := g.pick("t1", "t2", "t3", "t4", "t5", "t6", "t7"), fmt.Sprintf("x%d", i)
+		if g.sub && g.Intn(3) > 0 {
+			tab = g.source()
+		}
 		left := i > 0 && g.left && g.Intn(5) < 3
 		if left {
 			from += " LEFT JOIN "

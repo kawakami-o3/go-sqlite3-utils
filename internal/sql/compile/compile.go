@@ -68,6 +68,9 @@ type compiler struct {
 	// coded, see findInSub.
 	numSelects int
 	inSubs     []*inSub
+	// subRows are the estimated rows of the views and subqueries coded, by their
+	// table, which the uses of a view share (nRowLogEst).
+	subRows map[*schema.Table]int
 	// rows are the co-routines of VALUES, by the SELECT of their first row.
 	rows map[*parse.Select]rowSource
 }
@@ -159,6 +162,9 @@ type query struct {
 	// complex is SF_ComplexResult: a result column calls a function or has a
 	// subquery.
 	complex bool
+	// pushed is SF_PushDown: the query around this one, in FROM, has added to
+	// its WHERE or left out columns.
+	pushed bool
 
 	distinct bool
 	limit    *parse.Expr
@@ -522,7 +528,6 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		}
 		return errJoin
 	}
-	q.reduceJoins()
 	if err := c.flatten(q); err != nil {
 		return err
 	}
@@ -544,15 +549,15 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		c.propagateConstants(q.where)
 	}
 	c.countOfView(q)
-	if q.tab != nil && q.tab.Name != "" {
-		c.readsDB = true
-	}
 	for _, src := range q.sources() {
+		c.readsDB = c.readsDB || src.tab.Name != ""
 		src.nColUsed = colUsed(q, src.cur)
 	}
-	if q.sub != nil && q.co == nil {
-		if err := c.codeSub(q); err != nil {
-			return err
+	for i, src := range q.sources() {
+		if src.sub != nil && src.co == nil {
+			if err := c.codeSub(q, i); err != nil {
+				return err
+			}
 		}
 	}
 	c.enter(q)
@@ -579,6 +584,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 		o.sort.addrIndex = c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: o.sort.cursor,
 			P2: len(q.terms) + 1 + len(q.cols), P4: ki})
 	}
+	c.openTable(d, len(q.cols))
 	iEnd := c.newLabel()
 	q.nRow = 320
 	limit := q.limit
@@ -712,6 +718,17 @@ type selDest struct {
 	// the register of its Bloom filter, or 0.
 	aff   string
 	bloom int
+	// open is set for a destTable whose table is yet to be opened
+	// (SRT_EphemTab).
+	open bool
+}
+
+// openTable opens the table of n columns that d is, if it is not open yet.
+func (c *compiler) openTable(d *selDest, n int) {
+	if d.open {
+		c.emit(vdbe.Op{Opcode: vdbe.OpOpenEphemeral, P1: d.parm, P2: n})
+		d.open = false
+	}
 }
 
 type destKind int
@@ -722,6 +739,7 @@ const (
 	destMem                       // SRT_Mem: the one row stays in the registers
 	destExists                    // SRT_Exists: 1 in parm if there is a row
 	destSet                       // SRT_Set: a key of the ephemeral index of cursor parm
+	destTable                     // SRT_Table: a row of the ephemeral table of cursor parm
 )
 
 // codeRow hands on the row of n columns in d.base.
@@ -740,11 +758,22 @@ func (c *compiler) codeRow(d *selDest, n int) {
 		if d.bloom != 0 {
 			c.emit(vdbe.Op{Opcode: vdbe.OpFilterAdd, P1: d.bloom, P3: d.base, P4: n})
 		}
+	case destTable:
+		r := c.newReg()
+		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: d.base, P2: n, P3: r})
+		c.insertRow(d, r)
 	case destMem:
 		if d.base != d.parm {
 			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: d.base, P2: d.parm, P3: n - 1})
 		}
 	}
+}
+
+// insertRow adds the record in register r to the table of d.
+func (c *compiler) insertRow(d *selDest, r int) {
+	id := c.newReg()
+	c.emit(vdbe.Op{Opcode: vdbe.OpNewRowid, P1: d.parm, P2: id})
+	c.emit(vdbe.Op{Opcode: vdbe.OpInsert, P1: d.parm, P2: r, P3: id, P5: vdbe.FlagAppend})
 }
 
 // innerLoop is selectInnerLoop: the code for one row of the result, which
@@ -770,10 +799,10 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	o.dest.base = base
 	// With a sort and no DISTINCT, a result column that an ORDER BY term in
 	// the sorter key copies is not loaded (SQLITE_ECEL_OMITREF): the key
-	// holds it.
-	obCol := make([]int, len(cols))
+	// holds it. For a table, the sorter has its records.
+	obCol, table := make([]int, len(cols)), o.dest.kind == destTable
 	o.obCol = obCol
-	if sort != nil && dist == nil {
+	if sort != nil && dist == nil && !table {
 		for i, t := range sort.terms[sort.nOBSat:] {
 			if t.col > 0 {
 				obCol[t.col-1] = i + 1
@@ -793,7 +822,7 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 				continue
 			}
 			if in := c.codeTarget(rc.Expr, base+k); in != base+k {
-				if o.dest.kind == destSet { // no SQLITE_ECEL_DUP
+				if o.dest.kind == destSet || table { // no SQLITE_ECEL_DUP
 					c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: in, P2: base + k})
 				} else {
 					c.copyMerged(in, base+k)
@@ -807,7 +836,7 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	regOrig := 0
 	if o.dest.kind == destExists {
 		// The values are not needed.
-	} else if sort != nil && dist == nil && o.iLimit != 0 && nPrefixReg > 0 {
+	} else if sort != nil && dist == nil && !table && o.iLimit != 0 && nPrefixReg > 0 {
 		sort.deferred = loadRow
 	} else {
 		loadRow()
@@ -827,6 +856,11 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 		}
 	}
 	switch {
+	case sort != nil && table:
+		r := c.nMem + nPrefixReg + 1
+		c.nMem = r
+		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: base, P2: len(cols), P3: r})
+		c.pushOntoSorter(sort, r, base, 1, nPrefixReg, o.iLimit, o.iOffset)
 	case sort != nil:
 		c.pushOntoSorter(sort, base, regOrig, nData, nPrefixReg, o.iLimit, o.iOffset)
 		if o.dest.kind == destMem {

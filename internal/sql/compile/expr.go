@@ -24,6 +24,13 @@ const opNulls parse.Op = 1001
 // aggregates, in its table of aggregates (AggInfo).
 const opAggColumn parse.Op = 1002
 
+// opIfNullRow is sqlite3's TK_IF_NULL_ROW: NULL if the table of Cursor is on the
+// row of NULLs of an outer join, else Left. Its ColIdx, ifNullRowCol, is that of
+// no column.
+const opIfNullRow parse.Op = 1003
+
+const ifNullRowCol = -99
+
 // toRegister is sqlite3ExprToRegister.
 func toRegister(e *parse.Expr, reg int) {
 	p := skipCollate(e)
@@ -112,7 +119,7 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 			return exprConst(e.Fixed, notJoin)
 		}
 		return false
-	case parse.OpID, opRegister, parse.OpSelect, parse.OpExists:
+	case parse.OpID, opRegister, opIfNullRow, parse.OpSelect, parse.OpExists:
 		return false
 	case parse.OpFunction:
 		if !function.Constant(e.Text, len(e.List)) {
@@ -204,7 +211,7 @@ func affinity(e *parse.Expr) byte {
 			return byte(vdbe.AffInteger)
 		case parse.OpCast:
 			return affinityType(e.Text)
-		case parse.OpCollate, opRegister:
+		case parse.OpCollate, opRegister, opIfNullRow:
 			e = e.Left
 			continue
 		case parse.OpVector:

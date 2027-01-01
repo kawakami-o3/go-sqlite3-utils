@@ -7,56 +7,68 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
 )
 
-// flatten merges the subqueries in FROM into q, from the outermost one on,
-// for as long as sqlite3 does: the loop over the FROM terms in sqlite3Select
-// (tag-select-0200) for one term.
+// flatten merges the subqueries in FROM into q, from the outermost one on, and
+// reduces its outer joins, for as long as sqlite3 does: the loop over the FROM
+// terms in sqlite3Select (tag-select-0200), which starts again after each merge.
 func (c *compiler) flatten(q *query) error {
-	for q.sub != nil && q.prior == nil {
-		sub := q.sub
-		if len(q.tab.Columns) != len(sub.cols) {
-			return errViewColumns(q.tab, len(sub.cols))
+	for i := 0; q.prior == nil && i < len(q.sources()); i++ {
+		src := q.sources()[i]
+		q.reduceJoin(src)
+		sub, joined := src.sub, q.rest != nil
+		if sub == nil {
+			continue
+		}
+		if len(src.tab.Columns) != len(sub.cols) {
+			return errViewColumns(src.tab, len(sub.cols))
 		}
 		if sub.isAgg {
-			break
+			continue
 		}
-		// An ORDER BY under another does nothing (tag-select-0230).
-		if q.terms != nil && sub.limit == nil && !q.needsOrder {
+		// An ORDER BY under another, or in a join, does nothing
+		// (tag-select-0230).
+		if (q.terms != nil || joined) && sub.limit == nil && !q.needsOrder {
 			sub.terms = nil
 		}
 		for p := sub; p != nil; p = p.prior {
-			if p.rest != nil {
+			if !p.plainJoin() {
 				return errJoin
 			}
 		}
-		if sub.terms != nil && q.complex || !canFlatten(q, sub) {
-			break
+		// In a join, an ORDER BY that is left has a LIMIT or is under an
+		// aggregate, which canFlatten refuses too.
+		if sub.terms != nil && q.complex || !canFlatten(q, src) || sub.prior != nil && joined && c.numSelects > 500 {
+			continue
 		}
-		c.flattenSubquery(q, sub)
+		c.flattenSubquery(q, i)
 		if c.err != nil {
 			return c.err
 		}
+		i = -1
 	}
 	c.enter(q)
 	return nil
 }
 
-// canFlatten is the restrictions of flattenSubquery on a query and a
-// subquery without joins; the numbers are those of its comment.
-func canFlatten(q, sub *query) bool {
+// canFlatten is the restrictions of flattenSubquery on q and the subquery of src,
+// in its FROM; the numbers are those of its comment.
+func canFlatten(q *query, src *source) bool {
+	sub := src.sub
 	switch {
 	case sub.tab == nil, // (7)
-		sub.distinct,                       // (4)
-		q.terms != nil && sub.terms != nil, // (11)
-		q.isAgg && sub.terms != nil:        // (16)
+		sub.distinct,                                   // (4)
+		q.terms != nil && sub.terms != nil,             // (11)
+		q.isAgg && sub.terms != nil,                    // (16)
+		src.outer() && (sub.rest != nil || q.distinct), // (3a) (3d)
+		src.outer() && sub.prior != nil,                // (17f)
+		sub.prior != nil && !canFlattenCompound(q, sub):
 		return false
 	case sub.limit != nil:
 		return q.limit == nil && // (13)
 			sub.limit.Right == nil && // (14)
 			!q.arm && // (15)
-			!q.isAgg && q.where == nil && !q.distinct && // (9) (19) (21)
-			(sub.prior == nil || canFlattenCompound(q, sub))
+			q.rest == nil && !q.isAgg && q.where == nil && !q.distinct // (8) (9) (19) (21)
 	}
-	return sub.prior == nil || canFlattenCompound(q, sub)
+	return true
 }
 
 // canFlattenCompound is the restrictions on a compound subquery.
@@ -81,7 +93,7 @@ func canFlattenCompound(q, sub *query) bool {
 // countOfView is countOfViewOptimization: if q is a count(*) of a UNION ALL, it
 // becomes the sum of the counts of its queries.
 func (c *compiler) countOfView(q *query) {
-	if !q.isAgg || len(q.cols) != 1 || q.where != nil || q.having != nil || q.group != nil || q.terms != nil ||
+	if !q.isAgg || q.rest != nil || len(q.cols) != 1 || q.where != nil || q.having != nil || q.group != nil || q.terms != nil ||
 		q.correlated || q.sub == nil || q.sub.prior == nil || q.sub.merged() {
 		return
 	}
@@ -113,44 +125,79 @@ func (c *compiler) countOfView(q *query) {
 	c.enter(q)
 }
 
-// flattenSubquery is the rest of flattenSubquery: sub, in the FROM of q, becomes
-// part of q. For a UNION ALL, q becomes one too, of a copy of q for each query
-// of sub. Only the last one has the ORDER BY and LIMIT of q.
-func (c *compiler) flattenSubquery(q, sub *query) {
+// flattenSubquery is the rest of flattenSubquery: the subquery in term i of the
+// FROM of q becomes part of q. For a UNION ALL, q becomes one too, of a copy of q
+// for each query of the subquery. Only the last one has the ORDER BY and LIMIT
+// of q.
+func (c *compiler) flattenSubquery(q *query, i int) {
+	src := q.sources()[i]
+	sub := src.sub
+	src.sub = nil
 	lead := sub.first().cols
 	if sub.prior != nil {
 		sel := *q.sel
 		sel.Op = unionAll
 		one := *q
-		one.sel, one.sub, one.terms, one.limit = &sel, nil, nil, nil
+		one.sel, one.terms, one.limit = &sel, nil, nil
 		last := q
 		for p := sub.prior; p != nil; p = p.prior {
 			last.prior = one.CopyQuery().(*query)
 			last = last.prior
+			c.numSelects++
+			last.id = c.numSelects
+			if q.rest != nil {
+				c.renumber(last, i)
+			}
 		}
 		q.sel = &sel
 	}
 	for ; sub != nil; q, sub = q.prior, sub.prior {
-		c.mergeSubquery(q, sub, lead)
+		c.mergeSubquery(q, i, sub, lead)
 		q.arm = q.arm || sub.arm
-		// recomputeColumnsUsed.
-		q.colsRead = map[int]bool{}
-		q.eachExpr(func(e *parse.Expr) {
-			eachColumn(e, q.cur, true, func(col int) { q.colsRead[col] = true })
-		})
 	}
 }
 
-// mergeSubquery puts sub, a single query, in the place of the FROM of q. lead are
-// the results of the first query of the compound SELECT that sub is part of.
-func (c *compiler) mergeSubquery(q, sub *query, lead []parse.ResultColumn) {
-	c.substQuery(q, substitution{q.cur, sub.cols, lead}, 0)
-	if sub.where != nil {
-		if q.where == nil {
-			q.where = sub.where
-		} else {
-			q.where = c.newNode(parse.Expr{Op: parse.OpAnd, Left: sub.where, Right: q.where})
+// renumber is renumberCursors: the tables of q, a copy, get cursors of their
+// own, but for term except of FROM. Those of the subqueries in expressions do
+// not.
+func (c *compiler) renumber(q *query, except int) {
+	curs := map[int]int{}
+	var from func(q *query, except int)
+	from = func(q *query, except int) {
+		for i, src := range q.sources() {
+			if i != except {
+				curs[src.cur] = c.nTab
+				src.cur = c.nTab
+				c.nTab++
+			}
+			for p := src.sub; p != nil; p = p.prior {
+				from(p, -1)
+			}
 		}
+	}
+	from(q, except)
+	q.eachNode(func(e *parse.Expr) bool {
+		if cur, ok := curs[e.Cursor]; ok && (e.Op == parse.OpColumn || e.Op == opIfNullRow) {
+			e.Cursor = cur
+		}
+		if cur, ok := curs[e.Join]; ok && e.Flags&parse.FlagsON != 0 {
+			e.Join = cur
+		}
+		return true
+	})
+}
+
+// mergeSubquery puts sub, a single query, in the place of term i of the FROM of
+// q. lead are the results of the first query of the compound SELECT that sub is
+// part of.
+func (c *compiler) mergeSubquery(q *query, i int, sub *query, lead []parse.ResultColumn) {
+	srcs, from := q.sources(), sub.sources()
+	old := *srcs[i]
+	from[0].join |= old.join
+	srcs = slices.Concat(srcs[:i], from, srcs[i+1:])
+	q.source, q.rest = *srcs[0], nil
+	if len(srcs) > 1 {
+		q.rest = srcs[1:]
 	}
 	if sub.terms != nil {
 		q.terms = sub.terms
@@ -158,22 +205,41 @@ func (c *compiler) mergeSubquery(q, sub *query, lead []parse.ResultColumn) {
 			q.terms[i].col = 0
 		}
 	}
+	s := substitution{cur: old.cur, newCur: from[0].cur, outer: old.outer(), cols: sub.cols, lead: lead}
+	if s.outer {
+		setJoinExpr(sub.where, s.newCur, parse.FlagOuterON)
+	}
+	if sub.where != nil {
+		if q.where == nil {
+			q.where = sub.where
+		} else {
+			q.where = c.newNode(parse.Expr{Op: parse.OpAnd, Left: sub.where, Right: q.where})
+		}
+	}
+	c.substQuery(q, s, 0) // the other terms of FROM cannot read this one
 	if sub.limit != nil {
 		q.limit = sub.limit
 	}
-	q.tab, q.tabName, q.cur, q.inView, q.sub, q.co = sub.tab, sub.tabName, sub.cur, sub.inView, sub.sub, sub.co
-	q.subCorrelated = sub.subCorrelated
+	for _, src := range q.sources()[i : i+len(from)] { // recomputeColumnsUsed
+		src.colsRead = map[int]bool{}
+		q.eachExpr(func(e *parse.Expr) {
+			eachColumn(e, src.cur, true, func(col int) { src.colsRead[col] = true })
+		})
+	}
 }
 
 // substitution is SubstContext: the columns of the table of cursor cur are
-// replaced by cols. Their collations are those of lead, the results of the
-// first query of a compound SELECT.
+// replaced by cols, which read that of newCur, and maybe others. Their
+// collations are those of lead, the results of the first query of a compound
+// SELECT. outer is set for the right side of an outer join: cols are NULL
+// where newCur is on a row of NULLs.
 type substitution struct {
-	cur        int
-	cols, lead []parse.ResultColumn
+	cur, newCur int
+	outer       bool
+	cols, lead  []parse.ResultColumn
 }
 
-// substQuery is substSelect, without the subquery in FROM: subst for each
+// substQuery is substSelect, without the subqueries in FROM: subst for each
 // expression of q. depth counts the SELECTs entered (nSelDepth).
 func (c *compiler) substQuery(q *query, s substitution, depth int) {
 	depth++
@@ -194,7 +260,14 @@ func (c *compiler) subst(e *parse.Expr, s substitution, depth int) *parse.Expr {
 	if e == nil {
 		return nil
 	}
+	on := e.Flags & parse.FlagsON
+	if on != 0 && e.Join == s.cur {
+		e.Join = s.newCur
+	}
 	if e.Op != parse.OpColumn {
+		if e.Op == opIfNullRow && e.Cursor == s.cur {
+			e.Cursor = s.newCur
+		}
 		if e.Has(parse.FlagAgg) && e.AggDepth >= depth {
 			// An aggregate of a query further out. It is in the table of that
 			// one by now, unless it is misused, as in a WHERE: then sqlite3
@@ -218,6 +291,12 @@ func (c *compiler) subst(e *parse.Expr, s substitution, depth int) *parse.Expr {
 		c.failRow(n)
 		return e
 	}
+	if s.outer {
+		if n.Op != parse.OpColumn || n.Cursor != s.newCur {
+			n = &parse.Expr{Op: opIfNullRow, Left: n, Cursor: s.newCur, ColIdx: ifNullRowCol, Pos: n.Pos, End: n.End}
+		}
+		n.Flags |= parse.FlagCanBeNull
+	}
 	if n.Op == parse.OpTrueFalse {
 		v := "0"
 		if n.AlwaysTrue() {
@@ -231,6 +310,9 @@ func (c *compiler) subst(e *parse.Expr, s substitution, depth int) *parse.Expr {
 		n = c.newNode(parse.Expr{Op: parse.OpCollate, Text: cmp.Or(coll, "BINARY"), Left: n, Pos: n.Pos, End: n.End})
 	}
 	n.Flags &^= parse.FlagCollate
+	if on != 0 {
+		setJoinExpr(n, e.Join, on)
+	}
 	return n
 }
 

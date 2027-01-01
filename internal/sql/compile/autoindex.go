@@ -23,7 +23,7 @@ func (w *whereClause) drivesIndex(src *source, t *term, notReady uint64) (col in
 }
 
 // autoIndex is constructAutomaticIndex: once, the rows of the table of l go
-// into an ephemeral index with the columns that are read, for a co-routine all
+// into an ephemeral index with the columns that are read, for a subquery all
 // of them. l is then a loop on that index, and no longer on a co-routine. The
 // tables notReady are not read yet.
 func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
@@ -63,7 +63,7 @@ func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
 		used[bit(col)] = true
 	}
 	for col := range t.Columns {
-		if col < bms-1 && !keyed[col] && (src.co != nil || used[col]) || col >= bms-1 && used[bms-1] {
+		if col < bms-1 && !keyed[col] && (src.sub != nil || used[col]) || col >= bms-1 && used[bms-1] {
 			add(col, "BINARY")
 		}
 	}
@@ -129,10 +129,14 @@ func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
 	l.wloop = lp
 }
 
-// singleTable is sqlite3ExprIsSingleTableConstraint without subqueries: e reads
-// no table but src, calls no function whose value may change, and is not of the
-// ON clause of another LEFT JOIN.
+// decides is sqlite3ExprIsSingleTableConstraint: e reads no table but s, calls no
+// function whose value may change, and is not of the ON clause of another LEFT
+// JOIN.
+func (s *source) decides(e *parse.Expr) bool {
+	return s.accepts(e) && s.left() == e.Has(parse.FlagOuterON) && tableConst(e, s.cur)
+}
+
+// singleTable is decides for an e without subqueries.
 func singleTable(e *parse.Expr, src *source) bool {
-	cur := src.cur
-	return src.accepts(e) && src.left() == e.Has(parse.FlagOuterON) && tableConst(e, cur) && eachNode(e, false, func(e *parse.Expr) bool { return e.Query == nil })
+	return src.decides(e) && eachNode(e, false, func(e *parse.Expr) bool { return e.Query == nil })
 }

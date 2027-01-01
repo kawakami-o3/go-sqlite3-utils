@@ -171,7 +171,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 		}
 		src := l.src
 		switch {
-		case f.orSub || wi.covering(l) || src.co != nil:
+		case f.orSub || wi.covering(l) || src.sub != nil:
 		case wi.onePass != onePassOff:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: src.cur, P2: int(src.tab.Root), P4: nColWrite, Comment: src.tab.Name})
 		default:
@@ -187,6 +187,16 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 
 	notReady := ^pl.omitted
 	for _, l := range wi.levels {
+		if s := l.src.fill; s != nil {
+			once := -1
+			if !l.src.subCorrelated {
+				once = c.emit(vdbe.Op{Opcode: vdbe.OpOnce})
+			}
+			c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: s.regReturn, P2: s.iAddr, Comment: "materialize " + l.src.tabName})
+			if once >= 0 {
+				c.jumpHere(once)
+			}
+		}
 		if l.kind == loopAuto {
 			c.autoIndex(w, l, notReady)
 		}
@@ -217,6 +227,9 @@ func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK 
 		// The first table is that of a branch of an OR loop.
 		l.leftJoin = c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpInteger, P1: 0, P2: l.leftJoin, Comment: "init LEFT JOIN match flag"})
+		if l.src.co != nil {
+			c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: cur, P2: 1}) // for OP_IfNullRow
+		}
 	}
 	var orIx *schema.Index
 	switch l.kind {
@@ -976,6 +989,9 @@ func (c *compiler) endLoop(l *whereLevel) {
 func (c *compiler) nullRow(l *whereLevel) {
 	found := c.emit(vdbe.Op{Opcode: vdbe.OpIfPos, P1: l.leftJoin})
 	if l.flags&flagCovering == 0 {
+		if co := l.src.co; co != nil {
+			c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: co.base, P3: co.base + len(l.src.tab.Columns) - 1})
+		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: l.src.cur})
 	}
 	if l.ix != nil {
@@ -1012,6 +1028,8 @@ func (c *compiler) columnsToIndex(l *whereLevel, end int) {
 			}
 		case vdbe.OpRowid:
 			op.Opcode, op.P1 = vdbe.OpIdxRowid, l.idxCur
+		case vdbe.OpIfNullRow:
+			op.P1 = l.idxCur
 		}
 	}
 }

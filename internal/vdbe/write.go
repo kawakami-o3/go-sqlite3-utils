@@ -144,6 +144,10 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 	case OpNewRowid:
 		// sqlite3BtreeLast, then the rowid of the last row.
 		c := vm.cursors[op.P1]
+		if c.eph != nil {
+			vm.regs[op.P2] = intVal(c.eph.newRowid())
+			break
+		}
 		c.invalidate()
 		if err := c.bt.Last(); err != nil {
 			return true, err
@@ -163,7 +167,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 	case OpInsert:
 		c := vm.cursors[op.P1]
 		if c.eph != nil {
-			c.eph.insert(vm.regs[op.P3].Int)
+			c.eph.insert(vm.regs[op.P3].Int, vm.regs[op.P2].Bytes)
 			break
 		}
 		c.invalidate()
@@ -216,8 +220,9 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		vm.pc = dest + 1
 	case OpEndCoroutine:
 		caller := &vm.prog.Ops[vm.regs[op.P1].Int]
+		// Another OP_Yield ends here again.
+		vm.regs[op.P1] = intVal(int64(vm.pc - 2))
 		vm.pc = caller.P2
-		vm.regs[op.P1] = null
 	case OpReadCookie:
 		v, err := vm.meta(op.P3)
 		if err != nil {
@@ -269,11 +274,15 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			vm.setCursor(op.P1, &cursor{index: newIndex(ki)})
 			break
 		}
-		vm.setCursor(op.P1, &cursor{eph: &ephemeral{}})
+		vm.setCursor(op.P1, &cursor{eph: &ephemeral{ephemeralData: &ephemeralData{}}})
 	case OpOpenDup:
-		// OP_OpenDup: a second cursor on the ephemeral index of P2, on no
-		// row until it moves.
+		// OP_OpenDup: a second cursor on the ephemeral table or index of P2,
+		// on no row until it moves.
 		orig := vm.cursors[op.P2]
+		if orig.eph != nil {
+			vm.setCursor(op.P1, &cursor{eph: &ephemeral{ephemeralData: orig.eph.ephemeralData}, nullRow: true})
+			break
+		}
 		vm.setCursor(op.P1, &cursor{index: &index{indexData: orig.index.indexData}, nullRow: true})
 	case OpNoop, OpExplain, OpExpire, OpClrSubtype:
 		// Expire: the schema cookie has changed, so the other statements
