@@ -33,7 +33,7 @@ func selectAll(s *parse.Select) *parse.Select {
 	outer, inner := *s, *s
 	inner.GroupBy, inner.Having, inner.OrderBy, inner.Limit = nil, nil, nil, nil
 	outer.Prior, outer.Op, outer.Where = nil, "", nil
-	outer.Columns, outer.From = []parse.ResultColumn{{Star: true}}, &parse.TableRef{Sub: &inner}
+	outer.Columns, outer.From = []parse.ResultColumn{{Star: true}}, []*parse.TableRef{{Sub: &inner}}
 	return &outer
 }
 

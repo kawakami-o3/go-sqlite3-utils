@@ -41,7 +41,7 @@ func (c *compiler) codeCoroutines(refs []*parse.TableRef) error {
 		if c.rows == nil {
 			c.rows = map[*parse.Select]rowSource{}
 		}
-		q := &query{sel: first, id: first.ID, scope: scope{cur: -1, colsRead: map[int]bool{}}, cols: first.Columns, resolved: true}
+		q := &query{sel: first, id: first.ID, scope: scope{source: source{cur: -1, colsRead: map[int]bool{}}}, cols: first.Columns, resolved: true}
 		c.rows[first] = rowSource{q, co}
 	}
 	return nil

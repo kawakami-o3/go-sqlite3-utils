@@ -61,11 +61,15 @@ func TestViewWriteErrors(t *testing.T) {
 		"SELECT a, count(*) FROM t GROUP BY a HAVING zz",
 		"SELECT a FROM t HAVING 1",
 		"SELECT a, count(*) FROM t GROUP BY a HAVING a > 1",
+		"SELECT a FROM t, u",
+		"SELECT t.a FROM t JOIN t AS s USING (a, zz)",
+		"SELECT a FROM t, t AS s",
+		"SELECT * FROM t NATURAL JOIN good",
 	}
 	// Views of a form this package cannot resolve, broken in a way sqlite3
 	// reports: they are written to as views without errors (issue #16).
 	fallback := []string{
-		"SELECT a FROM t, u",
+		"SELECT t.a FROM t, (t AS s JOIN u)",
 	}
 	views = append(views, fallback...)
 	setup := "CREATE TABLE t(a, b); CREATE VIEW bad AS SELECT * FROM nope; CREATE VIEW good AS SELECT a FROM t;" +

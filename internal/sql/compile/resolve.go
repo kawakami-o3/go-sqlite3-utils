@@ -1,7 +1,10 @@
 package compile
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -10,7 +13,7 @@ import (
 )
 
 // Name resolution follows sqlite3's resolve.c (resolveExprStep and
-// lookupName) for a SELECT with at most one table and those around it.
+// lookupName) for a SELECT and those around it.
 
 // colAffinity maps a schema affinity to sqlite3's SQLITE_AFF_* code.
 func colAffinity(a schema.Affinity) byte {
@@ -63,35 +66,58 @@ func isRowidName(name string) bool {
 		parse.EqualName(name, "_rowid_")
 }
 
-// expandColumns replaces * and t.* by the table's columns and returns the
-// result column names (sqlite3GenerateColumnNames with short_column_names).
-func (c *compiler) expandColumns(cols []parse.ResultColumn) ([]parse.ResultColumn, error) {
+// expandColumns replaces * and t.* by the columns of the tables. An error is
+// left in c.prior.
+func (c *compiler) expandColumns(cols []parse.ResultColumn) []parse.ResultColumn {
 	var out []parse.ResultColumn
 	for _, rc := range cols {
 		if !rc.Star {
 			out = append(out, rc)
 			continue
 		}
-		if c.tab == nil {
-			return nil, fmt.Errorf("no tables specified")
+		srcs, seen := c.sources(), false
+		for i, src := range srcs {
+			if rc.Table != "" && !parse.EqualName(rc.Table, src.tabName) {
+				continue
+			}
+			seen = true
+			for j, col := range src.tab.Columns {
+				if rc.Table == "" && src.usesColumn(col.Name) {
+					continue // that of the table on the left
+				}
+				// selectExpander names each column (ENAME_NAME), so that ORDER BY
+				// matches it as it matches an AS name.
+				x := parse.ResultColumn{Alias: col.Name}
+				if len(srcs) == 1 {
+					x.Expr = src.columnExpr(j)
+				} else {
+					x.Expr = &parse.Expr{Op: parse.OpID, Column: col.Name, Height: 1}
+					// For a column that the tables of a RIGHT JOIN share, the name
+					// stands for all of them.
+					inUsing := slices.ContainsFunc(srcs[i+1:], func(s *source) bool { return s.usesColumn(col.Name) })
+					if src.join&parse.JoinLTORJ == 0 || rc.Table != "" || !inUsing {
+						x.Expr.Schema, x.Expr.Table, x.Expr.Height = "main", src.tabName, 3
+						if src.tab.Name == "" {
+							x.Expr.Schema = "*"
+						}
+					}
+				}
+				out = append(out, x)
+			}
 		}
-		if rc.Table != "" && !parse.EqualName(rc.Table, c.tabName) {
-			return nil, fmt.Errorf("no such table: %s", rc.Table)
-		}
-		// selectExpander names each column (ENAME_NAME), so that ORDER BY
-		// matches it as it matches an AS name.
-		for i, col := range c.tab.Columns {
-			e := &parse.Expr{Op: parse.OpID, Column: col.Name, Height: 1}
-			c.bindColumn(e, i)
-			out = append(out, parse.ResultColumn{Expr: e, Alias: col.Name})
+		if !seen {
+			c.prior = errors.New("no tables specified")
+			if rc.Table != "" {
+				c.prior = fmt.Errorf("no such table: %s", rc.Table)
+			}
 		}
 	}
-	return out, nil
+	return out
 }
 
 // bindColumn turns e into a reference to column i of the table (the
 // INTEGER PRIMARY KEY column becomes the rowid, as in lookupName).
-func (s *scope) bindColumn(e *parse.Expr, i int) {
+func (s *source) bindColumn(e *parse.Expr, i int) {
 	e.Op = parse.OpColumn
 	e.Cursor, e.Tab = s.cur, s.tab
 	if i == s.tab.RowidAlias {
@@ -105,7 +131,7 @@ func (s *scope) bindColumn(e *parse.Expr, i int) {
 }
 
 // markRead sets the bit of column i in colUsed.
-func (s *scope) markRead(i int) {
+func (s *source) markRead(i int) {
 	if s.colsRead == nil {
 		s.colsRead = map[int]bool{}
 	}
@@ -120,19 +146,19 @@ func columnOf(e *parse.Expr) *schema.Column {
 	return &e.Tab.(*schema.Table).Columns[e.ColIdx]
 }
 
-func (c *compiler) columnName(rc parse.ResultColumn) string {
+func columnName(rc parse.ResultColumn) string {
 	if rc.Alias != "" {
 		return rc.Alias
 	}
 	if e := rc.Expr; e.Op == parse.OpColumn {
-		i := e.ColIdx
+		i, tab := e.ColIdx, e.Tab.(*schema.Table)
 		if i < 0 {
-			i = c.tab.RowidAlias
+			i = tab.RowidAlias
 		}
 		if i < 0 {
 			return "rowid"
 		}
-		return c.tab.Columns[i].Name
+		return tab.Columns[i].Name
 	}
 	return rc.Span
 }
@@ -350,7 +376,7 @@ func (c *compiler) resolveSubquery(e *parse.Expr) error {
 	// An expression that is not of a SELECT: sqlite3SelectPrep.
 	c.scope = scope{inView: c.inView}
 	q, err := c.expand(e.Query.(*parse.Select))
-	if err != nil {
+	if err = cmp.Or(err, c.prior); err != nil {
 		return err
 	}
 	e.Query = q
@@ -362,24 +388,74 @@ func (c *compiler) resolveSubquery(e *parse.Expr) error {
 }
 
 // hasTable reports whether e may be a column of the table.
-func (s *scope) hasTable(e *parse.Expr) bool {
+func (s *source) hasTable(e *parse.Expr) bool {
 	// A subquery in FROM (a table without a name) is in no schema.
-	return s.tab != nil && (e.Schema == "" || parse.EqualName(e.Schema, "main") && s.tab.Name != "") &&
-		(e.Table == "" || parse.EqualName(e.Table, s.tabName))
+	schema := "main"
+	if s.tab.Name == "" {
+		schema = "*"
+	}
+	return (e.Schema == "" || parse.EqualName(e.Schema, schema)) && (e.Table == "" || parse.EqualName(e.Table, s.tabName))
 }
 
-// column finds the column of the table that e names, -1 for the rowid.
-func (s *scope) column(e *parse.Expr) (int, bool) {
-	if !s.hasTable(e) {
-		return 0, false
-	}
-	for i, col := range s.tab.Columns {
-		if parse.EqualName(col.Name, e.Column) {
-			return i, true
+// columnMatch is what the tables of a FROM clause have for a name.
+type columnMatch struct {
+	n   int     // cnt: how many have it
+	src *source // the one that counts, or without any one that could have it as its rowid
+	col int     // the column, -1 for the rowid
+	// full are the columns of the same name in the other tables of a FULL JOIN
+	// that has it in its USING (pFJMatch).
+	full []*parse.Expr
+}
+
+// column finds the column that e names.
+func (s *scope) column(e *parse.Expr) columnMatch {
+	var m columnMatch
+	nRowid := 0
+	for _, src := range s.sources() {
+		if !src.hasTable(e) {
+			continue
+		}
+		if i := src.columnIndex(e.Column); i >= 0 {
+			if m.n > 0 {
+				switch {
+				case !src.usesColumn(e.Column): // ambiguous
+				case src.join&parse.JoinRight == 0:
+					continue // the table on the left has it
+				case src.join&parse.JoinLeft == 0:
+					m.n, m.full = 0, nil
+				default:
+					m.full = append(m.full, m.src.columnExpr(m.col))
+				}
+			}
+			m.n++
+			m.src, m.col = src, i
+		}
+		if m.n == 0 && !src.tab.IsView { // VisibleRowid
+			nRowid++
+			m.src = src
 		}
 	}
-	// VisibleRowid: a view has no rowid to read.
-	return -1, isRowidName(e.Column) && !s.tab.IsView
+	if m.n == 0 && isRowidName(e.Column) {
+		m.n, m.col = nRowid, -1
+	}
+	return m
+}
+
+// bind makes e the column found. It reports false for an ambiguous name.
+func (m columnMatch) bind(e *parse.Expr) bool {
+	switch {
+	case m.n == 1:
+		m.src.bindColumn(e, m.col)
+	case m.full != nil && len(m.full) == m.n-1:
+		*e = parse.Expr{Op: opCoalesce, List: append(m.full, m.src.columnExpr(m.col)), Flags: e.Flags, Join: e.Join,
+			Pos: e.Pos, End: e.End, Height: e.Height}
+	default:
+		if m.col >= 0 {
+			m.src.markRead(m.col)
+		}
+		return false
+	}
+	return true
 }
 
 // findAlias finds the result column that the unqualified name e is an alias of.
@@ -412,8 +488,14 @@ func resolveAlias(e *parse.Expr, rc *parse.ResultColumn, allowAgg bool, n int) e
 // lookup is lookupName.
 func (r *resolver) lookup(e *parse.Expr) error {
 	c := r.c
-	if i, ok := c.column(e); ok && !r.noTable {
-		c.bindColumn(e, i)
+	var m columnMatch
+	if !r.noTable {
+		m = c.column(e)
+	}
+	if m.n > 0 {
+		if !m.bind(e) {
+			return errColumn("ambiguous column name", e)
+		}
 		return nil
 	}
 	if rc := findAlias(r.results, e); rc != nil {
@@ -422,16 +504,18 @@ func (r *resolver) lookup(e *parse.Expr) error {
 	level := 0
 	for o := c.outer; o != nil && !r.noTable; o = o.next {
 		level++
-		i, ok := o.column(e)
+		m := o.column(e)
 		rc := findAlias(o.r.results, e)
-		if !ok && rc == nil {
+		if m.n == 0 && rc == nil {
 			continue
+		}
+		if m.n > 0 && !m.bind(e) {
+			return errColumn("ambiguous column name", e)
 		}
 		for p := c.outer; p != o.next; p = p.next {
 			p.nRef++
 		}
-		if ok {
-			o.bindColumn(e, i)
+		if m.n > 0 {
 			return nil
 		}
 		return resolveAlias(e, rc, o.r.allowAgg, level)
@@ -448,18 +532,24 @@ func (r *resolver) lookup(e *parse.Expr) error {
 			}
 		}
 	}
-	if !r.noTable && c.hasTable(e) && !c.tab.IsView {
+	if m.src != nil {
 		// The table could have had it as its rowid, and its first column counts
 		// as read. This matters where the error does not (see orderColumn).
-		c.markRead(0)
+		m.src.markRead(0)
 	}
-	switch {
-	case e.Schema != "":
-		return fmt.Errorf("no such column: %s.%s.%s", e.Schema, e.Table, e.Column)
-	case e.Table != "":
-		return fmt.Errorf("no such column: %s.%s", e.Table, e.Column)
-	case e.Flags&parse.FlagDblQuoted != 0:
+	if e.Table == "" && e.Flags&parse.FlagDblQuoted != 0 {
 		return fmt.Errorf("no such column: \"%s\" - should this be a string literal in single-quotes?", e.Column)
 	}
-	return fmt.Errorf("no such column: %s", e.Column)
+	return errColumn("no such column", e)
+}
+
+// errColumn is the error msg for the name e.
+func errColumn(msg string, e *parse.Expr) error {
+	switch {
+	case e.Schema != "":
+		return fmt.Errorf("%s: %s.%s.%s", msg, e.Schema, e.Table, e.Column)
+	case e.Table != "":
+		return fmt.Errorf("%s: %s.%s", msg, e.Table, e.Column)
+	}
+	return fmt.Errorf("%s: %s", msg, e.Column)
 }

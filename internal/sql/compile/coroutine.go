@@ -112,12 +112,14 @@ func (c *compiler) addTypes(q *query) {
 	q.sel.EachExpr(func(e *parse.Expr) {
 		e.EachSubquery(func(e *parse.Expr) { c.addTypes(e.Query.(*query)) })
 	})
-	if q.sub == nil {
-		return
-	}
-	c.addTypes(q.sub)
-	if q.tab.Name == "" {
-		c.setColumnTypes(q.tab, q.sub)
+	for _, src := range q.sources() {
+		if src.sub == nil {
+			continue
+		}
+		c.addTypes(src.sub)
+		if src.tab.Name == "" {
+			c.setColumnTypes(src.tab, src.sub)
+		}
 	}
 }
 

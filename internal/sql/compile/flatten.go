@@ -23,6 +23,11 @@ func (c *compiler) flatten(q *query) error {
 		if q.terms != nil && sub.limit == nil && !q.needsOrder {
 			sub.terms = nil
 		}
+		for p := sub; p != nil; p = p.prior {
+			if p.rest != nil {
+				return errJoin
+			}
+		}
 		if sub.terms != nil && q.complex || !canFlatten(q, sub) {
 			break
 		}

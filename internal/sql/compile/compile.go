@@ -72,18 +72,11 @@ type compiler struct {
 	rows map[*parse.Select]rowSource
 }
 
-// scope is the FROM table of a SELECT.
+// scope is the FROM clause of a SELECT: its first table, and the others.
 type scope struct {
-	tab     *schema.Table // the table, or nil; for a view or subquery, its columns
-	tabName string        // the name that qualifies its columns (alias or name)
-	// cur is the cursor of tab, and co the co-routine that makes its rows, or
-	// nil for a table that is read.
-	cur int
-	co  *coroutine
-	// colsRead are the columns of tab the names resolved so far read, the
-	// rowid aside (colUsed).
-	colsRead map[int]bool
-	inView   bool // the SELECT is part of a view (EP_FromDDL)
+	source
+	rest   []*source
+	inView bool // the SELECT is part of a view (EP_FromDDL)
 }
 
 // Select compiles a SELECT. The layout follows sqlite3Select for a simple
@@ -142,7 +135,7 @@ func (c *compiler) finishCoding(initAddr int) error {
 	return c.unsupported
 }
 
-// query is a SELECT: its FROM table, and its clauses once expand has read
+// query is a SELECT: its FROM clause, and its clauses once expand has read
 // them and resolveNames has resolved their names.
 type query struct {
 	sel *parse.Select
@@ -154,11 +147,11 @@ type query struct {
 	// SELECT share, once the first one has set them, or 0.
 	iLimit, iOffset int
 	scope
-	sub  *query // the SELECT of a FROM view or subquery, or nil
-	nRow int    // nSelectRow: estimated rows, once coded
-	// correlated is SF_Correlated: the query reads one around it. subCorrelated
-	// is fg.isCorrelated: sub does.
-	correlated, subCorrelated bool
+	nRow int // nSelectRow: estimated rows, once coded
+	// correlated is SF_Correlated: the query reads one around it.
+	correlated bool
+	// onToWhere is SF_OnToWhere: where has the terms of an ON clause.
+	onToWhere bool
 	// id is selId, see findInSub. clonedIn is SF_ClonedRhsIn: the query is
 	// that of an IN that is tested in a subquery of FROM too.
 	id       int
@@ -201,13 +194,15 @@ func (q *query) eachExpr(f func(e *parse.Expr)) {
 	}
 }
 
-// eachQuery calls f for q, for the query in its FROM and for those to the left
+// eachQuery calls f for q, for the queries in its FROM and for those to the left
 // of it in a compound SELECT, in the order of sqlite3WalkSelect. depth is that
-// of q; the one in FROM is a level below.
+// of q; those in FROM are a level below.
 func (q *query) eachQuery(depth int, f func(q *query, depth int)) {
 	for ; q != nil; q = q.prior {
 		f(q, depth)
-		q.sub.eachQuery(depth+1, f)
+		for _, src := range q.sources() {
+			src.sub.eachQuery(depth+1, f)
+		}
 	}
 }
 
@@ -226,7 +221,7 @@ func (q *query) first() *query {
 func (c *compiler) resolveSelect(s *parse.Select, sch *schema.Schema) (*query, error) {
 	c.sch = sch
 	q, err := c.expand(s)
-	if err != nil {
+	if err = cmp.Or(err, c.prior); err != nil {
 		return nil, err
 	}
 	if err := c.resolveNames(q); err != nil {
@@ -263,9 +258,10 @@ func (c *compiler) expand(s *parse.Select) (*query, error) {
 	return last, nil
 }
 
-// expandOne is selectExpander: it finds the FROM table, after expanding a view's
+// expandOne is selectExpander: it finds the FROM tables, after expanding a view's
 // SELECT or a subquery, and replaces * in the result by the columns. Then it
-// expands the subqueries in the expressions.
+// expands the subqueries in the expressions. An error in a * is left in c.prior:
+// sqlite3 goes on, and another may replace it.
 func (c *compiler) expandOne(s *parse.Select) (*query, error) {
 	q := &query{sel: s, scope: c.scope, distinct: s.Distinct, limit: s.Limit, where: s.Where, having: s.Having}
 	q.colsRead = map[int]bool{}
@@ -276,33 +272,42 @@ func (c *compiler) expandOne(s *parse.Select) (*query, error) {
 	} else if c.numSelects == 0 {
 		c.numSelects = *s.NumSelects
 	}
-	if f := s.From; f != nil && q.tab == nil {
-		if err := c.fromTable(q, f); err != nil {
-			return nil, err
+	if q.tab == nil {
+		for i, f := range s.From {
+			src := &q.source
+			if i > 0 {
+				src = &source{colsRead: map[int]bool{}}
+				q.rest = append(q.rest, src)
+			}
+			src.join, src.using = f.Join, slices.Clone(f.Using)
+			if err := c.fromTable(src, f, q.inView); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if c.prior != nil {
 		return nil, c.prior
 	}
-	if q.tab != nil {
+	q.cur = -1
+	for _, src := range q.sources() {
 		// sqlite3SrcListAssignCursors.
-		q.cur = c.nTab
+		src.cur = c.nTab
 		c.nTab++
-	} else {
-		q.cur = -1
 	}
+	if err := c.processJoin(q); err != nil {
+		return nil, err
+	}
+	s.Where = q.where
 	c.enter(q)
 	q.complex = slices.ContainsFunc(s.Columns, func(rc parse.ResultColumn) bool {
 		return hasFunc(rc.Expr) || rc.Expr != nil && rc.Expr.Has(parse.FlagSubquery)
 	})
-	var err error
-	if q.cols, err = c.expandColumns(s.Columns); err != nil {
-		return nil, err
-	}
+	q.cols = c.expandColumns(s.Columns)
 	// SQLITE_MAX_COLUMN, after * is expanded.
 	if len(q.cols) > maxColumns {
 		return nil, fmt.Errorf("too many columns in result set")
 	}
+	var err error
 	s.EachExpr(func(e *parse.Expr) {
 		e.EachSubquery(func(e *parse.Expr) {
 			if err != nil {
@@ -318,27 +323,33 @@ func (c *compiler) expandOne(s *parse.Select) (*query, error) {
 	return q, err
 }
 
-// fromTable finds the table, view or subquery f for q.
-func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
+// fromTable finds the table, view or subquery f for src. inView is that of its
+// query.
+func (c *compiler) fromTable(src *source, f *parse.TableRef, inView bool) error {
 	expandSub := func(s *parse.Select, inView bool) (err error) {
 		c.scope = scope{inView: inView}
-		q.sub, err = c.expand(s)
-		return err
+		src.sub, err = c.expand(s)
+		return cmp.Or(err, c.prior)
 	}
 	if f.Sub != nil {
 		if f.Coroutine {
 			rows := c.rows[f.Sub]
-			q.sub, q.co = rows.q, rows.co
-		} else if err := expandSub(f.Sub, q.inView); err != nil {
+			src.sub, src.co = rows.q, rows.co
+		} else if err := expandSub(f.Sub, inView); err != nil {
 			return err
 		}
-		c.enter(q.sub.first())
-		names := c.viewColumnNames(q.sub.first().cols)
+		names := viewColumnNames(src.sub.first().cols)
 		if names == nil {
 			return fmt.Errorf("unsupported: a subquery with several columns of the same name")
 		}
 		// The name of the table is no schema's.
-		q.tab, q.tabName = viewTable("", names), f.Alias
+		src.tab, src.tabName = viewTable("", names), f.Alias
+		if f.Alias == "" {
+			src.tabName = fmt.Sprintf("(subquery-%d)", src.sub.id)
+			if src.sub.sel.MultiValue {
+				src.tabName = "0-ROW VALUES CLAUSE"
+			}
+		}
 		return nil
 	}
 	// The temp schema exists in every connection, holding no tables
@@ -358,10 +369,7 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
 		}
 		return fmt.Errorf("no such table: %s", f.Name)
 	}
-	q.tabName = t.Name
-	if f.Alias != "" {
-		q.tabName = f.Alias
-	}
+	src.tabName = cmp.Or(f.Alias, t.Name)
 	if t.IsView {
 		// The errors of the view's SELECT come first.
 		if c.views == nil {
@@ -374,10 +382,10 @@ func (c *compiler) fromTable(q *query, f *parse.TableRef) error {
 		if v == nil {
 			return t.Unsupported
 		}
-		q.tab = v.tab
+		src.tab = v.tab
 		return expandSub(v.parse(), true)
 	}
-	q.tab = t
+	src.tab = t
 	return t.Unsupported
 }
 
@@ -394,6 +402,11 @@ func (c *compiler) resolveNames(q *query) error {
 			}
 			return fmt.Errorf("SELECTs to the left and right of %s do not have the same number of result columns", next.sel.Op)
 		}
+		if p.onToWhere {
+			if err := checkOn(p); err != nil {
+				return err
+			}
+		}
 	}
 	if q.prior != nil && q.sel.OrderBy != nil {
 		return c.resolveCompoundOrderBy(q)
@@ -401,7 +414,7 @@ func (c *compiler) resolveNames(q *query) error {
 	return nil
 }
 
-// resolveOne resolves the names of q alone: LIMIT and OFFSET, the FROM subquery, the
+// resolveOne resolves the names of q alone: LIMIT and OFFSET, the FROM subqueries, the
 // result columns, HAVING and WHERE, which may refer to their aliases, then
 // ORDER BY and GROUP BY.
 func (c *compiler) resolveOne(q *query) error {
@@ -410,31 +423,34 @@ func (c *compiler) resolveOne(q *query) error {
 	if err := c.resolveLimit(q.limit); err != nil {
 		return err
 	}
-	if q.sub != nil {
+	for _, src := range q.sources() {
+		if src.sub == nil {
+			continue
+		}
 		nRef := c.outer.refs()
 		if c.outer != nil {
 			c.outer.nested++
 		}
 		if q.converted {
-			q.sub.sel.OrderBy = q.sel.OrderBy
+			src.sub.sel.OrderBy = q.sel.OrderBy
 		}
-		if err := c.resolveNames(q.sub); err != nil {
+		if err := c.resolveNames(src.sub); err != nil {
 			return err
 		}
 		if q.converted {
 			// The terms are column numbers now.
 			q.sel.OrderBy = slices.Clone(q.sel.OrderBy)
-			for i, t := range q.sub.terms {
+			for i, t := range src.sub.terms {
 				q.sel.OrderBy[i].Expr = t.e
 			}
-			q.sub.terms, q.sub.sel.OrderBy = nil, nil
+			src.sub.terms, src.sub.sel.OrderBy = nil, nil
 		}
 		if c.outer != nil {
 			c.outer.nested--
 		}
-		q.subCorrelated = c.outer.refs() > nRef
-		c.enter(q)
+		src.subCorrelated = c.outer.refs() > nRef
 	}
+	c.enter(q)
 	// sqlite3ResolveExprNames and sqlite3ResolveExprListNames check each
 	// expression's height first (it matters for a CAST, whose height the
 	// parser does not check).
@@ -482,9 +498,8 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, d *selDest) (
 	}
 	// sqlite3GenerateColumnNames.
 	var names []string
-	c.enter(q.first())
 	for i, rc := range q.first().cols {
-		names = append(names, cmp.Or(c.columnName(rc), fmt.Sprintf("column%d", i+1)))
+		names = append(names, cmp.Or(columnName(rc), fmt.Sprintf("column%d", i+1)))
 	}
 	if err := c.codeQuery(q, d); err != nil {
 		return nil, err
@@ -500,6 +515,9 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	}
 	if q.prior != nil {
 		return c.codeCompound(q, d)
+	}
+	if q.rest != nil {
+		return errJoin
 	}
 	if err := c.flatten(q); err != nil {
 		return err

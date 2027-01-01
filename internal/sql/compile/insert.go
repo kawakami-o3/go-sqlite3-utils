@@ -87,9 +87,9 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	var list []*parse.Expr
 	cur := 0
 	switch {
-	case ins.Select != nil && ins.Select.Prior == nil && ins.Select.From != nil && ins.Select.From.Coroutine:
+	case ins.Select != nil && ins.Select.Prior == nil && len(ins.Select.From) == 1 && ins.Select.From[0].Coroutine:
 		// The rows come from the co-routine of a VALUES.
-		rows := c.rows[ins.Select.From.Sub]
+		rows := c.rows[ins.Select.From[0].Sub]
 		yield, regFromSelect = rows.co.yield, rows.co.base
 		cur = c.nTab
 		nColumn = len(rows.q.cols)
@@ -371,11 +371,11 @@ func tableAffinity(t *schema.Table) string {
 // many columns as the target and no WHERE. The test is wider than
 // xferOptimization's, so as never to code an INSERT it would transfer.
 func xferCandidate(s *parse.Select, sch *schema.Schema, t *schema.Table) bool {
-	if s.Prior != nil || s.From == nil || s.Where != nil || s.GroupBy != nil || s.Having != nil || s.Distinct || s.OrderBy != nil || s.Limit != nil ||
+	if s.Prior != nil || len(s.From) != 1 || s.Where != nil || s.GroupBy != nil || s.Having != nil || s.Distinct || s.OrderBy != nil || s.Limit != nil ||
 		len(s.Columns) != 1 || !s.Columns[0].Star || s.Columns[0].Table != "" {
 		return false
 	}
-	src, ok := sch.Table(s.From.Name)
+	src, ok := sch.Table(s.From[0].Name)
 	return ok && !src.IsView && src.Unsupported == nil && len(src.Columns) == len(t.Columns)
 }
 
