@@ -175,11 +175,12 @@ type CreateIndex struct {
 	Table               string
 	Columns             []string // indexed columns, in order ("" for an expression)
 	// Opaque is set for an index sqlite3 may use in ways not described by
-	// Columns: one on expressions or a partial index.
+	// Columns: one on expressions, or whose WHERE was not read.
 	Opaque bool
 
 	terms sortCols
-	where *Expr
+	// Where is the WHERE of a partial index, or nil.
+	Where *Expr
 }
 
 func (*Explain) stmt()     {}

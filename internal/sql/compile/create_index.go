@@ -13,7 +13,8 @@ func CreateIndex(ci *parse.CreateIndex, sch *schema.Schema) (*vdbe.Program, erro
 	if err != nil {
 		return nil, err
 	}
-	c := &compiler{scope: scope{source: source{tab: t}}}
+	coll, sole := soleUnknownCollation(ci)
+	c := &compiler{scope: scope{source: source{tab: t}}, okConstFactor: true, nTab: 4}
 	initAddr := c.emit(vdbe.Op{Opcode: vdbe.OpInit})
 	if ix == nil {
 		return c.objectExists(initAddr, sch), nil
@@ -29,6 +30,10 @@ func CreateIndex(ci *parse.CreateIndex, sch *schema.Schema) (*vdbe.Program, erro
 	c.emit(vdbe.Op{Opcode: vdbe.OpOpenRead, P1: iTab, P2: int(t.Root), P4: len(t.Columns)})
 	rewind := c.emit(vdbe.Op{Opcode: vdbe.OpRewind, P1: iTab})
 	regRecord := c.newReg()
+	skip := c.newLabel()
+	if ix.Where != nil {
+		c.indexWhere(t, ix, iTab, 0, skip)
+	}
 	base := c.nMem + 1
 	c.nMem += nKey + 1
 	for i, col := range append(ix.Cols[:nKey:nKey], -1) {
@@ -45,6 +50,7 @@ func CreateIndex(ci *parse.CreateIndex, sch *schema.Schema) (*vdbe.Program, erro
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: base, P2: nKey + 1, P3: regRecord})
 	c.emit(vdbe.Op{Opcode: vdbe.OpSorterInsert, P1: iSorter, P2: regRecord})
+	c.resolveLabel(skip)
 	c.emit(vdbe.Op{Opcode: vdbe.OpNext, P1: iTab, P2: rewind + 1})
 	c.jumpHere(rewind)
 
@@ -71,9 +77,9 @@ func CreateIndex(ci *parse.CreateIndex, sch *schema.Schema) (*vdbe.Program, erro
 	c.emit(vdbe.Op{Opcode: vdbe.OpExpire, P2: 1})
 	c.endWrite(initAddr, sch)
 	if c.err != nil {
-		return nil, c.err
+		return c.settle(coll, sole, nil, c.err)
 	}
-	return c.program(iSorter + 1), nil
+	return c.settle(coll, sole, c.program(c.nTab), c.unsupported)
 }
 
 // createIndexTree makes the tree of an index and its row of sqlite_schema,

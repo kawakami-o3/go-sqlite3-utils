@@ -292,9 +292,11 @@ type resolver struct {
 	// which sqlite3 codes without resolving them: likelihood() and the
 	// sizes of row values are not checked.
 	laterRow bool
-	results  []parse.ResultColumn
-	last     error // the last error reported (sqlite3ErrorMsg overwrites)
-	unsup    error // an unsupported construct, which no later error replaces
+	// self is set for an expression in the definition of an index (NC_SelfRef).
+	self    bool
+	results []parse.ResultColumn
+	last    error // the last error reported (sqlite3ErrorMsg overwrites)
+	unsup   error // an unsupported construct, which no later error replaces
 }
 
 // resolve is sqlite3ResolveExprNames for one expression.
@@ -678,6 +680,10 @@ func (r *resolver) lookup(e *parse.Expr) error {
 		m.src.markRead(0)
 	}
 	if e.Table == "" && e.Flags&parse.FlagDblQuoted != 0 {
+		if r.self {
+			*e = parse.Expr{Op: parse.OpString, Text: e.Column, Flags: e.Flags, Pos: e.Pos, End: e.End, Height: e.Height}
+			return nil
+		}
 		return fmt.Errorf("no such column: \"%s\" - should this be a string literal in single-quotes?", e.Column)
 	}
 	return errColumn("no such column", e)

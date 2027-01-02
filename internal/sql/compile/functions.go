@@ -3,7 +3,6 @@ package compile
 import (
 	"fmt"
 	"slices"
-	"strconv"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
@@ -23,8 +22,20 @@ func (r *resolver) function(e *parse.Expr) error {
 	if ok && inlineFunc(parse.FoldName(e.Text)) == inlineLikely {
 		e.Flags |= parse.FlagUnlikely
 	}
+	if r.self {
+		// A wrong call, which the definition of an index has only in a
+		// file made by hand or with functions of its own, and one not
+		// implemented are found as it is coded.
+		e.Flags |= parse.FlagPure
+		for _, x := range e.List {
+			if r.walk(x) != nil {
+				break
+			}
+		}
+		return nil
+	}
 	fail := func(format string) { r.last = fmt.Errorf(format, e.Text) }
-	if ok && parse.EqualName(e.Text, "likelihood") && !r.laterRow && !isProbability(e.List[1]) {
+	if ok && parse.EqualName(e.Text, "likelihood") && !r.laterRow && !parse.IsProbability(e.List[1]) {
 		fail("second argument to %s() must be a constant between 0.0 and 1.0")
 	}
 	if ok && def.Kind == function.Direct && r.c.inView {
@@ -96,16 +107,6 @@ func (r *resolver) ownAgg(e *parse.Expr) {
 // readBy reports whether e reads one of the tables of s.
 func (s *scope) readBy(e *parse.Expr) bool {
 	return slices.ContainsFunc(s.sources(), func(src *source) bool { return readsCursor(e, src.cur) })
-}
-
-// isProbability is whether exprProbability takes e: a literal with a
-// decimal point or an exponent, up to 1.0.
-func isProbability(e *parse.Expr) bool {
-	if e.Op != parse.OpFloat {
-		return false
-	}
-	v, err := strconv.ParseFloat(e.Text, 64)
-	return err == nil && v <= 1
 }
 
 // eachAgg calls f with each call of an aggregate in e.

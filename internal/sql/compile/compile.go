@@ -82,6 +82,11 @@ type compiler struct {
 	inCTE bool
 	// cursors are those of the FROM clauses, see assignCursors.
 	cursors map[*parse.TableRef]int
+	// selfRef is set while an expression in the definition of an index is
+	// coded, and regRow is the register of the rowid of the row it is for,
+	// with the columns after it, or 0 for the row of a cursor (iSelfTab).
+	selfRef bool
+	regRow  int
 	// recursive is the table of each term of a FROM clause that reads the
 	// recursive common table expression it is in.
 	recursive map[*parse.TableRef]*schema.Table
@@ -959,7 +964,7 @@ func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
 		return nil
 	}
 	for _, ix := range src.tab.Indexes {
-		if ix.Opaque {
+		if ix.Unread() {
 			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or a partial index", src.tab.Name)
 		}
 	}
