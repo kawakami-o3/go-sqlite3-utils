@@ -217,7 +217,13 @@ func (x *index) last() {
 // del is OP_Delete on the index: the current record goes, and the cursor
 // is left on the one after it.
 func (x *index) del() {
-	blk := append(x.blocks[x.b][:x.i], x.blocks[x.b][x.i+1:]...)
+	blk := x.blocks[x.b]
+	if x.i == 0 {
+		blk[0] = entry{} // as from a queue
+		blk = blk[1:]
+	} else {
+		blk = append(blk[:x.i], blk[x.i+1:]...)
+	}
 	if len(blk) == 0 {
 		x.blocks = append(x.blocks[:x.b], x.blocks[x.b+1:]...)
 		x.i = 0

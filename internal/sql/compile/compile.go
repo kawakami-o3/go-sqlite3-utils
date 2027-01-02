@@ -552,7 +552,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, d *selDest) (
 // codeQuery is the rest of sqlite3Select, for a SELECT whose names are
 // resolved.
 func (c *compiler) codeQuery(q *query, d *selDest) error {
-	if d.kind == destExists || d.kind == destDistFifo {
+	if d.kind == destExists || d.distinct() {
 		q.terms, q.distinct = nil, false // IgnorableDistinct
 	}
 	if q.prior != nil {
@@ -564,7 +564,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if q.prior != nil {
 		return c.codeCompound(q, d) // flatten made it one
 	}
-	if d.kind == destExists || d.kind == destFifo || d.kind == destDistFifo {
+	if d.kind == destExists || d.kind >= destFifo {
 		q.terms = nil // IgnorableOrderby
 	}
 	c.existsToJoin(q, q.where)
@@ -705,7 +705,7 @@ func (c *compiler) plainSelect(q *query, o *selOut, limit *parse.Expr, dterms []
 	}
 	pl := c.plan(w, planReq{orderBy: q.terms, limit: limit, nCols: len(q.cols), distinct: dterms, results: q.cols})
 	if pl.nRowOut < q.nRow {
-		if q.nRow = pl.nRowOut; o.dest.kind == destDistFifo {
+		if q.nRow = pl.nRowOut; o.dest.distinct() {
 			q.nRow -= 30
 		}
 	}
@@ -760,9 +760,14 @@ type selDest struct {
 	// open is set for a destTable whose table is yet to be opened
 	// (SRT_EphemTab).
 	open bool
-	// unique is set for a destDistFifo whose rows are known to be new.
+	// unique is set for a distinct one whose rows are known to be new.
 	unique bool
+	// order is the ORDER BY of a destQueue or destDistQueue (pOrderBy).
+	order []orderTerm
 }
+
+// distinct reports whether d keeps each row once.
+func (d *selDest) distinct() bool { return d.kind == destDistFifo || d.kind == destDistQueue }
 
 // openTable opens the table of n columns that d is, if it is not open yet.
 func (c *compiler) openTable(d *selDest, n int) {
@@ -783,6 +788,8 @@ const (
 	destTable                     // SRT_Table: a row of the ephemeral table of cursor parm
 	destFifo                      // SRT_Fifo: as destTable, in any order
 	destDistFifo                  // SRT_DistFifo: as destFifo, if the ephemeral index of cursor parm+1 has no such row
+	destQueue                     // SRT_Queue: a row of the ephemeral index of cursor parm, by order
+	destDistQueue                 // SRT_DistQueue: as destQueue, with the index of destDistFifo
 )
 
 // codeRow hands on the row of n columns in d.base.
@@ -801,6 +808,8 @@ func (c *compiler) codeRow(d *selDest, n int) {
 		if d.bloom != 0 {
 			c.emit(vdbe.Op{Opcode: vdbe.OpFilterAdd, P1: d.bloom, P3: d.base, P4: n})
 		}
+	case destQueue, destDistQueue:
+		c.queueRow(d, n)
 	case destTable, destFifo, destDistFifo:
 		r := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: d.base, P2: n, P3: r})
