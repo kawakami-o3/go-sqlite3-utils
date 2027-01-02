@@ -4,6 +4,7 @@ import "strings"
 
 // Delete is `DELETE FROM [schema.]table [AS alias] [WHERE expr]`.
 type Delete struct {
+	With  *With // or nil
 	Table TableRef
 	Where *Expr
 	// Coroutines are those of the statement, see setCoroutines.

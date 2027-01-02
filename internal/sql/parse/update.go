@@ -8,6 +8,7 @@ import (
 // Update is `UPDATE [schema.]table [AS alias] SET col = expr, ... [WHERE
 // expr]`. An item `(col, ...) = (expr, ...)` is in Set as one for each column.
 type Update struct {
+	With  *With // or nil
 	Table TableRef
 	Set   []SetItem
 	Where *Expr
