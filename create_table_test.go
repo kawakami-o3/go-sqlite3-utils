@@ -85,6 +85,8 @@ func TestCreateTableKeys(t *testing.T) {
 		"CREATE TABLE n(a, UNIQUE(zz) 5)", "CREATE TABLE n(a, UNIQUE(zz), 5)", "CREATE TABLE n(a, a UNIQUE 5)", "CREATE TABLE n(a, b, a int 5)", "CREATE TABLE sqlite_x 5", "CREATE TABLE sqlite_x(5)", "CREATE TABLE n(a COLLATE nosuch 5)", "CREATE TABLE n(a DEFAULT (b) 5)", "CREATE TABLE n(a, a, !)", "CREATE TABLE n(a, a !)", "CREATE TABLE n(a) VIRTUAL int", "CREATE TABLE n(a varchar(1_0))", "CREATE TABLE n(a, b AS (n.a), CHECK (zz))", "CREATE TABLE n(a CHECK (zz), b AS (x.a))",
 		// The errors of what is refused come before the refusal.
 		"CREATE TABLE n(a UNIQUE ON CONFLICT FAIL, a)", "CREATE TABLE n(a INTEGER PRIMARY KEY AUTOINCREMENT, a)", "CREATE TABLE n(a NOT NULL ON CONFLICT FAIL, a)", "CREATE TABLE n(a, b) WITHOUT ROWID", "CREATE TABLE n(a foo UNIQUE) STRICT", "CREATE TABLE n(a INTEGER PRIMARY KEY AUTOINCREMENT) WITHOUT ROWID",
+		// An unknown last table option is replaced by sqlite3EndTable errors, while one followed by a comma stays.
+		"CREATE TABLE n(a) WITHOUT ROWID, TEXT", "CREATE TABLE n(a) WITHOUT ROWID, WITHOUT FOO", "CREATE TABLE n(a foo) STRICT, TEXT", "CREATE TABLE n(a INTEGER PRIMARY KEY AUTOINCREMENT) WITHOUT ROWID, TEXT", "CREATE TABLE n(a) TEXT, WITHOUT ROWID", "CREATE TABLE n(a) TEXT", "CREATE TABLE n(a) WITHOUT FOO",
 	}
 	// Where the parser's stack ends.
 	for n := 2487; n < 2493; n++ {

@@ -34,6 +34,9 @@ func (p *parser) fail(err error) {
 // failOver is fail for an error that takes the place of one found at the same
 // token, as those of sqlite3 do where nothing checks for an earlier one.
 func (p *parser) failOver(err error) {
+	if err == nil {
+		return
+	}
 	if p.heightPos == p.pos {
 		p.heightErr = nil
 	}
@@ -719,8 +722,9 @@ func (p *parser) endTable(st *ctState) error {
 		if !st.hasPK {
 			return fmt.Errorf("PRIMARY KEY missing on table %s", ct.Name)
 		}
-		if st.iPKey >= 0 {
-			// convertToWithoutRowidTable makes the index of the key now.
+		if st.iPKey >= 0 && p.heightErr == nil {
+			// convertToWithoutRowidTable makes the index of the key now, unless
+			// an earlier error stops sqlite3CreateIndex.
 			c := ct.Columns[st.iPKey].Name
 			key := &sortCols{names: []string{c}, exprs: []*Expr{{Op: OpID, Column: c}}, desc: []bool{false}}
 			r.err = p.addAutoIndex(st, key, st.keyConf, true, false)
