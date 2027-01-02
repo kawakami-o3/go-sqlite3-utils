@@ -397,6 +397,9 @@ func (c *compiler) fromTable(src *source, f *parse.TableRef, inView bool) error 
 		if c.views == nil {
 			c.views = map[*schema.Table]*viewInfo{}
 		}
+		if c.views[t] == nil && c.prior != nil {
+			return c.prior
+		}
 		v, err := newViewInfo(t, c.sch, c.views)
 		if err != nil {
 			return err
@@ -408,7 +411,11 @@ func (c *compiler) fromTable(src *source, f *parse.TableRef, inView bool) error 
 		// The names of a WITH around the view are not visible in it.
 		defer func(w *withScope) { c.with = w }(c.with)
 		c.with = nil
-		return expandSub(v.parse(), true)
+		// An error before it does not end the search for the other tables.
+		if err := expandSub(v.parse(), true); c.prior == nil {
+			return err
+		}
+		return nil
 	}
 	src.tab = t
 	return t.Unsupported

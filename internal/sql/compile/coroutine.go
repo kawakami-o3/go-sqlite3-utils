@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"errors"
 	"slices"
 	"strings"
 
@@ -124,8 +123,8 @@ func (c *compiler) addTypes(q *query) {
 
 // codeSub codes the subquery of term i of the FROM of q (tag-select-0400): as a
 // co-routine, or as a subroutine that puts its rows in an ephemeral table, which
-// two uses of a view share. An error in it is left in c.err: sqlite3 goes on with
-// q, where another may replace it.
+// two uses of a view share, and all of a common table expression. An error in it
+// is left in c.err: sqlite3 goes on with q, where another may replace it.
 func (c *compiler) codeSub(q *query, i int) error {
 	srcs := q.sources()
 	src := srcs[i]
@@ -161,8 +160,12 @@ func (c *compiler) codeSub(q *query, i int) error {
 		src.co = co
 		return nil
 	}
-	if src.cte != nil && src.cte.shared() {
-		c.setUnsupported(errors.New("unsupported: common table expression whose rows are kept"))
+	if t := src.cte; t != nil && t.fill != nil {
+		c.emit(vdbe.Op{Opcode: vdbe.OpGosub, P1: t.fill.regReturn, P2: t.fill.iAddr})
+		if src.cur != t.cur { // a copy has the same
+			c.emit(vdbe.Op{Opcode: vdbe.OpOpenDup, P1: src.cur, P2: t.cur})
+		}
+		return nil
 	}
 	if prior := src.sameView(srcs[:i]); prior != nil {
 		if prior.fill != nil {
@@ -189,6 +192,9 @@ func (c *compiler) codeSub(q *query, i int) error {
 	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: s.regReturn, P2: s.iAddr})
 	c.jumpHere(top)
+	if src.cte != nil && !src.subCorrelated {
+		src.cte.fill, src.cte.cur = s, src.cur
+	}
 	return nil
 }
 
