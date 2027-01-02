@@ -371,6 +371,7 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 				return true, err
 			}
 			empty = c.bt.Eof()
+			c.nullRow = empty
 		}
 		if empty && op.P2 > 0 {
 			vm.pc = op.P2
@@ -393,7 +394,7 @@ func (vm *VM) stepSort(op *Op) (bool, error) {
 		if err := c.bt.Prev(); err != nil {
 			return true, err
 		}
-		if !c.bt.Eof() {
+		if c.nullRow = c.bt.Eof(); !c.nullRow {
 			vm.pc = op.P2
 		}
 	case OpSeekLT, OpSeekLE:

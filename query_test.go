@@ -904,8 +904,7 @@ func TestKeywordPositions(t *testing.T) {
 }
 
 // TestIndexedTables checks that queries on tables with indexes match
-// sqlite3, those it answers through an index too, and that a table with an
-// index on expressions or a partial one is refused.
+// sqlite3, those it answers through an index too.
 func TestIndexedTables(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
@@ -927,19 +926,12 @@ func TestIndexedTables(t *testing.T) {
 		CREATE TABLE m(id INTEGER PRIMARY KEY, a, b);
 		CREATE INDEX "m i" ON m("a" COLLATE nocase DESC, b);
 		INSERT INTO m VALUES (1, 'B', 2), (2, 'a', 1);`)
-	refused := []string{
-		"SELECT * FROM e",
-	}
-	for _, q := range refused {
-		_, _, err := query(t, db, q)
-		if err == nil || !strings.Contains(err.Error(), "unsupported") {
-			t.Errorf("%s: err = %v, want unsupported", q, err)
-		}
-	}
 	diffQueries(t, db, []string{
 		"SELECT b FROM t",
 		"SELECT rowid FROM t",
 		"SELECT a FROM t WHERE b > 'b'",
+		"SELECT * FROM e",
+		"SELECT b FROM e WHERE a + b = 3",
 		"SELECT * FROM pt",
 		"SELECT a FROM pt WHERE b > 0",
 		"SELECT * FROM t WHERE b = 'a'",

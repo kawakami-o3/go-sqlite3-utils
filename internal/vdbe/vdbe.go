@@ -380,9 +380,10 @@ type cursor struct {
 	// row.
 	rec     *record.Row
 	decoded bool
-	// nullRow is VdbeCursor.nullRow, for a B-tree cursor that could not
-	// seek back to its row after another write moved it
-	// (handleMovedCursor): its columns and rowid are NULL until it moves.
+	// nullRow is VdbeCursor.nullRow, for a B-tree cursor that was just opened,
+	// went past the last row or could not seek back to its row after another
+	// write moved it (handleMovedCursor): its columns and rowid are NULL until
+	// it moves.
 	nullRow bool
 	// seekResult is VdbeCursor.seekResult: nonzero after OP_NotExists or
 	// OP_SeekRowid did not find the row, or OP_NoConflict the entry, for
@@ -408,12 +409,17 @@ func (c *cursor) invalidate() {
 
 // moveto is sqlite3VdbeCursorMoveto for a B-tree cursor with a deferred
 // seek, which it makes, or whose position a write saved (handleMovedCursor):
-// it seeks its row again, and is a null row if the row is gone.
+// it seeks its row again, and is a null row if the row is gone or it was on none.
 func (c *cursor) moveto() error {
 	if c.deferred {
 		return c.finishMoveto()
 	}
-	if c.bt == nil || !c.bt.Moved() {
+	if c.bt == nil {
+		return nil
+	}
+	if !c.bt.Moved() {
+		// A seek that found no row leaves nullRow unset until something is read.
+		c.nullRow = c.nullRow || c.bt.Eof()
 		return nil
 	}
 	c.invalidate()
@@ -667,7 +673,7 @@ func (vm *VM) step() (bool, error) {
 				return false, err
 			}
 			c.invalidate()
-			if c.bt.Eof() {
+			if c.nullRow = c.bt.Eof(); c.nullRow {
 				vm.pc = op.P2
 			}
 		case OpIfEmpty:
@@ -677,7 +683,7 @@ func (vm *VM) step() (bool, error) {
 				return false, err
 			}
 			c.invalidate()
-			if c.bt.Eof() {
+			if c.nullRow = c.bt.Eof(); c.nullRow {
 				vm.pc = op.P2
 			}
 		case OpNext:
@@ -701,7 +707,7 @@ func (vm *VM) step() (bool, error) {
 				return false, err
 			}
 			c.invalidate()
-			if !c.bt.Eof() {
+			if c.nullRow = c.bt.Eof(); !c.nullRow {
 				vm.pc = op.P2
 			}
 		case OpRowid:

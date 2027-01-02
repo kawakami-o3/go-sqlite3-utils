@@ -103,6 +103,7 @@ const (
 	flagTop                            // WHERE_TOP_LIMIT
 	flagOneRow                         // WHERE_ONEROW
 	flagCovering                       // WHERE_IDX_ONLY
+	flagExprIdx                        // WHERE_EXPRIDX
 )
 
 // lterm is a term a loop uses (aLTerm): the term and its index in its own
@@ -560,7 +561,7 @@ func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 // notNull is indexColumnNotNull for column j of ix, or of the rowid when ix
 // is nil.
 func (s *source) notNull(ix *schema.Index, j int) bool {
-	return ix == nil || j == len(ix.Cols) || s.tab.Columns[ix.Cols[j]].NotNull
+	return ix == nil || j == len(ix.Cols) || ix.Cols[j] >= 0 && s.tab.Columns[ix.Cols[j]].NotNull
 }
 
 // shortCut is whereShortCut, for a query on one table: a lookup of the first
@@ -594,9 +595,7 @@ func (p *planner) shortCut() *wloop {
 			l.transcons = hits[0].equiv
 		}
 		if len(l.terms) == len(ix.Cols) {
-			if p.covers(src, ix, true) {
-				l.flags |= flagCovering
-			}
+			l.flags |= p.covers(src, ix, true)
 			return l
 		}
 	}
@@ -703,6 +702,9 @@ func (p *planner) sortIdx(src *source, i int, ix *schema.Index) int {
 		if (x.Op == parse.OpColumn || x.Op == opAggColumn) && x.Cursor == src.cur && (x.ColIdx < 0 || ix != nil && slices.Contains(ix.Cols, x.ColIdx)) {
 			return i + 1
 		}
+		if ix != nil && slices.ContainsFunc(p.c.exprs(src, ix), func(y *parse.Expr) bool { return isIndexed(x, y, src.cur) }) {
+			return i + 1
+		}
 	}
 	return 0
 }
@@ -722,7 +724,11 @@ func tableWidth(t *schema.Table) int {
 func indexWidth(t *schema.Table, ix *schema.Index) int {
 	n := 1 // the rowid
 	for _, i := range ix.Cols {
-		n += t.Columns[i].SizeEst()
+		if i == schema.ExprCol {
+			n++
+		} else {
+			n += t.Columns[i].SizeEst()
+		}
 	}
 	return logEst(uint64(n * 4))
 }
@@ -762,13 +768,13 @@ func eachColumn(e *parse.Expr, cur int, nested bool, f func(col int)) {
 	})
 }
 
-// covers reports whether ix has every column the statement reads
-// (WHERE_IDX_ONLY). The columns from 63 on share a bit of colUsed: sqlite3
-// tells them apart only with the SELECT at hand (whereIsCoveringIndex), and
-// not in whereShortCut.
-func (p *planner) covers(src *source, ix *schema.Index, shortCut bool) bool {
+// covers is flagCovering if ix has every column the statement reads, flagExprIdx if
+// it seems to as some are in its expressions, or 0. The columns from 63 on share a
+// bit of colUsed: sqlite3 tells them apart only with the SELECT at hand, as it does
+// for the expressions, and not in whereShortCut.
+func (p *planner) covers(src *source, ix *schema.Index, shortCut bool) loopFlags {
 	if ix.Covering {
-		return true
+		return flagCovering
 	}
 	beyond := func(col int) bool { return col >= bms-1 }
 	constant := map[int]bool{} // not read
@@ -777,24 +783,19 @@ func (p *planner) covers(src *source, ix *schema.Index, shortCut bool) bool {
 			p.c.partialColumns(src.tab, cond, func(col int, _ *parse.Expr) { constant[col] = true })
 		}
 	}
-	last := false
+	covered, last := true, false
 	for col := range src.colsRead {
-		if !beyond(col) && !constant[col] && !slices.Contains(ix.Cols, col) {
-			return false
-		}
+		covered = covered && (beyond(col) || constant[col] || slices.Contains(ix.Cols, col))
 		last = last || beyond(col)
 	}
-	if !last {
-		return true
+	if covered && !last {
+		return flagCovering
 	}
-	if shortCut || p.query == nil || !slices.ContainsFunc(ix.Cols, beyond) {
-		return false
+	exprs := p.c.exprs(src, ix)
+	if shortCut || p.query == nil || exprs == nil && !(covered && slices.ContainsFunc(ix.Cols, beyond)) {
+		return 0
 	}
-	covered := true
-	p.query.eachExpr(func(e *parse.Expr) {
-		eachColumn(e, src.cur, true, func(col int) { covered = covered && slices.Contains(ix.Cols, col) })
-	})
-	return covered
+	return p.coversQuery(src, ix, exprs)
 }
 
 // addAll is whereLoopAddAll: the loops on each table.
@@ -854,10 +855,8 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 		p.lastSortIdx = sortIdx
 		base := base
 		base.kind, base.ix, base.nOut = loopIndex, ix, rows
-		covering := p.covers(src, ix, false)
-		if covering {
-			base.flags = flagCovering
-		}
+		base.flags = p.covers(src, ix, false)
+		covering := base.flags != 0
 		width, tabWidth := indexWidth(src.tab, ix), tableWidth(src.tab)
 		if sortIdx != 0 || ix.Where != nil || covering && width < tabWidth && !p.onePass {
 			base.sortIdx = sortIdx
@@ -868,7 +867,11 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 			}
 			p.outputAdjust(wc, &l)
 			l.oneIfExists()
-			p.insert(&l)
+			// The rows without a match would find the cursor of the index
+			// elsewhere.
+			if !src.right() || ix.Exprs == nil {
+				p.insert(&l)
+			}
 		}
 		p.addSearches(wc, ix, base, 0)
 	}
@@ -932,15 +935,15 @@ const (
 	woNull
 )
 
-// wo is the column on the left of a term and its WO_* class, 0 when a loop
-// cannot use it: not a comparison of the column (or only WO_EQUIV), or a
+// wo is the column on the left of a term (at) and its WO_* class, 0 when a loop
+// cannot use it: not a comparison of a column (or only WO_EQUIV), or a
 // right side that reads one of the tables notReady (prereqRight).
 func (t *term) wo(notReady uint64) (int, int) {
 	e := t.e
 	if !t.leftCol || !t.single {
 		return 0, 0
 	}
-	col := t.col().ColIdx
+	col := t.at.col
 	if t.prereqRight&notReady != 0 {
 		return col, 0
 	}
@@ -977,7 +980,7 @@ type scanHit struct {
 
 // scanRowid is scan for the rowid.
 func (w *whereClause) scanRowid(src *source, mask int, notReady uint64) []scanHit {
-	return w.scan(src.cur, -1, mask, notReady, nil)
+	return w.scan(src.cur, -1, mask, notReady, nil, nil)
 }
 
 // scanIndex is scan for column j of ix, or for the rowid with ix nil: only
@@ -986,8 +989,15 @@ func (w *whereClause) scanIndex(src *source, ix *schema.Index, j, mask int, notR
 	if ix == nil || j == len(ix.Cols) || ix.Cols[j] == src.tab.RowidAlias {
 		return w.scanRowid(src, mask, notReady)
 	}
-	aff := colAffinity(src.tab.Columns[ix.Cols[j]].Affinity)
-	return w.scan(src.cur, ix.Cols[j], mask, notReady, func(e *parse.Expr) bool {
+	var x *parse.Expr
+	var aff byte
+	if ix.Cols[j] == schema.ExprCol {
+		x = w.c.exprs(src, ix)[j]
+		aff = affinity(x)
+	} else {
+		aff = colAffinity(src.tab.Columns[ix.Cols[j]].Affinity)
+	}
+	return w.scan(src.cur, ix.Cols[j], mask, notReady, x, func(e *parse.Expr) bool {
 		return indexAffinityOK(e, aff) && parse.EqualName(nnColl(w.c.compareCollSeq(e)), ix.Colls[j])
 	})
 }
@@ -1011,20 +1021,21 @@ func indexAffinityOK(e *parse.Expr, aff byte) bool {
 }
 
 // scan is whereScanInit and whereScanNext for the column col, -1 for the
-// rowid, of the table of cursor cur with the operators mask, over w and the
+// rowid, or for the expression x of an index (schema.ExprCol), of the table of
+// cursor cur with the operators mask, over w and the
 // clauses outside it, leaving out the terms whose right side reads one of the
 // tables notReady: the terms on the column,
 // then those on each column found equal to it (an = or IS with WO_EQUIV on a
 // column already in the list), up to ten columns. fits, if any, is to accept
 // a term other than an IS NULL.
-func (w *whereClause) scan(cur, col, mask int, notReady uint64, fits func(e *parse.Expr) bool) []scanHit {
+func (w *whereClause) scan(cur, col, mask int, notReady uint64, x *parse.Expr, fits func(e *parse.Expr) bool) []scanHit {
 	equiv := []tabCol{{cur, col}}
 	var hits []scanHit
 	for k := 0; k < len(equiv); k++ {
-		for x := w; x != nil; x = x.outer {
-			for i := range x.terms {
-				t := &x.terms[i]
-				if !t.leftCol || !isColumn(t.col(), equiv[k].cur, equiv[k].col) {
+		for wc := w; wc != nil; wc = wc.outer {
+			for i := range wc.terms {
+				t := &wc.terms[i]
+				if !t.leftCol || t.at != equiv[k] || col == schema.ExprCol && k == 0 && !isIndexed(t.e.Left, x, cur) {
 					continue
 				}
 				if t.equiv && len(equiv) < 11 {
@@ -1044,7 +1055,7 @@ func (w *whereClause) scan(cur, col, mask int, notReady uint64, fits func(e *par
 				if op&(woEq|woIs) != 0 && isColumn(t.e.Right, cur, col) {
 					continue
 				}
-				hits = append(hits, scanHit{x, i, op, k > 0})
+				hits = append(hits, scanHit{wc, i, op, k > 0})
 			}
 		}
 	}
@@ -1108,7 +1119,7 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			l.flags |= flagIn
 		case woEq, woIs:
 			l.flags |= flagEq
-			if base.nEq == nKey || nInMul == 0 && base.nEq == nKey-1 && (ix.UniqNotNull || nKey == 1 && ix.Unique && h.op == woEq) {
+			if base.nEq == nKey || nInMul == 0 && base.nEq == nKey-1 && ix.Cols[base.nEq] != schema.ExprCol && (ix.UniqNotNull || nKey == 1 && ix.Unique && h.op == woEq) {
 				l.flags |= flagOneRow
 			}
 			l.transcons = base.transcons || h.equiv
@@ -1131,7 +1142,7 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			l.nOut = rangeOut(base.nOut, l.btm.t, l.top.t)
 		} else {
 			l.nEq++
-			if t.truthProb <= 0 && ix != nil && l.nEq <= nKey {
+			if t.truthProb <= 0 && ix != nil && l.nEq <= nKey && ix.Cols[l.nEq-1] != schema.ExprCol {
 				l.nOut += t.truthProb - nIn
 			} else {
 				l.nOut += est[l.nEq] - est[l.nEq-1]
@@ -1152,7 +1163,7 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			}
 		} else {
 			l.rRun = logEstAdd(rLogSize, l.nOut+1+15*indexWidth(src.tab, ix)/tableWidth(src.tab))
-			if l.flags&flagCovering == 0 {
+			if l.flags&(flagCovering|flagExprIdx) == 0 {
 				l.rRun = logEstAdd(l.rRun, l.nOut+16)
 			}
 		}
@@ -1692,7 +1703,11 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 				col = ix.Cols[j]
 			}
 		}
-		if col >= 0 && j >= l.nEq && !src.tab.Columns[col].NotNull {
+		var x *parse.Expr
+		if col == schema.ExprCol {
+			x = p.c.exprs(src, ix)[j]
+		}
+		if x != nil || col >= 0 && j >= l.nEq && !src.tab.Columns[col].NotNull {
 			orderDistinct = false
 		}
 		match := -1
@@ -1700,8 +1715,9 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 			if sat[i] || !once {
 				continue
 			}
-			if isTableColumn(skipCollateAndLikely(t.e), src.cur, col) &&
-				(col < 0 || parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])) {
+			e := skipCollateAndLikely(t.e)
+			if (x == nil && isTableColumn(e, src.cur, col) || x != nil && isIndexed(e, x, src.cur)) &&
+				(col == -1 || parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])) {
 				match = i
 				break
 			}
@@ -1731,7 +1747,7 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 			break
 		}
 		sat[match] = true
-		if col < 0 {
+		if col == -1 {
 			// The rowid tells every row apart.
 			return true, rev
 		}

@@ -3,6 +3,7 @@ package vdbe
 import (
 	"bytes"
 	"math"
+	"slices"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/btree"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
@@ -379,16 +380,32 @@ func (vm *VM) stepIndex(op *Op) (ok bool, err error) {
 	case OpIdxDelete:
 		// The entry with the P5 registers from P2 as its first fields. One
 		// that is not there means a corrupt index (SQLITE_CORRUPT_INDEX).
+		// An entry that is the record in register P3 stays, and P3 becomes
+		// NULL. P4 are the fields that are expressions.
 		c := vm.cursors[op.P1]
 		c.invalidate()
-		res, err := c.bt.IndexMoveto(c.key(vm.regs[op.P2 : op.P2+int(op.P5)]))
+		key := vm.regs[op.P2 : op.P2+int(op.P5)]
+		res, err := c.bt.IndexMoveto(c.key(key))
 		if err != nil {
 			return true, err
 		}
 		if res != 0 {
-			return true, record.ErrCorrupt
+			exprs, _ := op.P4.([]int)
+			if found, err := c.findKey(key, exprs); err != nil {
+				return true, err
+			} else if !found {
+				return true, record.ErrCorrupt
+			}
 		}
 		c.seekResult = 0
+		if op.P3 != 0 {
+			if same, err := c.isEntry(vm.regs[op.P3]); err != nil {
+				return true, err
+			} else if same {
+				vm.regs[op.P3] = record.Value{}
+				break
+			}
+		}
 		return true, c.bt.Delete(false)
 	case OpIntCopy:
 		vm.regs[op.P2] = intVal(vm.regs[op.P1].Int)
@@ -396,6 +413,84 @@ func (vm *VM) stepIndex(op *Op) (ok bool, err error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// findKey is sqlite3VdbeFindIndexKey: the value of an expression may not be what it
+// was when the entry was made, so it looks for an entry with the same other fields
+// as key, first near the cursor and then in all of the index. exprs are the fields
+// that are expressions; without any, no other entry will do.
+func (c *cursor) findKey(key []record.Value, exprs []int) (bool, error) {
+	if len(exprs) == 0 {
+		return false, nil
+	}
+	const near = 10 // BTREE_FDK_RANGE
+	steps := 2 * near
+	for i := 0; i < near && !c.bt.Eof(); i++ {
+		if err := c.bt.Prev(); err != nil {
+			return false, err
+		}
+		if c.bt.Eof() {
+			if err := c.bt.First(); err != nil {
+				return false, err
+			}
+			steps = -1
+			break
+		}
+	}
+	for !c.bt.Eof() {
+		for i := 0; i != steps && !c.bt.Eof(); i++ {
+			if same, err := c.matches(key, exprs); same || err != nil {
+				return same, err
+			}
+			if err := c.bt.Next(); err != nil {
+				return false, err
+			}
+		}
+		if steps < 0 {
+			break
+		}
+		steps = -1
+		if err := c.bt.First(); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// matches is vdbeIsMatchingIndexKey: whether the entry the cursor is on has the
+// values key but for the fields exprs.
+func (c *cursor) matches(key []record.Value, exprs []int) (bool, error) {
+	n, err := c.bt.PayloadSize()
+	if err != nil {
+		return false, err
+	}
+	entry, err := c.bt.Entry(n)
+	if err != nil {
+		return false, err
+	}
+	vals, err := record.Decode(entry)
+	if err != nil {
+		return false, err
+	}
+	for i, v := range key {
+		if i >= len(vals) {
+			return false, record.ErrCorrupt
+		}
+		if !(i < 64 && slices.Contains(exprs, i)) && Compare(vals[i], v, c.ki.Colls[i]) != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// isEntry is vdbeIndexKeyCompare: whether the entry the cursor is on is rec.
+func (c *cursor) isEntry(rec record.Value) (bool, error) {
+	n, err := c.bt.PayloadSize()
+	if err != nil || rec.Type != record.Blob || n != uint64(len(rec.Bytes)) {
+		return false, err
+	}
+	entry, err := c.bt.Entry(n)
+	return err == nil && bytes.Equal(entry, rec.Bytes), err
 }
 
 // idxRowid is sqlite3VdbeIdxRowid: the rowid is the last field of the

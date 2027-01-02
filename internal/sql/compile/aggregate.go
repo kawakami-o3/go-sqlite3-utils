@@ -341,6 +341,10 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 	if l == nil {
 		return false
 	}
+	if slices.ContainsFunc(l.levels, func(l *whereLevel) bool { return l.ix != nil && l.ix.Exprs != nil }) {
+		// optimizeAggregateUseOfIndexedExpr.
+		c.setUnsupported(errors.New("unsupported: GROUP BY with an index on expressions"))
+	}
 	c.assignAggRegs(a)
 	useSorter := pl.nOBSat != n
 	sortOut := 0

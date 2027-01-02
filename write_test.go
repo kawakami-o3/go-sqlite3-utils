@@ -347,7 +347,7 @@ func TestWriteUnsupported(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
 	setup := tSchema + ";" + uSchema + ";" +
-		"CREATE TABLE ix(a); CREATE INDEX ixa ON ix(a + 1); CREATE TABLE ck(a CHECK(a > 0)); CREATE TABLE ai(a INTEGER PRIMARY KEY AUTOINCREMENT);" +
+		"CREATE TABLE ck(a CHECK(a > 0)); CREATE TABLE ai(a INTEGER PRIMARY KEY AUTOINCREMENT);" +
 		"CREATE TABLE st(a INT) STRICT; CREATE TABLE fn(a, b DEFAULT (random())); CREATE TABLE tr(a);" +
 		"CREATE TRIGGER trg AFTER INSERT ON tr BEGIN SELECT 1; END; CREATE VIEW vw AS SELECT 1;" +
 		"CREATE TABLE big(a); INSERT INTO big VALUES(zeroblob(3000)); CREATE TABLE ts(a, b DEFAULT CURRENT_TIMESTAMP);"
@@ -357,7 +357,6 @@ func TestWriteUnsupported(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []string{
-		"UPDATE ix SET a = 1",
 		"INSERT INTO ck VALUES(1)",
 		"INSERT INTO ai VALUES(1)",
 		"INSERT INTO st VALUES(1)",

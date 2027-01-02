@@ -458,7 +458,10 @@ func (c *compiler) impliedTerms(w *whereClause, l *whereLevel) {
 		if t.virtual || t.coded || !t.single || !t.equiv || !t.ownCol(l.src.cur) {
 			continue
 		}
-		alt := w.findTerm(l.src.cur, t.col().ColIdx, woEq|woIs|woIn, l.notReady|l.self)
+		if t.at.col == schema.ExprCol {
+			continue // sqlite3WhereFindTerm finds none without an index
+		}
+		alt := w.findTerm(l.src.cur, t.at.col, woEq|woIs|woIn, l.notReady|l.self)
 		if alt == nil {
 			continue
 		}
@@ -688,6 +691,7 @@ func (c *compiler) openLoopIndex(wi *whereInfo, l *whereLevel, covCur int) {
 	}
 	l.idxCur = op.P1
 	if wi.onePass == onePassOff && !wi.orSub {
+		c.useIndexed(l)
 		c.usePartial(l)
 	}
 	c.emit(op)
@@ -790,10 +794,15 @@ func (c *compiler) codeFields(e *parse.Expr, reg, n int) {
 }
 
 // indexAffinity is sqlite3IndexAffinityStr.
-func indexAffinity(tab *schema.Table, ix *schema.Index) []byte {
+func (c *compiler) indexAffinity(src *source, ix *schema.Index) []byte {
 	var aff []byte
-	for _, col := range ix.Cols {
-		a := colAffinity(tab.Columns[col].Affinity)
+	for i, col := range ix.Cols {
+		var a byte
+		if col == schema.ExprCol {
+			a = affinity(c.exprs(src, ix)[i])
+		} else {
+			a = colAffinity(src.tab.Columns[col].Affinity)
+		}
 		aff = append(aff, min(max(a, byte(vdbe.AffBlob)), byte(vdbe.AffNumeric)))
 	}
 	return append(aff, byte(vdbe.AffNumeric)) // the rowid
@@ -857,7 +866,7 @@ func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
 	}
 	pastNull, stopAtNull := false, false
 	if start.t == nil && end.t != nil && nEq < nKey {
-		pastNull = !l.src.tab.Columns[ix.Cols[nEq]].NotNull
+		pastNull = !l.src.notNull(ix, nEq)
 	}
 	bigNull := lp.bigNull && nRange == 0
 	if bigNull {
@@ -876,7 +885,7 @@ func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
 	// codeAllEqualityTerms.
 	base := c.nMem + 1
 	c.nMem += nEq + nRange
-	aff := indexAffinity(l.src.tab, ix)
+	aff := c.indexAffinity(l.src, ix)
 	for j := range nEq {
 		if r := c.codeEqualityTerm(w, l, j, base+j); r != base+j {
 			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: r, P2: base + j})
@@ -1032,7 +1041,9 @@ func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
 			// which index has its columns.
 			inIndex := make([]int, len(l.src.tab.Columns))
 			for i, col := range ix.Cols {
-				inIndex[col] = i + 1
+				if col != schema.ExprCol {
+					inIndex[col] = i + 1
+				}
 			}
 			seek.P4 = inIndex
 		}
@@ -1083,6 +1094,7 @@ func (c *compiler) whereEnd(wi *whereInfo) {
 		case l.src.co != nil:
 			c.columnsToCopies(l.src, l.body)
 		case l.ix != nil:
+			c.dropIndexed(l.idxCur)
 			c.columnsToIndex(l, end)
 		}
 	}

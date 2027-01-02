@@ -205,9 +205,6 @@ type Index struct {
 // ExprCol is the element of Index.Cols for an expression (XN_EXPR).
 const ExprCol = -2
 
-// Unread is set for an index that queries, UPDATE and DELETE do not support yet.
-func (x *Index) Unread() bool { return x.Opaque || x.Exprs != nil }
-
 // addIndex puts x at the head of the list of the table's indexes.
 func (t *Table) addIndex(x *Index) {
 	t.Indexes = slices.Insert(t.Indexes, 0, x)
