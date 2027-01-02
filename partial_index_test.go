@@ -90,7 +90,6 @@ func TestPartialIndexErrors(t *testing.T) {
 		}
 	}
 	expectRefused(t, db, "CREATE INDEX i ON t(a) WHERE round(a)", "function round")
-	expectRefused(t, db, "CREATE INDEX i ON t(a + 1) WHERE a", "expressions")
 	// With statistics the plan is not known.
 	db = sqlitecli.NewDB(t, partialTables+partialTable+partialFill+"; CREATE INDEX ta ON t(a) WHERE b; ANALYZE;")
 	for _, s := range []string{"SELECT c FROM t WHERE b", "UPDATE t SET a = 1 WHERE b", "DELETE FROM t WHERE b"} {

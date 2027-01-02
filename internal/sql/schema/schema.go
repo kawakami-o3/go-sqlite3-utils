@@ -173,20 +173,23 @@ type Table struct {
 // Index is an index on a table.
 type Index struct {
 	Name    string
-	Columns []string // indexed columns, in order
-	// Opaque is set for one on expressions or whose definition was not
-	// read. The fields below do not describe it.
+	Columns []string // indexed columns, in order ("" for an expression)
+	// Opaque is set for one whose definition was not read. The fields below
+	// do not describe it.
 	Opaque bool
 	// Where is the WHERE of a partial index as it was parsed, its names
 	// not resolved, or nil.
 	Where *parse.Expr
 	Root  uint32
-	// Cols are the numbers of the indexed columns, Colls their collations
-	// and Desc whether each is in descending order. The rowid follows them
-	// in an entry.
-	Cols   []int
-	Colls  []string
-	Desc   []bool
+	// Cols are the numbers of the indexed columns, ExprCol for an
+	// expression, Colls their collations and Desc whether each is in
+	// descending order. The rowid follows them in an entry.
+	Cols  []int
+	Colls []string
+	Desc  []bool
+	// Exprs has the expressions of the index at the places of Cols, nil for
+	// a column, as they were parsed like Where. It is nil without any.
+	Exprs  []*parse.Expr
 	Unique bool
 	// PrimaryKey is set for the index of the PRIMARY KEY, replace for one
 	// with ON CONFLICT REPLACE.
@@ -198,6 +201,12 @@ type Index struct {
 	// the rowid's aside.
 	Covering bool
 }
+
+// ExprCol is the element of Index.Cols for an expression (XN_EXPR).
+const ExprCol = -2
+
+// Unread is set for an index that queries, UPDATE and DELETE do not support yet.
+func (x *Index) Unread() bool { return x.Opaque || x.Exprs != nil }
 
 // addIndex puts x at the head of the list of the table's indexes.
 func (t *Table) addIndex(x *Index) {
@@ -672,18 +681,23 @@ func newIndex(t *Table, name string, ci *parse.CreateIndex, root uint32, unique,
 		return x
 	}
 	for i, name := range ci.Columns {
-		c := slices.IndexFunc(t.Columns, func(c Column) bool { return parse.EqualName(c.Name, name) })
+		c := ExprCol
 		coll, desc := ci.Term(i)
-		if coll == "" {
-			coll = t.Columns[c].Collate
+		if ci.Exprs[i] != nil {
+			x.Exprs, x.UniqNotNull = ci.Exprs, false
+		} else {
+			c = slices.IndexFunc(t.Columns, func(c Column) bool { return parse.EqualName(c.Name, name) })
+			if coll == "" {
+				coll = t.Columns[c].Collate
+			}
+			if c != t.RowidAlias && !t.Columns[c].NotNull {
+				x.UniqNotNull = false
+			}
 		}
 		if coll == "" {
 			coll = "BINARY"
 		}
 		x.Cols, x.Colls, x.Desc = append(x.Cols, c), append(x.Colls, coll), append(x.Desc, desc && format4)
-		if c != t.RowidAlias && !t.Columns[c].NotNull {
-			x.UniqNotNull = false
-		}
 	}
 	x.Covering = true
 	for i := range t.Columns {

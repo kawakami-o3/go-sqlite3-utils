@@ -169,7 +169,7 @@ func (c *compiler) inCandidate(e *parse.Expr, q *query, loop bool) (kind inKind,
 		}
 	}
 	for _, ix := range q.tab.Indexes {
-		if ix.Opaque {
+		if ix.Unread() {
 			c.unsupported = fmt.Errorf("unsupported: IN with table %s, which has an index on expressions or with a WHERE that is not supported", q.tab.Name)
 			return inNoop, nil, nil
 		}

@@ -21,10 +21,11 @@ The common aggregates run, and the basic scalar functions (`lower`, `length`,
 `abs`, `coalesce`, `iif`, `likely`, ...) and those on text and blobs (`substr`,
 `trim`, `replace`, `hex`, `quote`, `concat`, ...).
 Partial indexes (`CREATE INDEX ... WHERE`) are made, kept in step and searched
-too.
-What is not implemented yet (the other functions, indexes on expressions,
-`WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
-"unsupported:" and leaves the file unchanged.
+too. Indexes on expressions can be made, and their tables inserted into, but not
+queried, updated or deleted from yet.
+What is not implemented yet (the other functions, `WITHOUT ROWID` tables, WAL
+databases, ...) returns an error starting with "unsupported:" and leaves the
+file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
 that fails in a transaction is undone alone, but for the errors that end the

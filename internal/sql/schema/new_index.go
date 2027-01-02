@@ -68,11 +68,8 @@ func (s *Schema) NewIndex(ci *parse.CreateIndex) (*Table, *Index, error) {
 		return nil, nil, err
 	}
 	x := newIndex(t, ci.Name, ci, 0, ci.Unique, s.format4)
-	switch {
-	case t.Unsupported != nil:
+	if t.Unsupported != nil {
 		return nil, nil, t.Unsupported
-	case x.Opaque:
-		return nil, nil, errors.New("unsupported: CREATE INDEX on expressions")
 	}
 	return t, x, nil
 }

@@ -78,7 +78,7 @@ func TestCreateIndex(t *testing.T) {
 		t.Errorf("the text of an index: %q %v", rows, err)
 	}
 	for _, c := range []struct{ sql, want string }{
-		{"CREATE INDEX i ON t(a + 1)", "expressions"}, {"CREATE INDEX i ON w(b)", "WITHOUT ROWID"},
+		{"CREATE INDEX i ON w(b)", "WITHOUT ROWID"},
 	} {
 		expectRefused(t, db, c.sql, c.want)
 	}
