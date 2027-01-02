@@ -85,6 +85,9 @@ var funcs = func() map[string]*Func {
 	} {
 		m[f.Name] = f
 	}
+	for _, f := range mathFuncs {
+		m[f.Name] = f
+	}
 	return m
 }()
 
@@ -177,11 +180,17 @@ func absFunc(args []record.Value, _ Collation) (record.Value, error) {
 	}
 }
 
-func signFunc(args []record.Value, _ Collation) (record.Value, error) {
-	v := args[0]
+// valueNumeric is v as sqlite3_value_numeric_type leaves it: text that looks
+// like a number is one.
+func valueNumeric(v record.Value) record.Value {
 	if v.Type == record.Text {
-		v = applyNumericAffinity(v, false) // sqlite3_value_numeric_type
+		return applyNumericAffinity(v, false)
 	}
+	return v
+}
+
+func signFunc(args []record.Value, _ Collation) (record.Value, error) {
+	v := valueNumeric(args[0])
 	if !isNumber(v) {
 		return null, nil
 	}
