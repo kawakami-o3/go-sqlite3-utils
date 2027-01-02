@@ -22,9 +22,15 @@ type partialColumn struct {
 // indexCondition is the WHERE of the partial index ix on t, its columns those of
 // the cursor cur.
 func (c *compiler) indexCondition(t *schema.Table, ix *schema.Index, cur int) (*parse.Expr, error) {
+	return c.indexExpr(t, ix.Where, cur)
+}
+
+// indexExpr is a copy of e, of the definition of an index on t, with its names
+// resolved: its columns are those of the cursor cur.
+func (c *compiler) indexExpr(t *schema.Table, e *parse.Expr, cur int) (*parse.Expr, error) {
 	saved, outer := c.scope, c.outer
 	c.scope, c.outer = scope{source: source{tab: t, tabName: t.Name, cur: cur}}, nil
-	e := ix.Where.Copy()
+	e = e.Copy()
 	err := (&resolver{c: c, self: true}).resolve(e)
 	c.scope, c.outer = saved, outer
 	return e, err

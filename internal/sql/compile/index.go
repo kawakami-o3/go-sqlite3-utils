@@ -15,10 +15,10 @@ import (
 // plus 1 + i.
 
 // writeIndexes tells whether a statement (as "UPDATE of") can keep the
-// indexes of t in step: not those on expressions. With statistics, whose
-// costs plan does not know, it is refused too when sqlite3 could use an index to
-// find the rows of its WHERE, one with a column that the WHERE mentions (maybe a
-// skip-scan) or a partial one.
+// indexes of t in step: those on expressions only for an INSERT. With
+// statistics, whose costs plan does not know, it is refused too when sqlite3
+// could use an index to find the rows of its WHERE, one with a column that the
+// WHERE mentions (maybe a skip-scan) or a partial one.
 func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string) error {
 	mentioned := map[int]bool{}
 	var walk func(e *parse.Expr)
@@ -43,7 +43,7 @@ func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string)
 		walk(where)
 	}
 	for _, ix := range t.Indexes {
-		if ix.Opaque {
+		if ix.Opaque || ix.Exprs != nil && verb != "INSERT into" {
 			return fmt.Errorf("unsupported: %s a table with an index on expressions or with a WHERE that is not supported", verb)
 		}
 		if c.analyzed && where != nil && ix.Where != nil || slices.ContainsFunc(ix.Cols, func(i int) bool { return mentioned[i] }) {
@@ -144,7 +144,9 @@ func (c *compiler) prepareIndexes(t *schema.Table, cur int, regs []int, regRowid
 			c.indexWhere(t, ix, -1, regRowid, ok)
 		}
 		for k, col := range ix.Cols {
-			if col == t.RowidAlias {
+			if col == schema.ExprCol {
+				c.indexField(t, ix, k, -1, regRowid, reg+1+k)
+			} else if col == t.RowidAlias {
 				c.emit(vdbe.Op{Opcode: vdbe.OpIntCopy, P1: regRowid, P2: reg + 1 + k})
 			} else {
 				c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: regData + col, P2: reg + 1 + k})
@@ -177,7 +179,18 @@ func (c *compiler) prepareIndexes(t *schema.Table, cur int, regs []int, regRowid
 // is false or NULL for the row of the cursor cur, or for that in the registers
 // from regRow on, its rowid first, if regRow is not 0.
 func (c *compiler) indexWhere(t *schema.Table, ix *schema.Index, cur, regRow, dest int) {
-	e, err := c.indexCondition(t, ix, cur)
+	c.codeSelf(t, ix.Where, cur, regRow, func(e *parse.Expr) { c.ifFalse(e, dest, vdbe.JumpIfNull) })
+}
+
+// indexField codes the expression that is field k of the index ix on t to the
+// register target, for the row that cur and regRow tell as for indexWhere.
+func (c *compiler) indexField(t *schema.Table, ix *schema.Index, k, cur, regRow, target int) {
+	c.codeSelf(t, ix.Exprs[k], cur, regRow, func(e *parse.Expr) { c.code(e, target) })
+}
+
+// codeSelf calls code with the expression e of the definition of an index on t.
+func (c *compiler) codeSelf(t *schema.Table, e *parse.Expr, cur, regRow int, code func(*parse.Expr)) {
+	e, err := c.indexExpr(t, e, cur)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "unsupported:") {
 			c.refuseAfterErrors(err)
@@ -187,15 +200,19 @@ func (c *compiler) indexWhere(t *schema.Table, ix *schema.Index, cur, regRow, de
 		return
 	}
 	c.selfRef, c.regRow = true, regRow
-	c.ifFalse(e, dest, vdbe.JumpIfNull)
+	code(e)
 	c.selfRef, c.regRow = false, 0
 }
 
 // uniqueConstraint is sqlite3UniqueConstraint.
 func (c *compiler) uniqueConstraint(t *schema.Table, ix *schema.Index) {
 	var names []string
-	for _, col := range ix.Cols {
-		names = append(names, t.Name+"."+t.Columns[col].Name)
+	if ix.Exprs != nil {
+		names = []string{"index '" + strings.ReplaceAll(ix.Name, "'", "''") + "'"}
+	} else {
+		for _, col := range ix.Cols {
+			names = append(names, t.Name+"."+t.Columns[col].Name)
+		}
 	}
 	code := vdbe.ErrConstraintUnique
 	if ix.PrimaryKey {

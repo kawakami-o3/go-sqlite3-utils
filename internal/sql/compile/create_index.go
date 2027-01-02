@@ -37,6 +37,10 @@ func CreateIndex(ci *parse.CreateIndex, sch *schema.Schema) (*vdbe.Program, erro
 	base := c.nMem + 1
 	c.nMem += nKey + 1
 	for i, col := range append(ix.Cols[:nKey:nKey], -1) {
+		if col == schema.ExprCol {
+			c.indexField(t, ix, i, iTab, 0, base+i)
+			continue
+		}
 		if col == t.RowidAlias {
 			col = -1
 		}

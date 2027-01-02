@@ -968,7 +968,7 @@ func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
 		return nil
 	}
 	for _, ix := range src.tab.Indexes {
-		if ix.Opaque {
+		if ix.Unread() {
 			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or with a WHERE that is not supported", src.tab.Name)
 		}
 	}

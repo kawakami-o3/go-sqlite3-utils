@@ -234,9 +234,8 @@ func (sc *sortCols) checkNulls() error {
 }
 
 // Check makes the checks of sqlite3CreateIndex of the names in the WHERE
-// and the terms, hasColumn telling the columns of the table, and marks as
-// opaque an index with a term that is no column. rowid is set for a table
-// with a rowid.
+// and the terms, hasColumn telling the columns of the table, and tells
+// the terms that are columns from the others. rowid is set for a table with a rowid.
 func (ci *CreateIndex) Check(table string, hasColumn func(string) bool, rowid bool) error {
 	return ci.check(&selfResolver{table: table, hasColumn: hasColumn, rowid: rowid}, nil)
 }
@@ -254,13 +253,19 @@ func (ci *CreateIndex) check(r *selfResolver, collate func(string) string) error
 	r.in = inWhere
 	r.resolve(ci.Where)
 	r.rowid, r.in = false, inIndex
+	ci.Exprs = make([]*Expr, len(ci.terms.exprs))
 	for i, x := range ci.terms.exprs {
 		r.resolve(stringToID(x))
 		if r.err != nil {
 			return r.err
 		}
-		if n := ci.Columns[i]; n == "" || !r.hasColumn(n) {
-			ci.Opaque = true
+		ci.Opaque = ci.Opaque || x == nil
+		term := x
+		for term != nil && term.Op == OpCollate {
+			term = term.Left
+		}
+		if term != nil && (term.Op != OpID && term.Op != OpString || !r.hasColumn(ci.Columns[i])) {
+			ci.Exprs[i], ci.Columns[i] = x, ""
 		}
 		if collate == nil {
 			continue

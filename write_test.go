@@ -357,7 +357,7 @@ func TestWriteUnsupported(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []string{
-		"INSERT INTO ix VALUES(1)",
+		"UPDATE ix SET a = 1",
 		"INSERT INTO ck VALUES(1)",
 		"INSERT INTO ai VALUES(1)",
 		"INSERT INTO st VALUES(1)",
@@ -374,7 +374,6 @@ func TestWriteUnsupported(t *testing.T) {
 		"CREATE TABLE w(a CHECK(a))",
 		"CREATE TEMP TABLE w(a)",
 		"CREATE TABLE w AS SELECT 1",
-		"CREATE INDEX i ON u(x + 1)",
 		"CREATE TEMP VIEW v2 AS SELECT 1",
 	} {
 		err := goExec(db, s)
