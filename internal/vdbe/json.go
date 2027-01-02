@@ -559,18 +559,31 @@ func parseJSONArg(v record.Value) (*jsonParse, bool) {
 	return parseJSON(z)
 }
 
-func jsonbFunc(args []record.Value, _ Collation) (record.Value, error) {
-	if args[0].Type == record.Null || isJSONB(args[0]) {
-		return args[0], nil
+// jsonArg is jsonParseFuncArg: the JSONB of an argument, nil for NULL or after
+// an error.
+func jsonArg(v record.Value) ([]byte, error) {
+	if v.Type == record.Null {
+		return nil, nil
 	}
-	p, ok := parseJSONArg(args[0])
+	if isJSONB(v) {
+		return v.Bytes, nil
+	}
+	p, ok := parseJSONArg(v)
 	if !ok {
-		return null, errMalformedJSON
+		return nil, errMalformedJSON
 	}
-	if len(p.blob) > lengthLimit {
+	return p.blob, nil
+}
+
+func jsonbFunc(args []record.Value, _ Collation) (record.Value, error) {
+	blob, err := jsonArg(args[0])
+	switch {
+	case blob == nil:
+		return null, err
+	case len(blob) > lengthLimit:
 		return null, errTooBig
 	}
-	return record.BlobValue(p.blob), nil
+	return record.BlobValue(blob), nil
 }
 
 func jsonValidFunc(args []record.Value, _ Collation) (record.Value, error) {

@@ -331,10 +331,10 @@ func TestOrderByErrors(t *testing.T) {
 	diffQueries(t, db, queries)
 	// What is refused, past the errors.
 	for _, q := range []string{
-		"SELECT t FROM v ORDER BY json(t)",
-		"SELECT t FROM v LIMIT json(1)",
-		"SELECT t FROM v ORDER BY json(t)",
-		"SELECT t FROM v LIMIT json(1)",
+		"SELECT t FROM v ORDER BY sqlite_compileoption_used(t)",
+		"SELECT t FROM v LIMIT sqlite_compileoption_used(1)",
+		"SELECT t FROM v ORDER BY sqlite_compileoption_used(t)",
+		"SELECT t FROM v LIMIT sqlite_compileoption_used(1)",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {

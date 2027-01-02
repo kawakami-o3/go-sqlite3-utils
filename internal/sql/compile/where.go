@@ -175,7 +175,7 @@ func (c *compiler) propagateConstants(q *query) {
 			if col.Fixed != nil || affinity(val) != 0 {
 				return
 			}
-			if !c.binaryCompareCollSeq(eq.Left, eq.Right).isBinary() {
+			if !c.binaryCompareCollSeq(eq.Left, eq.Right).isBinary() || canReturnSubtype(val) {
 				return
 			}
 			for _, p := range consts {

@@ -410,18 +410,7 @@ func (f *formatter) json(quotes bool, c conversion) bool {
 		if quotes {
 			out = append(out, '"')
 		}
-		for _, b := range z[:n] {
-			switch {
-			case b == '"' || b == '\\':
-				out = append(out, '\\', b)
-			case b >= 0x20:
-				out = append(out, b)
-			case 1<<b&0x3700 != 0:
-				out = append(out, '\\', "btn?fr"[b-8])
-			default:
-				out = append(out, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&15])
-			}
-		}
+		out = appendJSONChars(out, z[:n])
 		if quotes {
 			out = append(out, '"')
 		}
