@@ -135,6 +135,9 @@ func (c *compiler) codeCompound(q *query, to *selDest) error {
 	if q.sel.MultiValue {
 		return c.codeMultiValue(q, to)
 	}
+	if setup := q.setup(); q.recursive() && setup != nil {
+		return c.codeRecursive(q, setup, to)
+	}
 	if q.terms == nil && q.sel.Op != unionAll && !q.unionLimitOne() {
 		q.terms = []orderTerm{{e: columnNumber(1), col: 1}}
 	}
@@ -385,7 +388,7 @@ func (c *compiler) outputSubroutine(q *query, in, d *selDest, ret, regPrev int, 
 		c.codeRow(d, n)
 	default:
 		row := *d
-		row.base = in.base
+		row.base, row.unique = in.base, true
 		c.codeRow(&row, n)
 	}
 	if q.iLimit != 0 {

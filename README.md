@@ -16,8 +16,8 @@ or run as co-routines as `sqlite3` would. So can inner and outer joins of
 tables, views and subqueries, also in parentheses. `(SELECT ...)` and `EXISTS`
 work in expressions, `IN (SELECT ...)` and `IN table` too, and may read the
 query around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`, and
-`WITH` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`, but for recursive tables.
-What is not implemented yet (recursive `WITH`, indexes on expressions,
+`WITH` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`, recursive too.
+What is not implemented yet (`ORDER BY` in a recursive `WITH`, indexes on expressions,
 `WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with "unsupported:" and
 leaves the file unchanged.
 

@@ -42,6 +42,9 @@ type source struct {
 	using []string
 	// exists is fg.fromExists: the table was that of an EXISTS, see existsToJoin.
 	exists bool
+	// recursive is fg.isRecursive: tab is the recursive common table expression
+	// that the query is part of, and has the one row it runs for.
+	recursive bool
 }
 
 // sources are the tables of the FROM clause, from left to right.

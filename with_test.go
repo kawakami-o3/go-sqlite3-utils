@@ -98,13 +98,6 @@ func TestWith(t *testing.T) {
 	diffQueries(t, db, []string{
 		"WITH q(a, a) AS (SELECT 1, 2) SELECT * FROM q", "WITH q AS (SELECT a + 1, a FROM t) SELECT * FROM q AS z", "WITH q(x, y) AS (SELECT a, B FROM t) SELECT X, q.y, * FROM q", "WITH q AS (VALUES (1, 2)) SELECT * FROM q",
 	})
-	for want, stmts := range map[string][]string{
-		"recursive": {"WITH q AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM q WHERE a < 5) SELECT * FROM q", "INSERT INTO e WITH q AS (SELECT 1 AS a UNION SELECT a FROM q) SELECT a, a FROM q"},
-	} {
-		for _, s := range stmts {
-			expectRefused(t, db, s, want)
-		}
-	}
 }
 
 // TestWithErrors compares the errors, in the order sqlite3 finds them, and the

@@ -26,7 +26,7 @@ func (c *compiler) flatten(q *query) error {
 		}
 		// An ORDER BY under another, or in a join, does nothing
 		// (tag-select-0230).
-		if (q.terms != nil || joined) && sub.limit == nil && !q.needsOrder {
+		if (q.terms != nil || joined) && sub.limit == nil && !q.needsOrder && !sub.recursive() {
 			sub.terms = nil
 		}
 		// In a join, an ORDER BY that is left has a LIMIT or is under an
@@ -56,6 +56,7 @@ func canFlatten(q *query, i int) bool {
 	}
 	switch {
 	case sub.tab == nil, // (7)
+		sub.recursive(),                    // (22)
 		sub.distinct,                       // (4)
 		q.terms != nil && sub.terms != nil, // (11)
 		q.isAgg && sub.terms != nil,        // (16)
@@ -75,7 +76,7 @@ func canFlatten(q *query, i int) bool {
 
 // canFlattenCompound is the restrictions on a compound subquery.
 func canFlattenCompound(q, sub *query) bool {
-	if sub.terms != nil || q.isAgg || q.distinct || sub.merged() || // (20) (17d) (17a)
+	if sub.terms != nil || q.isAgg || q.distinct || q.recursive() || sub.merged() || // (20) (17d) (23) (17a)
 		slices.ContainsFunc(q.terms, func(t orderTerm) bool { return t.col == 0 }) { // (18)
 		return false
 	}
@@ -167,7 +168,9 @@ func (c *compiler) renumber(q *query, except int) {
 	var from func(q *query, except int)
 	from = func(q *query, except int) {
 		for i, src := range q.sources() {
-			if i != except {
+			if cur, ok := curs[src.cur]; ok && src.recursive {
+				src.cur = cur // the same in all queries that read it
+			} else if i != except {
 				curs[src.cur] = c.nTab
 				src.cur = c.nTab
 				c.nTab++

@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 )
 
 // maxCursors is SQLITE_LIMIT_EXPR_DEPTH, with which sqlite3 bounds the cursors
@@ -22,9 +24,9 @@ type withScope struct {
 // cte is a common table expression while a statement is compiled (Cte, CteUse).
 type cte struct {
 	*parse.CommonTable
-	// expanding is set while its SELECT is expanded, where its name is an error
-	// (zCteErr).
-	expanding bool
+	// nameErr is the error that its name is while its SELECT is expanded
+	// (zCteErr), or "".
+	nameErr string
 	// nUse is how many FROM clauses read it, with the copies made of them.
 	nUse int
 	// fill is the subroutine that puts its rows in the ephemeral table of cur,
@@ -70,28 +72,35 @@ func (c *compiler) findCTE(f *parse.TableRef) (*cte, *withScope) {
 // fromCTE is resolveFromTermToCte: the term f of a FROM clause names t, of the
 // WITH clause in. src becomes a subquery, of a copy of the SELECT of t.
 func (c *compiler) fromCTE(src *source, f *parse.TableRef, t *cte, in *withScope, inView bool) error {
-	if t.expanding {
-		return fmt.Errorf("circular reference: %s", t.Name)
+	if t.nameErr != "" {
+		return fmt.Errorf("%s: %s", t.nameErr, t.Name)
 	}
 	t.nUse++
 	src.cte = t
 	s := t.Select.CopyQuery().(*parse.Select)
-	if recursive, err := t.recursive(s); err != nil {
+	setup, self, err := t.recursion(s)
+	if err != nil {
 		return err
-	} else if recursive {
-		return errors.New("unsupported: recursive common table expression")
+	}
+	if self != nil {
+		for _, f := range self {
+			if c.cursors == nil {
+				c.cursors = map[*parse.TableRef]int{}
+			}
+			c.cursors[f] = c.nTab // one for all
+		}
+		c.nTab++
 	}
 	if c.nTab >= maxCursors {
 		return errors.New("VIEWs and/or subqueries nested too deep")
 	}
 
-	with, inCTE := c.with, c.inCTE
-	t.expanding, c.with, c.inCTE = true, in, true
+	defer func(with *withScope, inCTE bool) { t.nameErr, c.with, c.inCTE = "", with, inCTE }(c.with, c.inCTE)
+	t.nameErr, c.with, c.inCTE = "circular reference", in, true
+	c.pushWith(s.With)
+	s.With = nil
 	c.scope = scope{inView: inView}
-	var err error
-	src.sub, err = c.expand(s)
-	t.expanding, c.with, c.inCTE = false, with, inCTE
-	if err != nil {
+	if src.sub, err = c.expand(setup); err != nil {
 		return err
 	}
 
@@ -108,32 +117,59 @@ func (c *compiler) fromCTE(src *source, f *parse.TableRef, t *cte, in *withScope
 	}
 	// Like that of a subquery, the table is in no schema.
 	src.tab, src.tabName = viewTable("", viewColumnNames(cols, nil)), cmp.Or(f.Alias, t.Name)
+	if self == nil {
+		return nil
+	}
+
+	// The queries that read t, now that its columns are known. sqlite3 goes on
+	// after an error in them too.
+	t.nameErr = "multiple recursive references"
+	if c.recursive == nil {
+		c.recursive = map[*parse.TableRef]*schema.Table{}
+	}
+	for _, f := range self {
+		c.recursive[f] = src.tab
+	}
+	src.sub.arm = true
+	to := &src.sub
+	for p := s; p != setup; p = p.Prior {
+		c.scope = scope{inView: inView}
+		q, err := c.expandOne(p)
+		if err != nil && strings.HasPrefix(err.Error(), "unsupported:") {
+			return err
+		} else if err != nil {
+			c.prior = err
+			return nil
+		}
+		q.arm, q.prior = true, *to
+		*to, to = q, &q.prior
+	}
 	return nil
 }
 
-// recursive reports whether s, the SELECT of t, reads t in the FROM of its last
-// queries, which makes it recursive.
-func (t *cte) recursive(s *parse.Select) (bool, error) {
+// recursion splits s, the SELECT of t: self are the terms of the FROM of its last
+// queries that read t, which makes it recursive, and setup is what is to the left
+// of those queries. If it is not recursive, setup is s.
+func (t *cte) recursion(s *parse.Select) (setup *parse.Select, self []*parse.TableRef, err error) {
+	setup = s
 	if s.Op != unionAll && s.Op != "UNION" {
-		return false, nil
+		return setup, nil, nil
 	}
-	recursive := false
-	for p := s; p.Op == s.Op; p = p.Prior {
-		n := 0
-		for _, f := range p.From {
+	for ; setup.Op == s.Op; setup = setup.Prior {
+		n := len(self)
+		for _, f := range setup.From {
 			if f.Sub == nil && (f.Schema == "" || f.ViewSchema) && parse.EqualName(f.Name, t.Name) {
-				n++
+				self = append(self, f)
 			}
 		}
-		if n > 1 {
-			return false, fmt.Errorf("multiple references to recursive table: %s", t.Name)
+		if len(self) > n+1 {
+			return nil, nil, fmt.Errorf("multiple references to recursive table: %s", t.Name)
 		}
-		if n == 0 {
+		if len(self) == n {
 			break
 		}
-		recursive = true
 	}
-	return recursive, nil
+	return setup, self, nil
 }
 
 // copied counts a use of the common table expression of s, a copy of a source
