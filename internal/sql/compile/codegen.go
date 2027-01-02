@@ -95,8 +95,8 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		break
 	}
 	switch e.Op {
-	case opAggColumn, parse.OpColumn:
-		if e.Op == opAggColumn {
+	case opAggColumn, opIndexColumn, parse.OpColumn:
+		if e.Op != parse.OpColumn {
 			if reg := c.codeAggColumn(e, target); reg != 0 {
 				return reg
 			}

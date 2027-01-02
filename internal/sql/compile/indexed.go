@@ -82,26 +82,34 @@ func (c *compiler) codeIndexed(e *parse.Expr, target int) bool {
 	if c.selfRef {
 		return false
 	}
-	for _, x := range slices.Backward(c.indexed) {
-		if exprCompareOn(e, x.e, x.cur) != 0 {
-			continue
-		}
-		read := vdbe.Op{Opcode: vdbe.OpColumn, P1: x.idxCur, P2: x.field, P3: target}
-		if !x.nullRow && !exprConst(e, false) {
-			c.emit(read)
-			return true
-		}
-		c.emit(vdbe.Op{Opcode: vdbe.OpIfNullRow, P1: x.idxCur, P2: c.addr() + 3, P3: target})
+	x := c.findIndexed(e)
+	if x == nil {
+		return false
+	}
+	read := vdbe.Op{Opcode: vdbe.OpColumn, P1: x.idxCur, P2: x.field, P3: target}
+	if !x.nullRow && !exprConst(e, false) {
 		c.emit(read)
-		end := c.emit(vdbe.Op{Opcode: vdbe.OpGoto})
-		saved := c.indexed
-		c.indexed = nil
-		c.code(e, target)
-		c.indexed = saved
-		c.jumpHere(end)
 		return true
 	}
-	return false
+	c.emit(vdbe.Op{Opcode: vdbe.OpIfNullRow, P1: x.idxCur, P2: c.addr() + 3, P3: target})
+	c.emit(read)
+	end := c.emit(vdbe.Op{Opcode: vdbe.OpGoto})
+	saved := c.indexed
+	c.indexed = nil
+	c.code(e, target)
+	c.indexed = saved
+	c.jumpHere(end)
+	return true
+}
+
+// findIndexed is the element of c.indexed for e, or nil.
+func (c *compiler) findIndexed(e *parse.Expr) *indexedExpr {
+	for i := len(c.indexed) - 1; i >= 0; i-- {
+		if x := &c.indexed[i]; exprCompareOn(e, x.e, x.cur) == 0 {
+			return x
+		}
+	}
+	return nil
 }
 
 // coversQuery is whereIsCoveringIndex: whether ix has every column of src that the

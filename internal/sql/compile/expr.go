@@ -23,6 +23,10 @@ const opNulls parse.Op = 1001
 // aggregates, in its table of aggregates (AggInfo).
 const opAggColumn parse.Op = 1002
 
+// opIndexColumn is an opAggColumn without a table: field ColIdx of the index of
+// cursor Cursor, in the place of an expression in the arguments of an aggregate.
+const opIndexColumn parse.Op = 1010
+
 // opIfNullRow is sqlite3's TK_IF_NULL_ROW: NULL if the table of Cursor is on the
 // row of NULLs of an outer join, else Left. Its ColIdx, ifNullRowCol, is that of
 // no column.
@@ -128,7 +132,7 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 			return exprConst(e.Fixed, notJoin)
 		}
 		return false
-	case parse.OpID, opRegister, opIfNullRow, parse.OpSelect, parse.OpExists:
+	case parse.OpID, opRegister, opIfNullRow, opIndexColumn, parse.OpSelect, parse.OpExists:
 		return false
 	case parse.OpFunction:
 		if !function.Constant(e.Text, len(e.List)) {
