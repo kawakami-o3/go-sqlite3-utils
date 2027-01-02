@@ -27,6 +27,10 @@ type cte struct {
 	expanding bool
 	// nUse is how many FROM clauses read it, with the copies made of them.
 	nUse int
+	// fill is the subroutine that puts its rows in the ephemeral table of cur,
+	// or nil before there is one.
+	fill *subRtn
+	cur  int
 }
 
 // shared reports whether the SELECT of t stays as it is written, for all that
@@ -87,13 +91,14 @@ func (c *compiler) fromCTE(src *source, f *parse.TableRef, t *cte, in *withScope
 	var err error
 	src.sub, err = c.expand(s)
 	t.expanding, c.with, c.inCTE = false, with, inCTE
-	if err = cmp.Or(err, c.prior); err != nil {
+	if err != nil {
 		return err
 	}
 
+	// An error left in c.prior does not end the search for the other tables.
 	cols := src.sub.first().cols
 	if t.Columns != nil {
-		if len(cols) != len(t.Columns) {
+		if len(cols) > 0 && len(cols) != len(t.Columns) {
 			return fmt.Errorf("table %s has %d values for %d columns", t.Name, len(cols), len(t.Columns))
 		}
 		cols = nil

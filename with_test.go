@@ -26,6 +26,16 @@ func TestWith(t *testing.T) {
 		// Read twice, but merged, or not kept.
 		"WITH q AS (SELECT a FROM t) SELECT x.a, y.a FROM q AS x, q AS y WHERE x.a = y.a", "WITH q AS NOT MATERIALIZED (SELECT DISTINCT b FROM t) SELECT * FROM q UNION ALL SELECT * FROM q", "WITH q AS NOT MATERIALIZED (SELECT c, count(*) AS n FROM t GROUP BY c) SELECT * FROM q WHERE c > 1 UNION ALL SELECT * FROM q WHERE c < 3", "WITH q AS (SELECT a FROM t) SELECT (SELECT max(a) FROM q), (SELECT min(a) FROM q)",
 		"WITH p AS (WITH q AS (SELECT DISTINCT b FROM t) SELECT * FROM q) SELECT * FROM p, p AS p2",
+		// Made once, for all that read it.
+		"WITH q AS MATERIALIZED (SELECT a FROM t) SELECT * FROM q", "WITH q AS MATERIALIZED (SELECT a, b FROM t ORDER BY b) SELECT a FROM q WHERE a > 1", "WITH q AS MATERIALIZED (SELECT a, b FROM t ORDER BY b) SELECT * FROM q ORDER BY b", "WITH q AS MATERIALIZED (SELECT a, b FROM t ORDER BY b) SELECT * FROM q ORDER BY b DESC",
+		"WITH q AS (SELECT DISTINCT b FROM t) SELECT * FROM q, q AS p", "WITH q AS NOT MATERIALIZED (SELECT DISTINCT b FROM t) SELECT * FROM q, q AS p", "WITH q AS (SELECT DISTINCT a, c FROM t) SELECT * FROM q JOIN q AS p ON q.a = p.c LEFT JOIN q AS r ON r.c = p.a", "WITH q AS (SELECT c, count(*) AS n FROM t GROUP BY c) SELECT * FROM q WHERE c > 1 UNION ALL SELECT * FROM q WHERE c < 3", "WITH q AS (SELECT c, count(*) AS n FROM t GROUP BY c) SELECT c FROM q EXCEPT SELECT n FROM q ORDER BY 1",
+		"WITH q AS (SELECT DISTINCT a FROM t) SELECT a, (SELECT count(*) FROM q AS p WHERE p.a < q.a) FROM q", "WITH q AS (SELECT DISTINCT a FROM t) SELECT (SELECT max(a) FROM q), (SELECT min(a) FROM q) FROM u WHERE EXISTS (SELECT 1 FROM q WHERE q.a = u.a)", "WITH q AS (SELECT 1) SELECT * FROM t WHERE a IN q", "WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE a IN q OR c IN (SELECT a FROM q)", "WITH q AS (SELECT 1 AS a) SELECT * FROM q, (SELECT * FROM q) AS p, t WHERE t.a = p.a",
+		"WITH q AS (SELECT DISTINCT a FROM t), p AS (SELECT q.a FROM q, q AS r LIMIT 7) SELECT * FROM p, q, p AS s WHERE s.a = q.a", "WITH q AS MATERIALIZED (SELECT a FROM t), p AS MATERIALIZED (SELECT * FROM q) SELECT * FROM p, q", "WITH q AS (SELECT DISTINCT a FROM t) SELECT * FROM q RIGHT JOIN q AS p ON p.a = q.a + 1 FULL JOIN q AS r ON r.a = p.a",
+		// But each time if it reads the query around it.
+		"SELECT (WITH q AS MATERIALIZED (SELECT t.a + u.a AS z FROM u) SELECT sum(q.z + p.z) FROM q, q AS p) FROM t", "SELECT (WITH q AS MATERIALIZED (SELECT t.a AS z) SELECT (SELECT z FROM q) + (SELECT z FROM q)) FROM t",
+		// A subquery that is copied reads it twice.
+		"SELECT * FROM (SELECT (WITH q AS (SELECT 7 AS a) SELECT a FROM q) AS z, a FROM t)", "SELECT z, z + 1 FROM (SELECT (WITH q AS (SELECT DISTINCT a FROM u) SELECT a FROM q) AS z FROM t)", "WITH q AS (SELECT DISTINCT a FROM u) SELECT (SELECT max(a) FROM q) AS z FROM t ORDER BY z + a",
+		"INSERT INTO e WITH q AS (SELECT DISTINCT a FROM t) SELECT q.a, p.a FROM q, q AS p", "INSERT INTO e WITH q AS (SELECT DISTINCT x FROM e) SELECT q.x, p.x FROM q, q AS p",
 		// Not read, whatever is in it.
 		"WITH q AS (SELECT * FROM nosuch) SELECT 1", "WITH q AS (SELECT zz COLLATE nosuch FROM t) SELECT 1", "WITH q AS MATERIALIZED (SELECT 1) SELECT 2", "WITH q AS (SELECT a FROM q UNION ALL SELECT 2) SELECT 3",
 		// Which names are visible.
@@ -47,9 +57,8 @@ func TestWith(t *testing.T) {
 		"WITH q(a, a) AS (SELECT 1, 2) SELECT * FROM q", "WITH q AS (SELECT a + 1, a FROM t) SELECT * FROM q AS z", "WITH q(x, y) AS (SELECT a, B FROM t) SELECT X, q.y, * FROM q", "WITH q AS (VALUES (1, 2)) SELECT * FROM q",
 	})
 	for want, stmts := range map[string][]string{
-		"whose rows are kept": {"WITH q AS MATERIALIZED (SELECT a FROM t) SELECT * FROM q", "WITH q AS (SELECT DISTINCT b FROM t) SELECT * FROM q, q AS p", "WITH q AS NOT MATERIALIZED (SELECT DISTINCT b FROM t) SELECT * FROM q, q AS p", "WITH q AS (SELECT 1) SELECT * FROM t WHERE a IN q"},
-		"recursive":           {"WITH q AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM q WHERE a < 5) SELECT * FROM q", "INSERT INTO e WITH q AS (SELECT 1 AS a UNION SELECT a FROM q) SELECT a, a FROM q"},
-		"WITH before":         {"WITH q AS (SELECT 1) INSERT INTO e VALUES (1, 2)", "WITH q AS (SELECT 1) REPLACE INTO e VALUES (1, 2)", "WITH q AS (SELECT 1) UPDATE e SET x = 1", "WITH q AS (SELECT 1) DELETE FROM e"},
+		"recursive":   {"WITH q AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM q WHERE a < 5) SELECT * FROM q", "INSERT INTO e WITH q AS (SELECT 1 AS a UNION SELECT a FROM q) SELECT a, a FROM q"},
+		"WITH before": {"WITH q AS (SELECT 1) INSERT INTO e VALUES (1, 2)", "WITH q AS (SELECT 1) REPLACE INTO e VALUES (1, 2)", "WITH q AS (SELECT 1) UPDATE e SET x = 1", "WITH q AS (SELECT 1) DELETE FROM e"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)
@@ -67,6 +76,8 @@ func TestWithErrors(t *testing.T) {
 		"WITH q(a) AS (SELECT 1, 2) SELECT * FROM q", "WITH q(a, b) AS (SELECT x.* FROM t) SELECT * FROM q", "WITH q AS (SELECT zz FROM t) SELECT * FROM q", "WITH q AS (SELECT * FROM nosuch) SELECT zz FROM q", "WITH q AS (SELECT a FROM t) SELECT rowid FROM q", "WITH q AS (SELECT 1 AS a) SELECT main.q.a FROM q", "WITH q AS (SELECT 1 AS a) SELECT q.a FROM q AS x", "WITH q AS (SELECT 1) SELECT * FROM main.q", "WITH q AS (WITH r AS (SELECT 1) SELECT * FROM r) SELECT * FROM r",
 		// Circular ones.
 		"WITH t AS (SELECT * FROM t) SELECT * FROM t", "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a", "WITH q AS (SELECT count(*) FROM q) SELECT * FROM q", "WITH q AS (SELECT a FROM q UNION ALL SELECT 2) SELECT * FROM q", "WITH q AS (SELECT 1 AS a INTERSECT SELECT a FROM q) SELECT * FROM q", "WITH q AS (SELECT 1 AS a UNION ALL SELECT (SELECT a FROM q)) SELECT * FROM q", "WITH q AS (SELECT 1 AS a UNION ALL SELECT q.a FROM q, q AS p) SELECT * FROM q", "WITH q AS (SELECT 1 AS a UNION ALL SELECT q.a FROM q, q AS p UNION ALL SELECT a FROM q) SELECT * FROM q",
+		// Some errors do not end the search for the other tables.
+		"WITH q(a, b) AS (SELECT x.*, 1 FROM t) SELECT * FROM q", "WITH q AS (SELECT x.* FROM t) SELECT * FROM q, nosuch", "WITH q AS (SELECT x.* FROM t), r AS (SELECT 1) SELECT * FROM q, r", "WITH q AS (SELECT x.* FROM t) SELECT * FROM (SELECT * FROM q), nosuch", "WITH q AS (SELECT x.* FROM t) SELECT 1 FROM nosuch UNION SELECT * FROM q", "SELECT 1 FROM v1, nosuch UNION ALL SELECT x.* FROM v1", "SELECT 1 FROM v3, nosuch UNION ALL SELECT x.* FROM t", "SELECT x.*, (SELECT 1 FROM v1, nosuch) FROM v1", "WITH q AS (SELECT 1 FROM (t JOIN u) RIGHT JOIN u AS s USING (a)) SELECT * FROM q, nosuch",
 		// After an error, the names are not looked for.
 		"WITH q AS (SELECT 1 AS a) SELECT x.*, (SELECT a FROM q) FROM t", "SELECT x.*, (WITH q AS (SELECT 1 AS a) SELECT a FROM q) FROM t",
 		// Where the WITH is not seen.
@@ -133,33 +144,24 @@ func TestWithRandom(t *testing.T) {
 				s, _ = flattenGen{Rand: r, with: true, compound: true}.query(r.Intn(4), true)
 				nested = append(nested, s)
 			}
-			compareKept(t, starSetup()+joinViews, joins)
-			compareKept(t, flattenSetup+compoundSetup, nested)
+			compareCompiled(t, starSetup()+joinViews, joins)
+			compareCompiled(t, flattenSetup+compoundSetup, nested)
 		})
 	}
 }
 
-// compareKept is comparePlans for the stmts that are not refused because the
-// rows of a common table expression are kept. It compares the errors too.
-func compareKept(t *testing.T, setup string, stmts []string) {
+// compareCompiled is comparePlans for the stmts that sqlite3 compiles. It
+// compares the errors of the others.
+func compareCompiled(t *testing.T, setup string, stmts []string) {
 	t.Helper()
 	db := sqlitecli.NewDB(t, setup)
 	var good []string
-	refused := 0
 	for _, s := range stmts {
-		switch _, err := goExplain(db, s); {
-		case err == nil:
+		if _, err := goExplain(db, s); err == nil {
 			good = append(good, s)
-		case strings.Contains(err.Error(), "whose rows are kept"):
-			refused++
-		default:
-			if _, want := sqlitecli.RunErr(t, db, s+";"); err.Error() != want {
-				t.Errorf("%s: %v, want %q", s, err, want)
-			}
+		} else if _, want := sqlitecli.RunErr(t, db, s+";"); err.Error() != want {
+			t.Errorf("%s: %v, want %q", s, err, want)
 		}
-	}
-	if refused > len(stmts)/4 {
-		t.Errorf("%d of %d statements are refused", refused, len(stmts))
 	}
 	comparePlans(t, setup, good)
 }

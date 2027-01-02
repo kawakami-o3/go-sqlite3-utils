@@ -534,6 +534,9 @@ type joinGen struct {
 
 // source is a view or subquery with columns a, b and c.
 func (g joinGen) source() string {
+	if g.with != nil && len(*g.with) > 0 && g.Intn(3) == 0 {
+		return fmt.Sprint("q", g.Intn(len(*g.with)))
+	}
 	if g.Intn(2) == 0 {
 		return g.pick("v1", "v2", "v3", "v4", "v5", "v6", "v7")
 	}
@@ -563,7 +566,7 @@ func (g joinGen) source() string {
 	s += g.pick("", "", "", "", " ORDER BY b", " ORDER BY a DESC, c", " ORDER BY 1 LIMIT 3")
 	if g.with != nil && g.Intn(5) > 0 {
 		name := fmt.Sprint("q", len(*g.with))
-		*g.with = append(*g.with, name+g.pick(" AS ", " AS NOT MATERIALIZED ")+"("+s+")")
+		*g.with = append(*g.with, name+g.pick(" AS ", " AS ", " AS MATERIALIZED ", " AS NOT MATERIALIZED ")+"("+s+")")
 		return name
 	}
 	return "(" + s + ")"
