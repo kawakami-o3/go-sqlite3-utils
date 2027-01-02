@@ -485,9 +485,9 @@ func bitOp(op Opcode, in1, in2 record.Value) record.Value {
 }
 
 // concat returns in1 || in2 as text (OP_Concat computes P2 || P1).
-func concat(in1, in2 record.Value) record.Value {
+func concat(in1, in2 record.Value) (record.Value, error) {
 	if in1.Type == record.Null || in2.Type == record.Null {
-		return null
+		return null, nil
 	}
 	text := func(v record.Value) []byte {
 		if isNumber(v) {
@@ -496,9 +496,12 @@ func concat(in1, in2 record.Value) record.Value {
 		return v.Bytes
 	}
 	a, b := text(in1), text(in2)
+	if len(a)+len(b) > lengthLimit {
+		return null, errTooBig
+	}
 	out := make([]byte, 0, len(a)+len(b))
 	out = append(append(out, a...), b...)
-	return textVal(out)
+	return textVal(out), nil
 }
 
 // Collation compares two strings, like sqlite3's xCmp.

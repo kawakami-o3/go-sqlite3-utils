@@ -151,7 +151,11 @@ func scalarStatements(rnd *rand.Rand, n int) []string {
 		if depth <= 0 || rnd.Intn(5) == 0 {
 			return pick(col(), col(), lit())
 		}
-		switch rnd.Intn(9) {
+		switch rnd.Intn(11) {
+		case 9:
+			return pick("trim", "ltrim", "rtrim", "hex", "unhex", "unicode", "quote", "unistr_quote", "concat") + "(" + x() + ")"
+		case 10:
+			return pick("hex(char("+x()+", "+x()+"))", "substr("+x()+", "+x()+")", "substr("+x()+", "+x()+", "+x()+")", "instr("+x()+", "+x()+")", "replace("+x()+", "+x()+", "+x()+")", "trim("+x()+", "+x()+")", "concat_ws("+x()+", "+x()+", "+x()+")")
 		case 0, 1:
 			return pick("lower", "upper", "length", "octet_length", "typeof", "abs", "sign", "likely", "unlikely") + "(" + x() + ")"
 		case 2:

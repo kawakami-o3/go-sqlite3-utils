@@ -112,9 +112,10 @@ func (vm *VM) openCursor(op *Op) error {
 
 // makeRecord is OP_MakeRecord. The registers of the values change to the
 // affinities too, which OP_FilterAdd counts on.
-func (vm *VM) makeRecord(op *Op) {
+func (vm *VM) makeRecord(op *Op) error {
 	vals := make([]record.Value, op.P2)
 	aff, _ := op.P4.(string)
+	size := 0
 	for i := range vals {
 		v := vm.regs[op.P1+i]
 		if i < len(aff) {
@@ -131,8 +132,17 @@ func (vm *VM) makeRecord(op *Op) {
 			}
 		}
 		vals[i] = v
+		size += len(v.Bytes)
 	}
-	vm.regs[op.P3] = record.BlobValue(record.Encode(vals, vm.format4))
+	if size > lengthLimit {
+		return errTooBig
+	}
+	row := record.Encode(vals, vm.format4)
+	if len(row) > lengthLimit {
+		return errTooBig
+	}
+	vm.regs[op.P3] = record.BlobValue(row)
+	return nil
 }
 
 // stepWrite runs the opcodes of writing statements. ok is false for an
@@ -177,7 +187,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		}
 		return true, c.bt.Insert(vm.regs[op.P3].Int, vm.regs[op.P2].Bytes, fl)
 	case OpMakeRecord:
-		vm.makeRecord(op)
+		return true, vm.makeRecord(op)
 	case OpSoftNull:
 		vm.regs[op.P1] = null
 	case OpMustBeInt:

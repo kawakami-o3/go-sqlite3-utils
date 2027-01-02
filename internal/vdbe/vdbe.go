@@ -872,7 +872,11 @@ func (vm *VM) step() (bool, error) {
 		case OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder:
 			vm.regs[op.P3] = arith(op.Opcode, vm.regs[op.P1], vm.regs[op.P2])
 		case OpConcat:
-			vm.regs[op.P3] = concat(vm.regs[op.P2], vm.regs[op.P1])
+			v, err := concat(vm.regs[op.P2], vm.regs[op.P1])
+			if err != nil {
+				return false, err
+			}
+			vm.regs[op.P3] = v
 		case OpBitAnd, OpBitOr, OpShiftLeft, OpShiftRight:
 			vm.regs[op.P3] = bitOp(op.Opcode, vm.regs[op.P1], vm.regs[op.P2])
 		case OpBitNot:
@@ -965,6 +969,9 @@ func (vm *VM) step() (bool, error) {
 			v, err := f.Call(vm.regs[op.P2:op.P2+int(op.P5)], vm.funcColl())
 			if err != nil {
 				return false, err
+			}
+			if len(v.Bytes) > lengthLimit {
+				return false, errTooBig
 			}
 			vm.regs[op.P3] = v
 		case OpSeekRowid:
