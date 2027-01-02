@@ -203,3 +203,21 @@ func (c *compiler) checkFunction(e *parse.Expr) bool {
 	}
 	return true
 }
+
+// canReturnSubtype is sqlite3ExprCanReturnSubtype: whether the value of e may
+// have a subtype, which marks a text as JSON.
+func canReturnSubtype(e *parse.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Op {
+	case parse.OpFunction:
+		if function.ResultSubtype(e.Text) {
+			return true
+		}
+	case parse.OpCase, parse.OpUPlus, parse.OpCollate, parse.OpCast:
+	default:
+		return false
+	}
+	return canReturnSubtype(e.Left) || canReturnSubtype(e.Right) || slices.ContainsFunc(e.List, canReturnSubtype)
+}

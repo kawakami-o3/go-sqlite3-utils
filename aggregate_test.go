@@ -392,8 +392,8 @@ func TestAggregateErrors(t *testing.T) {
 		"SELECT count(*) FROM dd WINDOW w AS ()",
 		"SELECT median(k) FROM dd",
 		"SELECT json_group_array(k), count(*) FROM dd GROUP BY s",
-		"SELECT count(*), json(k) FROM dd GROUP BY s HAVING 0",
-		"SELECT json(max(k)), count(*) FROM dd",
+		"SELECT count(*), sqlite_compileoption_used(k) FROM dd GROUP BY s HAVING 0",
+		"SELECT sqlite_compileoption_used(max(k)), count(*) FROM dd",
 	} {
 		_, _, err := query(t, db, q)
 		if err == nil || !strings.HasPrefix(err.Error(), "unsupported:") {

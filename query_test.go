@@ -687,7 +687,7 @@ func TestUnsupported(t *testing.T) {
 	t.Parallel()
 	db := sqlitecli.NewDB(t, valuesSetup)
 	queries := []string{
-		"SELECT json(1)",
+		"SELECT sqlite_compileoption_used(1)",
 		"SELECT median(a) FROM p",
 		"SELECT ?",
 		"SELECT 'a' REGEXP 'a'",

@@ -134,7 +134,7 @@ func TestUpdateRefused(t *testing.T) {
 		{"UPDATE t SET b = 1 WHERE a IN (1, 2)", ""},
 		{"UPDATE t SET b = 1 WHERE a = 1 OR a = 2", ""},
 		{"UPDATE t SET b = (SELECT 1)", ""},
-		{"UPDATE t SET b = json(b)", "function"},
+		{"UPDATE t SET b = sqlite_compileoption_used(b)", "function"},
 		{"UPDATE t SET b = 1 RETURNING a", "RETURNING"},
 		{"UPDATE t INDEXED BY x SET b = 1", "INDEXED BY"},
 		{"UPDATE t NOT INDEXED SET b = 1", "INDEXED BY"},

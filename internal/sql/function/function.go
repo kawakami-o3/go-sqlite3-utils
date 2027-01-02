@@ -57,6 +57,10 @@ const (
 	// (SQLITE_FUNC_SLOCHNG without SQLITE_FUNC_CONSTANT).
 	slowFuncs = "current_date current_time current_timestamp sqlite_compileoption_get " +
 		"sqlite_compileoption_used sqlite_source_id sqlite_version"
+	// subtypeFuncs may give their result a subtype (SQLITE_RESULT_SUBTYPE).
+	subtypeFuncs = "-> json json_array json_array_insert json_extract json_group_array json_group_object " +
+		"json_insert json_object json_patch json_quote json_remove json_replace json_set jsonb_array " +
+		"jsonb_group_array jsonb_group_object jsonb_object"
 	// shellFuncs are not of the library, but the shell or an extension
 	// built with it: a call is neither known to fail nor to work.
 	shellFuncs = "base64 base85 decimal decimal_add decimal_cmp decimal_exp decimal_mul decimal_pow2 " +
@@ -128,6 +132,12 @@ func Constant(name string, n int) bool {
 // (SQLITE_FUNC_CONSTANT).
 func Deterministic(name string, n int) bool {
 	return Constant(name, n) && !slices.Contains(strings.Fields(slowFuncs), fold(name))
+}
+
+// ResultSubtype reports whether the result of the function called name may have
+// a subtype.
+func ResultSubtype(name string) bool {
+	return slices.Contains(strings.Fields(subtypeFuncs), fold(name))
 }
 
 // fold is parse.FoldName.

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	sqlite "github.com/kawakami-o3/go-sqlite3-utils"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sqlitecli"
 )
 
@@ -29,6 +30,37 @@ var jsonTexts = []string{
 	"[1,2.5,\"x\",null,true,false,[],{},[[[]]]]", `{"a":{"b":{"c":[1,{"d":2}]}},"a":3}`, "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", `[0xff,+5,.5,'x',NaN,Infinity,-Infinity,/*c*/{k:1,},]`,
 }
 
+// compareEach compares the one value, or the error, of each of the SELECTs of
+// one column in stmts, by its bytes.
+func compareEach(t *testing.T, db string, stmts []string) {
+	t.Helper()
+	script := cliPrelude
+	for i, s := range stmts {
+		stmts[i] = "WITH c(x) AS MATERIALIZED (" + s + ") SELECT typeof(x) || ' ' || hex(x) FROM c"
+		script += stmts[i] + ";\nSELECT '" + marker + "';\n"
+	}
+	stdout, msgs := sqlitecli.RunBoth(t, db, script)
+	parts := strings.Split(stdout, marker+"\n")
+	if len(parts) != len(stmts)+1 {
+		t.Fatalf("sqlite3 ran %d of %d statements: %q", len(parts)-1, len(stmts), msgs)
+	}
+	conn, err := sqlite.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for i, s := range stmts {
+		want := parts[i]
+		if want == "" {
+			want = "error: " + errNumber.ReplaceAllString(msgs[0], "")
+			msgs = msgs[1:]
+		}
+		if got := goLines(conn, s); got != want {
+			t.Errorf("%.300s\n got %.300s\nwant %.300s", s, got, want)
+		}
+	}
+}
+
 // sqlBytes is s as a text in SQL.
 func sqlBytes(s string) string { return fmt.Sprintf("CAST(x'%x' AS TEXT)", s) }
 
@@ -37,7 +69,7 @@ func sqlBytes(s string) string { return fmt.Sprintf("CAST(x'%x' AS TEXT)", s) }
 func TestJSONText(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	var stmts []string
+	var stmts, each []string
 	texts := append([]string{
 		"\"" + strings.Repeat("x", 255) + "\"", "\"" + strings.Repeat("x", 256) + "\"", "[" + strings.Repeat("1,", 127) + "10]", "[" + strings.Repeat("1,", 127) + "1000]",
 		"\"" + strings.Repeat("x", 65535) + "\"", "[[\"" + strings.Repeat("x", 65533) + "\"]]", "{\"a\":\"" + strings.Repeat("x", 65536) + "\"}",
@@ -47,7 +79,18 @@ func TestJSONText(t *testing.T) {
 	for _, s := range texts {
 		x := sqlBytes(s)
 		stmts = append(stmts, fmt.Sprintf("SELECT json_valid(%s), json_valid(%[1]s, 2), json_error_position(%[1]s)", x), showValues("jsonb("+x+")"))
+		each = append(each, "SELECT json("+x+")", "SELECT json_pretty("+x+")")
 	}
+	for _, indent := range []string{"NULL", "''", "char(9)", "'ab'", "1.5", "x'2d'", "char(45, 0, 45)"} {
+		each = append(each, `SELECT json_pretty('[1,{"a":[],"b":{},"c":[2,{"d":3}]},[[4,"x"]]]', `+indent+")")
+	}
+	each = append(each, "SELECT json(1)", "SELECT json(NULL)", "SELECT json_pretty(NULL)", "SELECT json_pretty(NULL, 1)", "SELECT json_pretty('[', 1)", "SELECT json(1.5)", "SELECT json(9e999)", "SELECT json(-9e999)",
+		"SELECT json('1' || char(0) || 'x')", "SELECT json_pretty('"+strings.Repeat("[", 999)+strings.Repeat("]", 999)+"', '')", "SELECT json_pretty('"+strings.Repeat("[", 999)+"1"+strings.Repeat("]", 999)+"', '')",
+		"SELECT json_pretty('"+strings.Repeat("[", 1000)+"1"+strings.Repeat("]", 1000)+"', '')", "SELECT json_pretty('"+strings.Repeat("{a:", 999)+"1"+strings.Repeat("}", 999)+"', '')", "SELECT json_pretty('"+strings.Repeat("{a:", 998)+"1"+strings.Repeat("}", 998)+"', '')")
+	t.Run("json", func(t *testing.T) {
+		t.Parallel()
+		compareEach(t, sqlitecli.NewDB(t, "CREATE TABLE t(a)"), each)
+	})
 	setup := "CREATE TABLE n(v); INSERT INTO n VALUES (NULL), (0), (-5), (1.5), (1e300), (9e999), (-9e999), ('1'), (9223372036854775807);"
 	for _, f := range []string{"jsonb(v)", "json_valid(v)", "json_valid(v, 2)", "json_error_position(v)"} {
 		stmts = append(stmts, showValues(f+" FROM n"))
@@ -98,6 +141,7 @@ var jsonbPayloads = []string{
 	"abc", "a'b", `a"b`, `a\b`, "a\tb", "a\x1fb", "a\x7fb", "é", "\xff", `\`, `a\`, `\n`, `\"`, `\\`, `\/\b\f\r\t`, "\\\x00", "\\\x00x", `\u0041`, `\u004`, `\u004g`, `\u00e9x`, `\v`, `\'`, `\0`, `\01`, `\0a`, `\x41`, `\x4`, `\xzz`, `\xz`, `\a`, `\1`,
 	"\\\n", "\\\r", "\\\r\n", "\\\na", "\\\r\na", "\\\ra", "\\\n\\\n", "\\\n\\\r\\", "\\\n\\", "\\\n\\uzzzz", "\\\n\\uzzz", "\\\n\\xzz", "\\\n\\q", "\\\n\\v\"", "\\\n\"", "\\\n\\01", "\\\n\\ud83d\\ude00\"", "\\\n\\ud83d\\u0041\"", "\\\n\\ud83d\\uzezz\"", "\\\n\\ud83d\\utezz", "\\\n\\u0041\\utezz", "\\\r\n\\q", "\\\n\xf8\x82\x99\xa6\x99",
 	"\\\u2028", "\\\u2029a", "\\\u2027", "\\\xe2", "\\\xe2\x80", "\\\u2028\\", "\\\né\"", "\\\n\xe3\x81", "\\\n\xff\x80\x80\x80\x80\"", "\\\n\xf2\x99\xa6\x99", "\\\n\xf2\x99\xa6\x98", "\\\n\xc0\x80\"", "\\\n\x80\"", "\\\n\xe3a\"",
+	"a\x0bb\x08\x0c\x0e\n\r\t\x00\x1f", "0x7FFFFFFFFFFFFFFF", "0xffffffffffffffff", "-0xffffffffffffffff", "0x10000000000000000", "0x0800000000000000F", "0x07fffffffffffffff", "0x0fffffffffffffffff", "-0x12345678901234567890", "0xfffffffffffffffg",
 	"abcdefg", "abcdefgh", "abcdefghijk", "abcdefghijkl", "12345678901234567890",
 }
 
@@ -130,7 +174,50 @@ func TestJSONB(t *testing.T) {
 	}
 	// The four digits go on in the next element.
 	blobs = append(blobs, jsonbNode(11, jsonbNode(8, `\u004`, 0)+jsonbNode(3, "123", 0)+jsonbNode(7, "abcdef", 0), -1))
+	// Elements that end after the one around them, and depth and damage together.
+	for _, x := range []string{"\x1b\x23", "\x2b\x331", "\x3b\x131\x23", "\x1c\x17", "\x3c\x17a\x23", "\x3c\x17a\x13", "\x1c\x27", "\x2c\x37a", "\x2b\x1b\x23", "\x4c\x17a\x1b\x23", "\x2c\x17a", "\x1b\x0f", "\x4c\x17a\x0f\x07", "\x2c\x0f\x0f", "\x3b\x10\x131", "\x0c", "\x0b", "\x2c\x0b\x0c", "\x3c\x1b\x03\x0b"} {
+		pad := jsonbNode(7, "abcdefgh", -1)
+		blobs = append(blobs, jsonbNode(11, pad+x, -1), jsonbNode(11, pad+x+"12345", -1), jsonbNode(12, pad+x+"12345", -1), jsonbNode(12, pad+x, -1))
+		for _, after := range []string{"\x01\x02", "\x01\x02\x01\x02"} { // true and false
+			blobs = append(blobs, jsonbNode(11, pad+x+after, -1), jsonbNode(12, pad+x+after, -1))
+		}
+		for range 997 {
+			x = jsonbNode(11, x, -1)
+		}
+		for range 4 {
+			x = jsonbNode(11, x, -1)
+			blobs = append(blobs, x, jsonbNode(12, "\x0f"+x, -1), jsonbNode(12, "\x07"+x, -1))
+		}
+	}
+	nest := func(x string, n int) string {
+		for range n {
+			x = jsonbNode(11, x, -1)
+		}
+		return x
+	}
+	for n := 496; n < 501; n++ {
+		label := nest("\x00", 500)
+		blobs = append(blobs, nest(jsonbNode(12, label+"\x00", -1), n), nest(jsonbNode(12, "\x0f"+nest("\x00", 1), -1), n+500))
+	}
 	compareJSONB(t, blobs)
+}
+
+// TestJSONSubtypePlans compares programs in which the value of a function may
+// have a subtype.
+func TestJSONSubtypePlans(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	comparePlans(t, `CREATE TABLE t(a, b TEXT, c INT); CREATE TABLE u(d TEXT, e); INSERT INTO t VALUES ('[1]', '[1]', 1), ('{"a":1}', '[2]', 2); INSERT INTO u VALUES ('[1]', 1), ('[2]', 2);
+		CREATE INDEX i ON t(c) WHERE b = json('[1]'); CREATE INDEX i2 ON t(c, a) WHERE b = '[2]';`, []string{
+		"SELECT (SELECT json(a)) FROM t", "SELECT (SELECT json(a) FROM t WHERE c = 2)", "SELECT (SELECT json(a) UNION ALL SELECT 2) FROM t", "SELECT (SELECT 2 UNION ALL SELECT json(a) FROM t)", "SELECT (SELECT 2 UNION SELECT json(a) FROM t)",
+		"SELECT (SELECT json(a) LIKE 'x') FROM t", "SELECT (SELECT lower(json(a))) FROM t", "SELECT (SELECT json(a) || 'x') FROM t", "SELECT (SELECT CASE c WHEN 1 THEN json(a) ELSE 2 END) FROM t", "SELECT (SELECT CASE json(a) WHEN 1 THEN 2 END) FROM t",
+		"SELECT (SELECT +json(a)) FROM t", "SELECT (SELECT -json(a)) FROM t", "SELECT (SELECT json(a) COLLATE nocase) FROM t", "SELECT (SELECT CAST(json(a) AS TEXT)) FROM t", "SELECT (SELECT max(json(a)) FROM t)", "SELECT (SELECT jsonb(a)) FROM t", "SELECT (SELECT json_pretty(c)) FROM t", "SELECT (SELECT json_valid(json(a))) FROM t",
+		"SELECT (SELECT iif(c, json(a), 0)) FROM t", "SELECT (SELECT coalesce(a, json(b))) FROM t", "SELECT (SELECT (SELECT json(a))) FROM t", "SELECT (SELECT a IN (json(b))) FROM t", "SELECT (c, a) = (SELECT 1, json('[1]')) FROM t", "SELECT (a, c) = (SELECT json('[1]'), 1) FROM t", "SELECT EXISTS (SELECT json(a)) FROM t",
+		"SELECT a IN (SELECT json(b) FROM t) FROM t", "SELECT c FROM t WHERE a = (SELECT json(d) FROM u WHERE e = c)", "SELECT (SELECT DISTINCT json(a) FROM t LIMIT 1 OFFSET 1)", "SELECT (SELECT json(a) FROM t ORDER BY c DESC)",
+		"SELECT b FROM t WHERE b = json('[1]') AND c > 0", "SELECT b, c FROM t WHERE b = '[2]' AND c > 0", "SELECT b FROM u LEFT JOIN t ON b = json('[1]') AND c = e", "SELECT b || 'x', max(c) FROM t WHERE b = json('[1]')",
+		"SELECT * FROM t, u WHERE b = json('[1]') AND b = d", "SELECT * FROM t, u WHERE b = '[1]' AND b = d", "SELECT * FROM t, u WHERE a = json('[1]') AND a = e", "SELECT * FROM t, u WHERE a = jsonb('[1]') AND a = e", "SELECT * FROM t, u WHERE b = lower('[1]') AND b = d", "SELECT * FROM t, u WHERE b = lower(json('[1]')) AND b = d",
+		"SELECT json(a), count(*) FROM t GROUP BY 1", "SELECT json(a) FROM t ORDER BY json(a)", "CREATE INDEX j ON t(json(a))", "SELECT json(a) FROM t WHERE json(a) > 'a'", "INSERT INTO t VALUES (json(' [1, 2]'), json_pretty(' 1'), 3)", "UPDATE t SET b = json(a)", "SELECT * FROM t",
+	})
 }
 
 // compareJSONB compares the JSON functions on blobs, and on the same as texts
@@ -145,11 +232,17 @@ func compareJSONB(t *testing.T, blobs []string) {
 	for f := 1; f < 16; f++ {
 		flags = append(flags, fmt.Sprintf("json_valid(v, %d)", f))
 	}
-	diffQueries(t, sqlitecli.NewDB(t, "CREATE TABLE j(v); INSERT INTO j VALUES "+strings.Join(rows, ",")+";"), []string{
+	db := sqlitecli.NewDB(t, "CREATE TABLE j(v); INSERT INTO j VALUES "+strings.Join(rows, ",")+";")
+	diffQueries(t, db, []string{
 		"SELECT rowid, json_valid(v), " + strings.Join(flags, ", ") + ", json_error_position(v), substr(hex(v), 1, 200) FROM j",
 		"SELECT rowid, hex(jsonb(v)), typeof(jsonb(v)) FROM j WHERE json_valid(v, 6)",
 		"SELECT jsonb(v) FROM j WHERE NOT json_valid(v, 6)",
 	})
+	var each []string
+	for i := range blobs {
+		each = append(each, fmt.Sprintf("SELECT json(v) FROM j WHERE rowid = %d", i+1), fmt.Sprintf("SELECT json_pretty(v, '-') FROM j WHERE rowid = %d", i+1))
+	}
+	compareEach(t, db, each)
 }
 
 // jsonGen makes random JSON5.
@@ -231,7 +324,7 @@ func TestJSONRandom(t *testing.T) {
 			}
 			diffQueries(t, sqlitecli.NewDB(t, "CREATE TABLE j(v); INSERT INTO j VALUES "+strings.Join(rows, ",")+";"), []string{
 				"SELECT rowid, json_valid(v), json_valid(v, 2), json_error_position(v), hex(v) FROM j",
-				"SELECT rowid, hex(jsonb(v)), hex(v) FROM j WHERE json_valid(v, 2)",
+				"SELECT rowid, hex(jsonb(v)), hex(json(v)), hex(json_pretty(v)), hex(v) FROM j WHERE json_valid(v, 2)",
 				"SELECT count(*) > 200 AND count(*) < 900 FROM j WHERE json_valid(v, 2)",
 			})
 		})

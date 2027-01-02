@@ -68,8 +68,9 @@ func (c *compiler) codeSubquery(e *parse.Expr) int {
 	if once >= 0 {
 		c.jumpHere(once)
 	}
-	// The functions whose result has a subtype, which OP_ClrSubtype would
-	// remove here, are not run by this package.
+	if d.kind == destMem && canReturnSubtype(q.cols[0].Expr) {
+		c.emit(vdbe.Op{Opcode: vdbe.OpClrSubtype, P1: d.parm})
+	}
 	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: s.regReturn, P2: s.iAddr, P3: 1})
 	c.temps.n = 0
 	return s.reg

@@ -160,6 +160,9 @@ func (c *compiler) codePartial(e *parse.Expr, target int) int {
 		}
 		reg := c.codeTarget(p.e, target)
 		c.emit(vdbe.Op{Opcode: vdbe.OpAffinity, P1: reg, P2: 1, P4: string([]byte{affinity(e)})})
+		if canReturnSubtype(p.e) {
+			c.emit(vdbe.Op{Opcode: vdbe.OpClrSubtype, P1: reg})
+		}
 		if skip >= 0 {
 			c.jumpHere(skip)
 			c.ops[skip].P3 = reg

@@ -86,7 +86,7 @@ func TestLikely(t *testing.T) {
 func TestScalarFunctionErrors(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, scalarSetup+"CREATE TABLE j(a, b DEFAULT (json(1)), c DEFAULT (nofunc(1)))")
+	db := sqlitecli.NewDB(t, scalarSetup+"CREATE TABLE j(a, b DEFAULT (sqlite_compileoption_used(1)), c DEFAULT (nofunc(1)))")
 	for _, s := range []string{
 		"SELECT abs(-9223372036854775808)", "SELECT coalesce(NULL, abs(a - 1)) FROM t", "UPDATE t SET d = abs(a - 1)", "INSERT INTO n SELECT abs(a - 1) FROM t", "DELETE FROM t WHERE abs(a - 1) = 3",
 		"SELECT likelihood(a, 1.5) FROM t", "SELECT likelihood(a, 1) FROM t", "SELECT likelihood(a, '0.5') FROM t", "SELECT coalesce(a) FROM t", "SELECT ifnull(a, 1, 2) FROM t", "SELECT iif(a) FROM t", "SELECT lower() FROM t", "SELECT lower(a, b) FROM t", "SELECT lower(*) FROM t", "SELECT nullif(a) FROM t", "SELECT min() FROM t",
@@ -99,7 +99,7 @@ func TestScalarFunctionErrors(t *testing.T) {
 			t.Errorf("%s: err = %q, want %q", s, got, want)
 		}
 	}
-	for _, s := range []string{"SELECT json(a) FROM t", "SELECT lower(json_quote(a)) FROM t", "INSERT INTO n VALUES (lower(json(1)))", "UPDATE t SET b = coalesce(a, json(b))", "INSERT INTO j(a, c) VALUES (1, 2)", "EXPLAIN INSERT INTO j(a, c) VALUES (1, 2)", "EXPLAIN INSERT INTO j(a, b) VALUES (1, 2)"} {
+	for _, s := range []string{"SELECT sqlite_compileoption_used(a) FROM t", "SELECT lower(sqlite_compileoption_get(a)) FROM t", "INSERT INTO n VALUES (lower(sqlite_compileoption_used(1)))", "UPDATE t SET b = coalesce(a, sqlite_compileoption_used(b))", "INSERT INTO j(a, c) VALUES (1, 2)", "EXPLAIN INSERT INTO j(a, c) VALUES (1, 2)", "EXPLAIN INSERT INTO j(a, b) VALUES (1, 2)"} {
 		before := readFile(t, db)
 		if got := errString(goExec(db, s)); !strings.HasPrefix(got, "unsupported: ") {
 			t.Errorf("%s: err = %q", s, got)
@@ -127,7 +127,7 @@ func TestDefaultFunctions(t *testing.T) {
 	}
 	comparePlans(t, setup, stmts)
 
-	for _, v := range []string{"coalesce(1)", "lower(1, 2)", "min(1)", "count(*)", "nofunc(1)", "lower(json(1)) + abs(1, 2)", "min('b' COLLATE nosuch, 'a')", "abs(-9223372036854775808)", "coalesce(1, (2, 3))", "lower((1, 2))"} {
+	for _, v := range []string{"coalesce(1)", "lower(1, 2)", "min(1)", "count(*)", "nofunc(1)", "lower(sqlite_compileoption_used(1)) + abs(1, 2)", "min('b' COLLATE nosuch, 'a')", "abs(-9223372036854775808)", "coalesce(1, (2, 3))", "lower((1, 2))"} {
 		db := sqlitecli.NewDB(t, "CREATE TABLE d(k, a DEFAULT ("+v+"))")
 		before := readFile(t, db)
 		_, want := sqlitecli.RunErr(t, db, cliPrelude+"INSERT INTO d(k) VALUES (1);\n")
