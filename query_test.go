@@ -885,6 +885,14 @@ func TestKeywordPositions(t *testing.T) {
 					sql := fmt.Sprintf(f, w)
 					want := cliQuery(t, db, sql)
 					cols, rows, err := query(t, db, sql)
+					for range 3 {
+						if !strings.HasPrefix(w, "CURRENT_") || equalStrings(rows, want.rows) {
+							break
+						}
+						// The clock went on between the two.
+						want = cliQuery(t, db, sql)
+						cols, rows, err = query(t, db, sql)
+					}
 					if err != nil && strings.HasPrefix(err.Error(), "unsupported") {
 						continue
 					}
