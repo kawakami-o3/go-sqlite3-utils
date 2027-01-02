@@ -40,7 +40,9 @@ type aggInfo struct {
 
 type aggCol struct {
 	e         *parse.Expr
-	sorterCol int // iSorterColumn
+	cur, col  int
+	index     bool // e is an expression: field col of the index of cursor cur
+	sorterCol int  // iSorterColumn
 }
 
 type aggFunc struct {
@@ -55,7 +57,8 @@ func (a *aggInfo) funcReg(i int) int { return a.firstReg + len(a.cols) + i }
 // analyzeAgg is sqlite3ExprAnalyzeAggregates: it enters the columns and the
 // aggregates of e in the table, and marks them in e, those in the subqueries of
 // e too, where depth counts the SELECTs entered. The arguments of the aggregates
-// are entered later (inArgs), and the aggregates in those not at all.
+// are entered later (inArgs), and the aggregates in those not at all. There, what
+// an index of the loop has the value of is a column of the index.
 func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool) {
 	if e == nil {
 		return
@@ -86,6 +89,13 @@ func (c *compiler) analyzeAgg(a *aggInfo, e *parse.Expr, depth int, inArgs bool)
 		}
 		e.AggInfo, e.Agg = a, i
 		return
+	case inArgs:
+		if x := c.findIndexed(e); x != nil && slices.ContainsFunc(c.sources(), func(s *source) bool { return s.cur == x.cur }) {
+			e.AggInfo = a
+			e.Agg = c.addAggColumn(a, aggCol{e: e, cur: x.idxCur, col: x.field, index: true})
+			a.cols[e.Agg].e = e
+			return
+		}
 	}
 	c.analyzeAgg(a, e.Left, depth, inArgs)
 	c.analyzeAgg(a, e.Right, depth, inArgs)
@@ -106,42 +116,84 @@ func (c *compiler) aggColumn(a *aggInfo, e *parse.Expr) {
 	if e.AggInfo = a; column {
 		e.Op = opAggColumn
 	}
-	for i, col := range a.cols {
-		if column && col.e.ColIdx == e.ColIdx && col.e.Cursor == e.Cursor {
-			e.Agg = i
-			return
+	e.Agg = c.addAggColumn(a, aggCol{e: e, cur: e.Cursor, col: e.ColIdx})
+}
+
+// addAggColumn enters col in the table, if it is not there, and returns its index.
+func (c *compiler) addAggColumn(a *aggInfo, col aggCol) int {
+	if col.e.Op != opIfNullRow {
+		if i := slices.IndexFunc(a.cols, func(x aggCol) bool { return x.cur == col.cur && x.col == col.col }); i >= 0 {
+			return i
 		}
 	}
 	if len(a.cols) > maxAggTerms {
 		c.fail(fmt.Errorf("more than %d aggregate terms", maxAggTerms))
 	}
-	col := aggCol{e: e, sorterCol: -1}
-	for j, t := range a.group {
-		if isColumn(t.e, e.Cursor, e.ColIdx) {
-			col.sorterCol = j
-			break
-		}
-	}
+	col.sorterCol = slices.IndexFunc(a.group, func(t orderTerm) bool { return isColumn(t.e, col.cur, col.col) })
 	if col.sorterCol < 0 {
 		col.sorterCol = a.nSorting
 		a.nSorting++
 	}
-	e.Agg = len(a.cols)
 	a.cols = append(a.cols, col)
+	return len(a.cols) - 1
+}
+
+// useIndexedInArgs is optimizeAggregateUseOfIndexedExpr: the arguments of the
+// aggregates are entered again, now that the loop has an index on expressions.
+func (c *compiler) useIndexedInArgs(a *aggInfo) {
+	a.cols = a.cols[:a.nAccumulator]
+	a.nSorting = len(a.group)
+	for _, col := range a.cols {
+		a.nSorting = max(a.nSorting, col.sorterCol+1)
+	}
+	c.analyzeArgs(a)
+}
+
+// analyzeArgs is analyzeAggFuncArgs.
+func (c *compiler) analyzeArgs(a *aggInfo) {
+	for _, f := range a.funcs {
+		for _, x := range f.e.List {
+			c.analyzeAgg(a, x, 0, true)
+		}
+	}
+}
+
+// convertIndexed is aggregateConvertIndexedExprRefToColumn: the expressions that
+// useIndexedInArgs entered become columns of the index. Those in a subquery stay,
+// with the columns in them as they were entered at first.
+func (a *aggInfo) convertIndexed() {
+	for _, f := range a.funcs {
+		for _, x := range f.e.List {
+			eachNode(x, false, func(e *parse.Expr) bool {
+				if e.AggInfo == a && a.cols[e.Agg].index && e.Op != opAggColumn && !e.Has(parse.FlagAgg) {
+					col := a.cols[e.Agg]
+					*e = parse.Expr{Op: opIndexColumn, AggInfo: a, Agg: e.Agg, Cursor: col.cur, ColIdx: col.col, Height: 1}
+				}
+				return true
+			})
+		}
+	}
 }
 
 // codeAggColumn is TK_AGG_COLUMN in sqlite3ExprCodeTarget. It returns 0 for a
-// column that is read from the table.
+// column that is read from the table. A column of an expression that is entered
+// itself may be in the table no more.
 func (c *compiler) codeAggColumn(e *parse.Expr, target int) int {
 	a := e.AggInfo.(*aggInfo)
 	switch {
+	case e.Agg >= len(a.cols):
+		c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: target})
+		return target
 	case !a.direct:
 		return a.colReg(e.Agg)
 	case a.sorted:
 		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: a.sortTab, P2: a.cols[e.Agg].sorterCol, P3: target})
-		if e.ColIdx >= 0 && affinity(e) == byte(vdbe.AffReal) {
+		if col := a.cols[e.Agg]; !col.index && col.col >= 0 && affinity(col.e) == byte(vdbe.AffReal) {
 			c.emit(vdbe.Op{Opcode: vdbe.OpRealAffinity, P1: target})
 		}
+		return target
+	case e.Op == opIndexColumn:
+		c.emit(vdbe.Op{Opcode: vdbe.OpColumn, P1: e.Cursor, P2: e.ColIdx, P3: target})
 		return target
 	}
 	return 0
@@ -185,11 +237,7 @@ func (c *compiler) aggregate(q *query, o *selOut, distinctGroup bool) bool {
 			req.mode = minMaxMode
 		}
 	}
-	for _, f := range a.funcs {
-		for _, x := range f.e.List {
-			c.analyzeAgg(a, x, 0, true)
-		}
-	}
+	c.analyzeArgs(a)
 
 	if q.group != nil {
 		req.sortByGroup = orderByGrp
@@ -341,9 +389,9 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 	if l == nil {
 		return false
 	}
-	if slices.ContainsFunc(l.levels, func(l *whereLevel) bool { return l.ix != nil && l.ix.Exprs != nil }) {
-		// optimizeAggregateUseOfIndexedExpr.
-		c.setUnsupported(errors.New("unsupported: GROUP BY with an index on expressions"))
+	indexed := len(c.indexed) > 0
+	if indexed {
+		c.useIndexedInArgs(a)
 	}
 	c.assignAggRegs(a)
 	useSorter := pl.nOBSat != n
@@ -376,6 +424,9 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 		c.emit(vdbe.Op{Opcode: vdbe.OpOpenPseudo, P1: a.sortTab, P2: sortOut, P3: nCol})
 		c.emit(vdbe.Op{Opcode: vdbe.OpSorterSort, P1: sorter, P2: addrEnd})
 		a.sorted = true
+	}
+	if indexed {
+		a.convertIndexed()
 	}
 	if req.sortByGroup && (useSorter || pl.sorted) {
 		// The groups come in the order of the ORDER BY.

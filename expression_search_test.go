@@ -191,8 +191,15 @@ func TestExpressionIndexRandomSearch(t *testing.T) {
 				}
 				cols := pick("*", use("t"), use("t")+", "+use(other), "t.b, "+use("t"), "count(*), max("+use("t")+")", "sum("+use("t")+"), min("+use(other)+")", "DISTINCT "+use("t"), "min("+use("t")+")", "(SELECT max(s.a) FROM src s WHERE s.a < "+use("t")+")", "iif("+use("t")+" > 1, "+use("t")+", "+use(other)+")")
 				order := pick("", "", " ORDER BY "+use("t"), " ORDER BY "+use("t")+" DESC, "+use(other), " ORDER BY t.b, "+use("t"), " ORDER BY "+use(other)+" LIMIT 4")
-				if strings.HasPrefix(cols, "DISTINCT") {
-					order = "" // maybe a GROUP BY
+				if rnd.Intn(3) == 0 {
+					// Aggregates of the expressions, by one of them or a column.
+					agg := func() string {
+						return pick("sum(", "max(", "min(", "count(", "count(DISTINCT ", "group_concat(", "total(") + pick(use("t"), use("t"), use(other), use("t")+" || "+use(other), "t.a", "coalesce("+use(other)+", "+use("t")+")", "(SELECT max(s.a) FROM src s WHERE s.a < "+use("t")+")") + ")"
+					}
+					key := pick(use("t"), use("t"), use(other), "t.b", "t.e, "+use("t"), "t.a")
+					cols = pick(key, "t.b", use("t")) + ", " + agg() + pick("", ", "+agg(), ", "+agg()+", "+agg())
+					w += " GROUP BY " + key + pick("", "", " HAVING "+agg()+" > 1", " HAVING "+use("t")+" > 1")
+					order = pick("", "", " ORDER BY "+key, " ORDER BY "+key+" DESC", " ORDER BY "+agg()+", 1")
 				}
 				stmts = append(stmts, "SELECT "+cols+" FROM "+from+" WHERE "+w+order)
 			}
@@ -209,17 +216,64 @@ func TestExpressionIndexRandomSearch(t *testing.T) {
 	}
 }
 
+// TestExpressionIndexGroupBy compares queries with a GROUP BY whose loop is on an
+// index on expressions.
+func TestExpressionIndexGroupBy(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	setup := expressionRows + `CREATE INDEX i ON t(a + 1); CREATE INDEX j ON t(lower(b), a * 2, abs(c)); CREATE INDEX k ON t(d, CAST(b AS INT), e COLLATE nocase || 'x'); CREATE INDEX l ON t((b || e) COLLATE nocase, CAST(c AS REAL));
+		CREATE INDEX m ON u(a + 1, lower(b)); CREATE INDEX n ON u(lower(b), c * 2); INSERT INTO t(a, b, c, d, e) SELECT a, b, c, d, e FROM src; INSERT INTO t(a, b, c, d, e) SELECT a, 'B', -c, d, 'x' FROM src;`
+	var stmts []string
+	for _, key := range []string{"a + 1", "lower(b)", "b", "lower(b), a * 2", "a * 2", "d", "d, CAST(b AS INT)", "b || e", "(b || e) COLLATE nocase", "a + 1, b", "a + 1 > 2"} {
+		for _, agg := range []string{
+			"count(*)", "sum(a + 1)", "sum(a + 1), max(a)", "max(lower(b)), min(a * 2)", "sum(a * 2), sum(a * 2 + 1), sum(a * 2)", "count(DISTINCT lower(b))", "count(DISTINCT a * 2), sum(a)", "count(DISTINCT (b || e) COLLATE nocase)", "count(DISTINCT b || e)", "max(b || e)", "max((b || e) COLLATE nocase)", "group_concat(lower(b), a * 2)", "group_concat(lower(b) || abs(c))", "sum(CAST(b AS INT) = '12')", "sum(CAST(b AS INT) > a)", "sum(CAST(c AS REAL)), total(c)", "max(CAST(c AS REAL) || 'x')",
+			"sum((SELECT max(u.a) FROM u WHERE u.a < t.a * 2))", "sum((SELECT t.a * 2 FROM u LIMIT 1)), sum(a * 2)", "max((SELECT lower(t.b) || t.a * 2 || t.c FROM u LIMIT 1)), sum(c), sum(a * 2)", "sum(a * 2 IN (SELECT a FROM u))", "sum(a * 2 IN (2, 4))", "sum(CASE WHEN a * 2 > 2 THEN abs(c) ELSE a END)", "count(coalesce(lower(b), a * 2))", "sum(-(a + 1)), avg(+(a * 2))",
+		} {
+			for _, rest := range []string{"", " WHERE a + 1 > 1", " WHERE lower(b) > ''"} {
+				stmts = append(stmts, fmt.Sprintf("SELECT %s, %s FROM t%s GROUP BY %[1]s", key, agg, rest))
+			}
+		}
+		stmts = append(stmts, fmt.Sprintf("SELECT %s, a, lower(b) FROM t GROUP BY %[1]s", key), fmt.Sprintf("SELECT %s, max(a * 2), c FROM t GROUP BY %[1]s ORDER BY %[1]s", key), fmt.Sprintf("SELECT max(a * 2) FROM t GROUP BY %s HAVING sum(a + 1) > 2 ORDER BY sum(a * 2) DESC, 1", key),
+			fmt.Sprintf("SELECT DISTINCT %s FROM t ORDER BY %[1]s", key), fmt.Sprintf("SELECT DISTINCT %s FROM t WHERE a + 1 > 1 ORDER BY %[1]s DESC", key), fmt.Sprintf("SELECT lower(b), a * 2 FROM t WHERE d IS NULL GROUP BY %s HAVING a + 1 > 2", key))
+	}
+	for _, j := range []string{"u JOIN t", "u LEFT JOIN t", "t LEFT JOIN u", "u RIGHT JOIN t", "t RIGHT JOIN u", "t FULL JOIN u"} {
+		for _, on := range []string{"t.a + 1 = u.a", "lower(u.b) = t.b", "t.a + 1 = u.a + 1", "t.a * 2 = u.a AND lower(t.b) = 'b'", "u.c * 2 = t.a * 2"} {
+			for _, key := range []string{"t.a + 1", "lower(u.b)", "u.a", "t.a + 1, lower(u.b)"} {
+				for _, agg := range []string{"sum(t.a + 1), max(lower(u.b))", "count(DISTINCT lower(u.b)), sum(t.a + 1)", "count(t.a), sum(t.a + 1 + u.c * 2)", "sum((SELECT t.a + 1)), sum(t.a * 2)"} {
+					stmts = append(stmts, fmt.Sprintf("SELECT %s, %s FROM %s ON %s GROUP BY %[1]s", key, agg, j, on))
+				}
+			}
+		}
+	}
+	stmts = append(stmts,
+		"SELECT a, (SELECT sum(u.c * 2) FROM u WHERE lower(u.b) = lower(t.b) GROUP BY u.a) FROM t WHERE a + 1 > 2", "SELECT a, (SELECT sum(t.a + 1) FROM u GROUP BY u.a LIMIT 1) FROM t WHERE a + 1 > 2", "SELECT a, (SELECT sum(t.a + 1 + u.a + 1) FROM u GROUP BY lower(u.b) LIMIT 1) FROM t WHERE a + 1 > 2", "SELECT (SELECT sum(t.a + 1)) FROM t WHERE a + 1 > 2 GROUP BY b", "SELECT (SELECT group_concat(t.a + 1 || u.a) FROM u) FROM t WHERE a + 1 > 2 GROUP BY b",
+		"SELECT x, sum(y) FROM (SELECT a + 1 AS x, a * 2 AS y FROM t) GROUP BY x", "SELECT x, sum(y) FROM (SELECT a + 1 AS x, a * 2 AS y FROM t WHERE lower(b) = 'b') GROUP BY x", "SELECT x, count(y), max(y) FROM u LEFT JOIN (SELECT a + 1 AS x, a * 2 AS y FROM t) ON x = u.a GROUP BY u.b", "SELECT a + 1, sum(a + 1) FROM t GROUP BY 1 UNION ALL SELECT lower(b), count(lower(b)) FROM t GROUP BY 1", "SELECT lower(b) AS k, sum(a * 2) AS s FROM t GROUP BY k ORDER BY k DESC LIMIT 2",
+		"SELECT b, sum(a + 1) FROM t WHERE a + 1 = 2 OR lower(b) = 'b' GROUP BY b", "INSERT INTO u(a, b) SELECT sum(a * 2), lower(b) FROM t GROUP BY lower(b)", "SELECT lower(b), count(*) FROM u GROUP BY lower(b)")
+	// Expressions of several columns: those in them may be in the table of the
+	// aggregates no more, or others in their place.
+	setup += "CREATE INDEX o ON t(a + d, CAST(c + a AS REAL), a || b || e); CREATE INDEX p ON u(a + d + id, CAST(c + a AS REAL));"
+	for _, from := range []string{"t", "t WHERE a + d > 0", "u LEFT JOIN t ON t.a + t.d = u.a", "t LEFT JOIN u ON u.a + u.d + u.id = t.a", "u RIGHT JOIN t ON u.a + u.d + u.id = t.a", "t FULL JOIN u ON t.a + t.d = u.a"} {
+		for _, key := range []string{"t.a + t.d", "t.b", "t.c", "t.e, t.c"} {
+			for _, agg := range []string{"sum(t.a + t.d)", "sum(t.a + t.d), max(CAST(t.c + t.a AS REAL)), max(t.c)", "max((SELECT t.a + t.d)), sum(t.a + t.d)", "max((SELECT CAST(t.c + t.a AS REAL) FROM src s LIMIT 1)), sum(t.a + t.d)", "group_concat((SELECT t.a || t.b || t.e)), sum(CAST(t.c + t.a AS REAL)), max(t.a || t.b || t.e)", "max((SELECT CAST(t.c + t.a AS REAL) || (t.a + t.d))), min(t.a || t.b || t.e)"} {
+				stmts = append(stmts, fmt.Sprintf("SELECT %s, %s FROM %s GROUP BY %[1]s", key, agg, from))
+				if strings.Contains(from, "u") {
+					stmts = append(stmts, fmt.Sprintf("SELECT %s, %s FROM %s GROUP BY %[1]s", key, strings.NewReplacer("t.a + t.d", "u.a + u.d + u.id", "t.c + t.a", "u.c + u.a").Replace(agg), from))
+				}
+			}
+		}
+	}
+	for _, key := range []string{"u.e", "u.d", "u.a + 1"} {
+		stmts = append(stmts, "SELECT a, (SELECT sum(t.a + 1 || u.b) FROM u GROUP BY "+key+" LIMIT 1) FROM t WHERE a + 1 > 2", "SELECT a, (SELECT max(u.a + 1 || (t.a + 1)) FROM u GROUP BY "+key+" ORDER BY 1 LIMIT 1) FROM t WHERE a + 1 > 2")
+	}
+	comparePlans(t, setup, stmts)
+}
+
 // TestExpressionIndexRefused has what is not built yet with an index on
 // expressions.
 func TestExpressionIndexRefused(t *testing.T) {
 	t.Parallel()
 	requirePinned(t)
-	db := sqlitecli.NewDB(t, expressionRows+"CREATE INDEX ta ON t(a + 1);")
-	for _, s := range []string{"SELECT a + 1, count(*) FROM t GROUP BY a + 1", "SELECT DISTINCT a + 1 FROM t ORDER BY a + 1", "SELECT count(*) FROM t WHERE a + 1 = 2 GROUP BY b"} {
-		expectRefused(t, db, s, "GROUP BY with an index on expressions")
-	}
-	comparePlans(t, expressionRows+"CREATE INDEX ta ON t(a + 1);", []string{"SELECT b, count(*) FROM t GROUP BY b"})
-	db = sqlitecli.NewDB(t, expressionRows+"CREATE INDEX ta ON t(a + 1); ANALYZE;")
+	db := sqlitecli.NewDB(t, expressionRows+"CREATE INDEX ta ON t(a + 1); ANALYZE;")
 	for _, s := range []string{"SELECT * FROM t WHERE a + 1 = 2", "UPDATE t SET a = 1 WHERE a = 2", "DELETE FROM t WHERE b = 2"} {
 		expectRefused(t, db, s, "unsupported")
 	}
