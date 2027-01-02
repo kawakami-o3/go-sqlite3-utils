@@ -451,6 +451,9 @@ type VM struct {
 	// format4 is false once a cursor is opened for writing on a database
 	// whose schema format is below 4 (minWriteFileFormat).
 	format4 bool
+	// now is Vdbe.iCurrentTime: the time 'now' is in this Step, 0 until it is
+	// asked for.
+	now int64
 
 	db *Conn
 	h  halting
@@ -581,6 +584,7 @@ func (vm *VM) step() (bool, error) {
 	if vm.done {
 		return false, nil
 	}
+	vm.now = 0
 	ops := vm.prog.Ops
 	for vm.pc < len(ops) {
 		op := &ops[vm.pc]
@@ -976,12 +980,14 @@ func (vm *VM) step() (bool, error) {
 		case OpCast:
 			vm.regs[op.P1] = Cast(vm.regs[op.P1], Affinity(op.P2))
 		case OpFunction, OpPureFunc:
-			f := op.P4.(*Func)
-			if f.Conn != nil {
-				vm.regs[op.P3] = intVal(f.Conn(vm.db))
-				break
+			f, args := op.P4.(*Func), vm.regs[op.P2:op.P2+int(op.P5)]
+			var v record.Value
+			var err error
+			if f.VM != nil {
+				v, err = f.VM(vm, args)
+			} else {
+				v, err = f.Call(args, vm.funcColl())
 			}
-			v, err := f.Call(vm.regs[op.P2:op.P2+int(op.P5)], vm.funcColl())
 			if err != nil {
 				return false, err
 			}

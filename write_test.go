@@ -350,7 +350,7 @@ func TestWriteUnsupported(t *testing.T) {
 		"CREATE TABLE ck(a CHECK(a > 0)); CREATE TABLE ai(a INTEGER PRIMARY KEY AUTOINCREMENT);" +
 		"CREATE TABLE st(a INT) STRICT; CREATE TABLE fn(a, b DEFAULT (json_valid(1))); CREATE TABLE tr(a);" +
 		"CREATE TRIGGER trg AFTER INSERT ON tr BEGIN SELECT 1; END; CREATE VIEW vw AS SELECT 1;" +
-		"CREATE TABLE big(a); INSERT INTO big VALUES(zeroblob(3000)); CREATE TABLE ts(a, b DEFAULT CURRENT_TIMESTAMP);"
+		"CREATE TABLE big(a); INSERT INTO big VALUES(zeroblob(3000));"
 	db := sqlitecli.NewDB(t, setup)
 	before, err := os.ReadFile(db)
 	if err != nil {
@@ -362,7 +362,6 @@ func TestWriteUnsupported(t *testing.T) {
 		"INSERT INTO st VALUES(1)",
 		"INSERT INTO fn(a) VALUES(1)",
 		"INSERT INTO tr VALUES(1)",
-		"INSERT INTO ts(a) VALUES(1)",
 		"INSERT INTO big SELECT * FROM tr",
 		"INSERT INTO u VALUES(1, 2, 3), (4, 5, json(1))",
 		"REPLACE INTO u VALUES(1, 2, 3)",

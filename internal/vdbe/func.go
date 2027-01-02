@@ -16,8 +16,9 @@ type Func struct {
 	// Call computes the function. coll is the collation of the OP_CollSeq
 	// before the call, nil if there is none.
 	Call func(args []record.Value, coll Collation) (record.Value, error)
-	// Conn, if set, computes it in place of Call, from the connection.
-	Conn func(*Conn) int64
+	// VM, if set, computes it in place of Call, for what depends on the
+	// connection, the time or the instruction.
+	VM func(vm *VM, args []record.Value) (record.Value, error)
 }
 
 // FindFunc returns the scalar function called name, in lower case, for n
@@ -33,15 +34,21 @@ var funcs = func() map[string]*Func {
 	m := map[string]*Func{}
 	for _, f := range []*Func{
 		{Name: "abs", Call: absFunc},
-		{Name: "changes", Conn: func(c *Conn) int64 { return c.changes }},
+		{Name: "changes", VM: countFunc(func(c *Conn) int64 { return c.changes })},
 		{Name: "char", Call: charFunc},
 		{Name: "concat", Call: concatFunc},
 		{Name: "concat_ws", Call: concatWSFunc},
+		{Name: "current_date", VM: dateFunc("current_date", formatDate)},
+		{Name: "current_time", VM: dateFunc("current_time", formatTime)},
+		{Name: "current_timestamp", VM: dateFunc("current_timestamp", formatDatetime)},
+		{Name: "date", VM: dateFunc("date", formatDate)},
+		{Name: "datetime", VM: dateFunc("datetime", formatDatetime)},
 		{Name: "format", Call: printfFunc},
 		{Name: "glob", Call: func(args []record.Value, _ Collation) (record.Value, error) { return likeFunc(globInfo, args) }},
 		{Name: "hex", Call: hexFunc},
 		{Name: "instr", Call: instrFunc},
-		{Name: "last_insert_rowid", Conn: func(c *Conn) int64 { return c.lastRowid }},
+		{Name: "julianday", VM: dateFunc("julianday", julianday)},
+		{Name: "last_insert_rowid", VM: countFunc(func(c *Conn) int64 { return c.lastRowid })},
 		{Name: "length", Call: lengthFunc},
 		{Name: "like", Call: func(args []record.Value, _ Collation) (record.Value, error) { return likeFunc(likeInfo, args) }},
 		{Name: "lower", Call: caseFunc('A', 'Z')},
@@ -60,15 +67,19 @@ var funcs = func() map[string]*Func {
 		{Name: "sign", Call: signFunc},
 		{Name: "sqlite_source_id", Call: constFunc("2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76")},
 		{Name: "sqlite_version", Call: constFunc("3.54.1")},
+		{Name: "strftime", VM: strftimeFunc},
 		{Name: "substr", Call: substrFunc},
 		{Name: "substring", Call: substrFunc},
-		{Name: "total_changes", Conn: func(c *Conn) int64 { return c.totalChanges }},
+		{Name: "time", VM: dateFunc("time", formatTime)},
+		{Name: "timediff", VM: timediffFunc},
+		{Name: "total_changes", VM: countFunc(func(c *Conn) int64 { return c.totalChanges })},
 		{Name: "trim", Call: trimFunc(true, true)},
 		{Name: "typeof", Call: typeofFunc},
 		{Name: "unhex", Call: unhexFunc},
 		{Name: "unicode", Call: unicodeFunc},
 		{Name: "unistr", Call: unistrFunc},
 		{Name: "unistr_quote", Call: quoteFunc(true)},
+		{Name: "unixepoch", VM: dateFunc("unixepoch", unixepoch)},
 		{Name: "upper", Call: caseFunc('a', 'z')},
 		{Name: "zeroblob", Call: zeroblobFunc},
 	} {
@@ -76,6 +87,11 @@ var funcs = func() map[string]*Func {
 	}
 	return m
 }()
+
+// countFunc is a function that returns a number of the connection.
+func countFunc(f func(*Conn) int64) func(*VM, []record.Value) (record.Value, error) {
+	return func(vm *VM, _ []record.Value) (record.Value, error) { return intVal(f(vm.db)), nil }
+}
 
 // funcText is sqlite3_value_text with sqlite3_value_bytes: nil for NULL.
 func funcText(v record.Value) []byte {
