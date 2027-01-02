@@ -691,7 +691,6 @@ func TestUnsupported(t *testing.T) {
 		"SELECT median(a) FROM p",
 		"SELECT ?",
 		"SELECT 'a' REGEXP 'a'",
-		"SELECT 'a' -> 'a'",
 		"SELECT * FROM pragma_table_info('p')",
 		"SELECT * FROM sqlite_temp_master",
 		"SELECT * FROM temp.sqlite_schema",

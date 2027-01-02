@@ -108,7 +108,7 @@ func TestExpressionIndexStored(t *testing.T) {
 	}
 	// A function that the program which made the file has added, and terms that
 	// are not read.
-	for x, want := range map[string]string{"nofunc(a)": "", "iif(0, nofunc(a), 1) + abs(nofunc(a))": "", "a + nofunc(a)": "", "nofunc(b) = 'x' COLLATE nosuch": "", "json_patch(nofunc(a), 1)": "", "json_patch(a, 1)": "function json_patch", "b REGEXP 'x'": "on expressions", "b -> 'x'": "function ->"} {
+	for x, want := range map[string]string{"nofunc(a)": "", "iif(0, nofunc(a), 1) + abs(nofunc(a))": "", "a + nofunc(a)": "", "nofunc(b) = 'x' COLLATE nosuch": "", "json_patch(nofunc(a), 1)": "", "json_patch(a, 1)": "function json_patch", "b REGEXP 'x'": "on expressions"} {
 		db := sqlitecli.NewDB(t, stored(x))
 		before := readFile(t, db)
 		for _, s := range []string{partialFill, "INSERT INTO t(a) VALUES (1)"} {

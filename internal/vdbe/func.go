@@ -33,6 +33,8 @@ func FindFunc(name string, n int) *Func {
 var funcs = func() map[string]*Func {
 	m := map[string]*Func{}
 	for _, f := range []*Func{
+		{Name: "->", Call: jsonArrowFunc(false)},
+		{Name: "->>", Call: jsonArrowFunc(true)},
 		{Name: "abs", Call: absFunc},
 		{Name: "changes", VM: countFunc(func(c *Conn) int64 { return c.changes })},
 		{Name: "char", Call: charFunc},
@@ -49,13 +51,17 @@ var funcs = func() map[string]*Func {
 		{Name: "instr", Call: instrFunc},
 		{Name: "json", Call: jsonFunc},
 		{Name: "json_array", Call: jsonArrayFunc(false)},
+		{Name: "json_array_length", Call: jsonArrayLengthFunc},
 		{Name: "json_error_position", Call: jsonErrorFunc},
+		{Name: "json_extract", Call: jsonExtractFunc(false)},
 		{Name: "json_object", Call: jsonObjectFunc(false)},
 		{Name: "json_pretty", Call: jsonPrettyFunc},
 		{Name: "json_quote", Call: jsonQuoteFunc},
+		{Name: "json_type", Call: jsonTypeFunc},
 		{Name: "json_valid", Call: jsonValidFunc},
 		{Name: "jsonb", Call: jsonbFunc},
 		{Name: "jsonb_array", Call: jsonArrayFunc(true)},
+		{Name: "jsonb_extract", Call: jsonExtractFunc(true)},
 		{Name: "jsonb_object", Call: jsonObjectFunc(true)},
 		{Name: "julianday", VM: dateFunc("julianday", julianday)},
 		{Name: "last_insert_rowid", VM: countFunc(func(c *Conn) int64 { return c.lastRowid })},
