@@ -225,22 +225,26 @@ func (b *bt) clearCell(pg *memPage, pCell int) (cellInfo, error) {
 }
 
 // ClearTable deletes every row of the table or index rooted at root, leaving
-// the root an empty leaf (sqlite3BtreeClearTable, 83051).
-func ClearTable(p *pager.Pager, root uint32, peers Peers) error {
+// the root an empty leaf (sqlite3BtreeClearTable, 83051). It returns the number
+// of rows of a table.
+func ClearTable(p *pager.Pager, root uint32, peers Peers) (int64, error) {
 	// saveAllCursors(pBt, iTable, 0) (sqlite3BtreeClearTable).
 	if err := SaveAll(peers, root, nil); err != nil {
-		return err
+		return 0, err
 	}
 	b := newBt(p)
 	b.root, b.peers = root, peers
-	return b.clearDatabasePage(root, 0)
+	var n int64
+	err := b.clearDatabasePage(root, 0, &n)
+	return n, err
 }
 
 // clearDatabasePage (82979): the children of each cell, then the cell's
 // overflow pages, then the right-most child; then the page itself is freed
 // (bit 0 of freePageFlag) or, for the root, made an empty leaf. A page in
-// use elsewhere, such as an ancestor, is corrupt.
-func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
+// use elsewhere, such as an ancestor, is corrupt. It adds the cells of the
+// leaves to *nCell.
+func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int, nCell *int64) error {
 	if pgno > b.p.PageCount() {
 		return corruptf("page %d past the end of the file", pgno)
 	}
@@ -259,7 +263,7 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 	for i := 0; i < pg.nCell; i++ {
 		pCell := pg.findCell(i)
 		if !pg.leaf {
-			if err := b.clearDatabasePage(get4(pg.data[pCell:]), (freePageFlag+2)|1); err != nil {
+			if err := b.clearDatabasePage(get4(pg.data[pCell:]), (freePageFlag+2)|1, nCell); err != nil {
 				return err
 			}
 			if pg.intKey {
@@ -271,9 +275,12 @@ func (b *bt) clearDatabasePage(pgno uint32, freePageFlag int) error {
 		}
 	}
 	if !pg.leaf {
-		if err := b.clearDatabasePage(get4(pg.data[hdr+8:]), (freePageFlag+2)|1); err != nil {
+		if err := b.clearDatabasePage(get4(pg.data[hdr+8:]), (freePageFlag+2)|1, nCell); err != nil {
 			return err
 		}
+	}
+	if pg.leaf {
+		*nCell += int64(pg.nCell)
 	}
 	if freePageFlag&1 != 0 {
 		return b.freePage(pg, pgno)

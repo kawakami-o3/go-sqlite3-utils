@@ -83,10 +83,13 @@ const (
 func show(tables ...string) []string {
 	var s []string
 	for _, t := range tables {
-		s = append(s, "prepare q SELECT count(*), max(rowid), min(rowid) FROM "+t, "step q", "finalize q")
+		s = append(s, "prepare q SELECT count(*), max(rowid), min(rowid), changes(), total_changes(), last_insert_rowid() FROM "+t, "step q", "finalize q")
 	}
 	return s
 }
+
+// counters steps a query of what the connection counts through.
+var counters = []string{"prepare q SELECT changes(), total_changes(), last_insert_rowid()", "step q", "finalize q"}
 
 func ex(sql ...string) []string {
 	for i, s := range sql {
@@ -148,6 +151,13 @@ func TestTransactions(t *testing.T) {
 		{"an EXPLAIN of a write, a failure in a transaction", txSmall, []string{"prepare e EXPLAIN INSERT INTO u VALUES(2)", "step e", "exec INSERT INTO u VALUES(3)", "exec INSERT INTO n VALUES(3, 1), (4, NULL)", "exec SELECT 1", "reset e"}},
 		{"EXPLAIN of a transaction", txSmall, []string{"prepare e EXPLAIN BEGIN IMMEDIATE", "step e", "exec INSERT INTO u VALUES(3)", "finalize e", "exec COMMIT", "prepare e EXPLAIN COMMIT", "step e", "exec BEGIN", "exec INSERT INTO u VALUES(1)", "exec COMMIT", "reset e"}},
 		{"statements run again", txSmall, []string{"prepare b BEGIN", "prepare c COMMIT", "prepare w INSERT INTO u VALUES(7)", "step b", "step w", "step c", "step b", "step b", "reset b", "step w", "step c", "step c", "reset c", "step w"}},
+		{"changes counted", txSmall, lines(counters, ex("CREATE TABLE v(x UNIQUE, y)", "CREATE INDEX vy ON v(y)"), counters, ex("INSERT INTO v SELECT a, b FROM t"), counters, ex("INSERT INTO v VALUES(9, 9), (1, 2)"), counters,
+			ex("UPDATE v SET y = 1 WHERE x > 1"), counters, ex("DELETE FROM v WHERE x = 5"), counters, ex("DELETE FROM v WHERE x = 5"), counters, ex("DELETE FROM v"), counters, ex("BEGIN", "INSERT INTO v VALUES(1, 2), (2, 3)", "SAVEPOINT a", "INSERT INTO v VALUES(1, 2)"), counters,
+			ex("INSERT INTO v VALUES(4, 2)", "ROLLBACK TO a"), counters, ex("ROLLBACK"), counters, ex("SELECT 1", "CREATE TABLE z(x)"), counters, ex("INSERT INTO u SELECT total_changes() FROM t", "INSERT INTO u SELECT last_insert_rowid() + changes() FROM t"), counters, ex("EXPLAIN SELECT 1"), counters, ex("EXPLAIN DELETE FROM t"), counters)},
+		{"changes of many pages", txBig, lines(ex("CREATE INDEX i ON t(b)", "DELETE FROM t"), counters, ex("DELETE FROM n WHERE a > 50"), counters, ex("UPDATE s SET b = a"), counters)},
+		{"changes read by a statement compiled again", txSmall, lines([]string{"prepare w INSERT INTO t(b) SELECT changes() FROM u"}, ex("INSERT INTO s VALUES(1, 2), (3, 4), (5, 6)", "CREATE TABLE v(x)"), []string{"step w", "prepare q SELECT b FROM t ORDER BY a DESC LIMIT 1", "step q", "finalize q"}, counters)},
+		{"changes of a statement compiled again", txSmall, lines([]string{"prepare w INSERT INTO u VALUES(1)"}, ex("INSERT INTO u VALUES(1), (2)", "CREATE TABLE v(x)"), counters, []string{"step w"}, counters, []string{"prepare w2 DELETE FROM v"}, ex("UPDATE u SET x = 3", "INSERT INTO v VALUES(1), (2)", "CREATE TABLE z(x)"), counters, []string{"step w2"}, counters,
+			[]string{"prepare e EXPLAIN INSERT INTO u VALUES(1)", "step e"}, counters, []string{"reset e"}, counters)},
 		{"left open", txSmall, ex("BEGIN", "INSERT INTO u VALUES(1)")},
 	}
 	for _, c := range cases {
@@ -173,6 +183,9 @@ func txScript(rnd *rand.Rand) []string {
 	tables := 0
 	prepared := map[string]bool{}
 	for range 15 + rnd.Intn(45) {
+		if rnd.Intn(3) == 0 {
+			s = append(s, counters...)
+		}
 		k, k2 := rnd.Intn(450), rnd.Intn(450)
 		switch rnd.Intn(24) {
 		case 0, 1:

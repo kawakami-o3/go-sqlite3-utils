@@ -13,9 +13,11 @@
 package fp
 
 import (
+	"bytes"
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
 )
 
 // Range of decimal exponents handled by the conversions.
@@ -385,8 +387,9 @@ type decoded struct {
 	iDP     int
 }
 
-// decode is sqlite3FpDecode for iRound > 0: round to min(iRound, mxRound)
-// significant digits.
+// decode is sqlite3FpDecode: for iRound > 0 it rounds to min(iRound, mxRound)
+// significant digits, else to -iRound digits after the decimal point, or
+// mxRound significant ones.
 func decode(r float64, iRound, mxRound int) decoded {
 	var p decoded
 	if r < 0 {
@@ -425,6 +428,16 @@ func decode(r float64, iRound, mxRound int) decoded {
 	z := buf[1:]
 	n := len(z)
 	p.iDP = n + exp
+	if iRound <= 0 {
+		iRound = p.iDP - iRound
+		if iRound == 0 && z[0] >= '5' {
+			// It rounds up to the digit before the first.
+			iRound = 1
+			z = append([]byte{'0'}, z...)
+			n++
+			p.iDP++
+		}
+	}
 	if iRound > 0 && (iRound < n || n > mxRound) {
 		if iRound > mxRound {
 			iRound = mxRound
@@ -503,82 +516,164 @@ func uitoa(v uint64) string {
 	return string(b[i:])
 }
 
+// Spec is a conversion of a floating-point value in a format of sqlite3's printf.
+type Spec struct {
+	Verb      byte // one of "eEfgG"
+	Precision int
+	Width     int
+	Prefix    byte // '+' or ' ', written before a value that is not negative, or 0
+	Left      bool // "-"
+	Alternate bool // "#"
+	Full      bool // "!": up to 20 digits, and no zeros at the end
+	Zero      bool // "0"
+	Thousands bool // ","
+}
+
 // Format renders r as sqlite3 does when converting a REAL to TEXT: printf
 // "%!.17g" (vdbeMemRenderNum). Integral values keep a ".0"; large and small
 // magnitudes use an exponent such as "1.0e+20".
 func Format(r float64) string {
-	const precision = 17
-	s := decode(r, precision, 20)
-	if s.special == 2 {
-		return "NaN"
+	return string(Append(nil, r, Spec{Verb: 'g', Precision: 17, Full: true}))
+}
+
+// Append appends r to out as sqlite3_str_vappendf does for %f, %e and %g.
+func Append(out []byte, r float64, f Spec) []byte {
+	generic, useExp := f.Verb == 'g' || f.Verb == 'G', f.Verb == 'e' || f.Verb == 'E'
+	prec := f.Precision
+	iRound := -prec
+	switch {
+	case generic:
+		prec = max(prec, 1)
+		iRound = prec
+	case useExp:
+		iRound = prec + 1
 	}
-	if s.special == 1 {
-		if s.neg {
-			return "-Inf"
+	mxRound := 16
+	if f.Full {
+		mxRound = 20
+	}
+	s := decode(r, iRound, mxRound)
+	start := len(out)
+	if s.special != 0 {
+		switch {
+		case s.special == 2 && f.Zero:
+			out = append(out, "null"...)
+		case s.special == 2:
+			out = append(out, "NaN"...)
+		case f.Zero:
+			s.z, s.iDP = []byte("9"), 1000
+		case s.neg:
+			out = append(out, "-Inf"...)
+		case f.Prefix != 0:
+			out = append(append(out, f.Prefix), "Inf"...)
+		default:
+			out = append(out, "Inf"...)
 		}
-		return "Inf"
+		if len(out) > start {
+			f.Zero = false
+			return pad(out, start, 0, f)
+		}
 	}
-	var out []byte
-	if s.neg {
-		out = append(out, '-')
+	sign := 0
+	switch {
+	case s.neg && f.Alternate && f.Prefix == 0 && f.Verb == 'f' && s.iDP <= iRound:
+		// "%#f" has no minus sign before a zero.
+	case s.neg:
+		out, sign = append(out, '-'), 1
+	case f.Prefix != 0:
+		out, sign = append(out, f.Prefix), 1
 	}
 	exp := s.iDP - 1
-	prec := precision - 1
-	useExp := exp < -4 || exp > prec
-	var e2 int
+	trim := f.Full
+	if generic {
+		prec--
+		trim = !f.Alternate
+		if useExp = exp < -4 || exp > prec; !useExp {
+			prec -= exp
+		}
+	}
+	e2 := exp
 	if useExp {
 		e2 = 0
-	} else {
-		prec -= exp
-		e2 = s.iDP - 1
 	}
+	point := prec > 0 || f.Alternate || f.Full
+	// The digits before the decimal point, and j of them are of s.z.
 	j := 0
 	if e2 < 0 {
 		out = append(out, '0')
-	} else {
-		j = min(e2+1, len(s.z))
-		out = append(out, s.z[:j]...)
-		e2 -= j
-		for ; e2 >= 0; e2-- {
-			out = append(out, '0')
-		}
-		e2 = -1
 	}
-	out = append(out, '.')
-	if e2 < -1 && prec > 0 {
-		nn := min(-1-e2, prec)
-		for k := 0; k < nn; k++ {
+	for ; e2 >= 0; e2-- {
+		if j < len(s.z) {
+			out = append(out, s.z[j])
+			j++
+		} else {
 			out = append(out, '0')
 		}
+		if f.Thousands && e2%3 == 0 && e2 > 1 {
+			out = append(out, ',')
+		}
+	}
+	if point {
+		out = append(out, '.')
+	}
+	if nn := min(-1-e2, prec); nn > 0 {
+		out = appendN(out, '0', nn)
 		prec -= nn
 	}
-	if prec > 0 {
-		nn := min(len(s.z)-j, prec)
-		if nn > 0 {
-			out = append(out, s.z[j:j+nn]...)
+	if nn := min(len(s.z)-j, prec); nn > 0 {
+		out = append(out, s.z[j:j+nn]...)
+		prec -= nn
+	}
+	if prec > 0 && !trim {
+		out = appendN(out, '0', prec)
+	}
+	if trim && point {
+		for out[len(out)-1] == '0' {
+			out = out[:len(out)-1]
 		}
-	}
-	// Remove trailing zeros, keeping one digit after the point ("!" flag).
-	for out[len(out)-1] == '0' {
-		out = out[:len(out)-1]
-	}
-	if out[len(out)-1] == '.' {
-		out = append(out, '0')
+		if out[len(out)-1] == '.' {
+			if f.Full {
+				out = append(out, '0')
+			} else {
+				out = out[:len(out)-1]
+			}
+		}
 	}
 	if useExp {
-		x := s.iDP - 1
-		out = append(out, 'e')
-		if x < 0 {
-			out = append(out, '-')
-			x = -x
+		e := byte('e')
+		if f.Verb == 'E' || f.Verb == 'G' {
+			e = 'E'
+		}
+		if exp < 0 {
+			out = append(out, e, '-')
+			exp = -exp
 		} else {
-			out = append(out, '+')
+			out = append(out, e, '+')
 		}
-		if x >= 100 {
-			out = append(out, byte('0'+x/100))
-			x %= 100
+		if exp >= 100 {
+			out = append(out, byte('0'+exp/100))
+			exp %= 100
 		}
-		out = append(out, byte('0'+x/10), byte('0'+x%10))
+		out = append(out, byte('0'+exp/10), byte('0'+exp%10))
 	}
-	return string(out)
+	return pad(out, start, sign, f)
+}
+
+// pad makes what is in out from start on f.Width long. Zeros go after the
+// sign, if it has one.
+func pad(out []byte, start, sign int, f Spec) []byte {
+	n := f.Width - (len(out) - start)
+	switch {
+	case n <= 0:
+		return out
+	case f.Left:
+		return appendN(out, ' ', n)
+	case f.Zero:
+		return slices.Insert(out, start+sign, bytes.Repeat([]byte{'0'}, n)...)
+	}
+	return slices.Insert(out, start, bytes.Repeat([]byte{' '}, n)...)
+}
+
+func appendN(out []byte, c byte, n int) []byte {
+	return append(out, bytes.Repeat([]byte{c}, n)...)
 }

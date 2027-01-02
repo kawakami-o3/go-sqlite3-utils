@@ -86,7 +86,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 		// The truncate optimization.
 		c.emit(vdbe.Op{Opcode: vdbe.OpClear, P1: int(t.Root), P3: -1, P4: t.Name})
 		for _, ix := range t.Indexes {
-			c.emit(vdbe.Op{Opcode: vdbe.OpClear, P1: int(ix.Root), P3: -1})
+			c.emit(vdbe.Op{Opcode: vdbe.OpClear, P1: int(ix.Root)})
 		}
 	} else {
 		iRowSet := c.newReg()
@@ -158,5 +158,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 	if err := c.finishCoding(initAddr); err != nil {
 		return nil, err
 	}
-	return c.program(c.nTab), nil
+	prog := c.program(c.nTab)
+	prog.CountChanges = true
+	return prog, nil
 }

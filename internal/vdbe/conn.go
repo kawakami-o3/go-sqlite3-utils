@@ -35,6 +35,10 @@ type Conn struct {
 	// schema. corrupt is SQLITE_CorruptRdOnly: it found the file corrupt,
 	// and can write no more.
 	schemaChanged, corrupt bool
+	// changes, totalChanges and lastRowid are what changes(),
+	// total_changes() and last_insert_rowid() return (sqlite3.nChange,
+	// nTotalChange and lastRowid).
+	changes, totalChanges, lastRowid int64
 }
 
 // Running is what sqlite3 knows of the statements running on a connection
@@ -71,6 +75,10 @@ type halting struct {
 	// or 0.
 	iStatement int
 	others     Running
+	// countChanges is Vdbe.changeCntOn: at its end the statement sets
+	// Conn.changes to nChange, the rows it changed.
+	countChanges bool
+	nChange      int64
 }
 
 // halt is sqlite3VdbeHalt, after the cursors are closed: it ends the
@@ -115,6 +123,7 @@ func (c *Conn) halt(h *halting, err error) (_ error, busy bool) {
 				c.schemaChanged = false
 			}
 		case errors.Is(err, ErrSchema) && h.others.Any:
+			h.nChange = 0
 			// The transaction stays for the statement compiled again. If
 			// that fails, it ends when a statement next halts.
 		default:
@@ -135,12 +144,21 @@ func (c *Conn) halt(h *halting, err error) (_ error, busy bool) {
 			c.endTx()
 		}
 	}
+	// A statement that is compiled again counts when it has run.
+	if h.countChanges && !errors.Is(err, ErrSchema) {
+		if op == rollback {
+			h.nChange = 0
+		}
+		c.changes = h.nChange
+		c.totalChanges += h.nChange
+		h.nChange = 0
+	}
 	return err, false
 }
 
 // HaltExplain ends an EXPLAIN that was running. It never fails by itself.
 func (c *Conn) HaltExplain(prog *Program, others Running) {
-	_, _ = c.halt(&halting{reader: prog.Reader, readOnly: prog.ReadOnly, others: others}, nil)
+	_, _ = c.halt(&halting{reader: prog.Reader, readOnly: prog.ReadOnly, countChanges: prog.CountChanges, others: others}, nil)
 }
 
 // endTx goes back to autocommit (sqlite3CloseSavepoints with autoCommit=1).
@@ -173,6 +191,7 @@ func (c *Conn) endBtree(h *halting) {
 // rollbackAll is sqlite3RollbackAll, with SQLITE_ABORT_ROLLBACK (trip) or
 // SQLITE_OK. With exact the file is left as it was.
 func (c *Conn) rollbackAll(h *halting, trip, exact bool) {
+	h.nChange = 0
 	c.saveCursors(trip && c.schemaChanged)
 	if exact {
 		_ = c.Pager.Abandon()

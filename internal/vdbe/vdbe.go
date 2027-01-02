@@ -336,6 +336,9 @@ type Program struct {
 	UsesStmtJournal bool
 	Reader          bool
 	ReadOnly        bool
+	// CountChanges is Vdbe.changeCntOn: changes() is of this statement once
+	// it has run.
+	CountChanges bool
 }
 
 // MayAbort reports whether ops can stop with an error partway, by the rule
@@ -469,7 +472,7 @@ func (vm *VM) others() Running {
 func New(prog *Program, db *Conn) *VM {
 	return &VM{
 		db:        db,
-		h:         halting{reader: prog.Reader, readOnly: prog.ReadOnly, stmtJournal: prog.UsesStmtJournal},
+		h:         halting{reader: prog.Reader, readOnly: prog.ReadOnly, stmtJournal: prog.UsesStmtJournal, countChanges: prog.CountChanges},
 		schemaGen: db.SchemaGen,
 		prog:      prog,
 		pager:     db.Pager,
@@ -974,6 +977,10 @@ func (vm *VM) step() (bool, error) {
 			vm.regs[op.P1] = Cast(vm.regs[op.P1], Affinity(op.P2))
 		case OpFunction, OpPureFunc:
 			f := op.P4.(*Func)
+			if f.Conn != nil {
+				vm.regs[op.P3] = intVal(f.Conn(vm.db))
+				break
+			}
 			v, err := f.Call(vm.regs[op.P2:op.P2+int(op.P5)], vm.funcColl())
 			if err != nil {
 				return false, err
