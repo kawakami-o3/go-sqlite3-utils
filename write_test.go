@@ -348,7 +348,7 @@ func TestWriteUnsupported(t *testing.T) {
 	requirePinned(t)
 	setup := tSchema + ";" + uSchema + ";" +
 		"CREATE TABLE ck(a CHECK(a > 0)); CREATE TABLE ai(a INTEGER PRIMARY KEY AUTOINCREMENT);" +
-		"CREATE TABLE st(a INT) STRICT; CREATE TABLE fn(a, b DEFAULT (json_valid(1))); CREATE TABLE tr(a);" +
+		"CREATE TABLE st(a INT) STRICT; CREATE TABLE fn(a, b DEFAULT (json_patch(1, 1))); CREATE TABLE tr(a);" +
 		"CREATE TRIGGER trg AFTER INSERT ON tr BEGIN SELECT 1; END; CREATE VIEW vw AS SELECT 1;" +
 		"CREATE TABLE big(a); INSERT INTO big VALUES(zeroblob(3000));"
 	db := sqlitecli.NewDB(t, setup)
