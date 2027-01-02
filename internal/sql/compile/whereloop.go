@@ -158,10 +158,11 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 	wi.cont = wi.brk
 
 	// The False-WHERE-Term-Bypass: terms that read no table are tested once,
-	// but for those of an ON clause where a RIGHT JOIN has rows without it.
+	// but for those that may change from row to row (exprIsDeterministic) and
+	// those of an ON clause where a RIGHT JOIN has rows without it.
 	for i := range w.terms {
 		t := &w.terms[i]
-		if !t.virtual && !t.coded && t.prereqAll == 0 && (len(w.tabs) == 0 || !t.e.HasSubquery() &&
+		if !t.virtual && !t.coded && t.prereqAll == 0 && (len(w.tabs) == 0 || !t.e.HasSubquery() && !callsVarying(t.e) &&
 			!(t.e.Has(parse.FlagInnerON) && w.tabs[0].leftOfRight())) {
 			c.ifFalse(t.e, wi.brk, vdbe.JumpIfNull)
 			t.coded = true

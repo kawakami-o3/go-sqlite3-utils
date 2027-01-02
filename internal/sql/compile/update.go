@@ -316,5 +316,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if err := c.finishCoding(initAddr); err != nil {
 		return nil, err
 	}
-	return c.program(c.nTab), nil
+	prog := c.program(c.nTab)
+	prog.CountChanges = true
+	return prog, nil
 }

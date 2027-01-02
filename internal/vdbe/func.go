@@ -1,9 +1,12 @@
 package vdbe
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"math"
 
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 )
 
@@ -13,6 +16,8 @@ type Func struct {
 	// Call computes the function. coll is the collation of the OP_CollSeq
 	// before the call, nil if there is none.
 	Call func(args []record.Value, coll Collation) (record.Value, error)
+	// Conn, if set, computes it in place of Call, from the connection.
+	Conn func(*Conn) int64
 }
 
 // FindFunc returns the scalar function called name, in lower case, for n
@@ -27,35 +32,45 @@ func FindFunc(name string, n int) *Func {
 var funcs = func() map[string]*Func {
 	m := map[string]*Func{}
 	for _, f := range []*Func{
-		{"abs", absFunc},
-		{"char", charFunc},
-		{"concat", concatFunc},
-		{"concat_ws", concatWSFunc},
-		{"glob", func(args []record.Value, _ Collation) (record.Value, error) { return likeFunc(globInfo, args) }},
-		{"hex", hexFunc},
-		{"instr", instrFunc},
-		{"length", lengthFunc},
-		{"like", func(args []record.Value, _ Collation) (record.Value, error) { return likeFunc(likeInfo, args) }},
-		{"lower", caseFunc('A', 'Z')},
-		{"ltrim", trimFunc(true, false)},
-		{"max", minMaxFunc(1)},
-		{"min", minMaxFunc(-1)},
-		{"nullif", nullifFunc},
-		{"octet_length", octetLengthFunc},
-		{"quote", quoteFunc(false)},
-		{"replace", replaceFunc},
-		{"rtrim", trimFunc(false, true)},
-		{"sign", signFunc},
-		{"substr", substrFunc},
-		{"substring", substrFunc},
-		{"trim", trimFunc(true, true)},
-		{"typeof", typeofFunc},
-		{"unhex", unhexFunc},
-		{"unicode", unicodeFunc},
-		{"unistr", unistrFunc},
-		{"unistr_quote", quoteFunc(true)},
-		{"upper", caseFunc('a', 'z')},
-		{"zeroblob", zeroblobFunc},
+		{Name: "abs", Call: absFunc},
+		{Name: "changes", Conn: func(c *Conn) int64 { return c.changes }},
+		{Name: "char", Call: charFunc},
+		{Name: "concat", Call: concatFunc},
+		{Name: "concat_ws", Call: concatWSFunc},
+		{Name: "format", Call: printfFunc},
+		{Name: "glob", Call: func(args []record.Value, _ Collation) (record.Value, error) { return likeFunc(globInfo, args) }},
+		{Name: "hex", Call: hexFunc},
+		{Name: "instr", Call: instrFunc},
+		{Name: "last_insert_rowid", Conn: func(c *Conn) int64 { return c.lastRowid }},
+		{Name: "length", Call: lengthFunc},
+		{Name: "like", Call: func(args []record.Value, _ Collation) (record.Value, error) { return likeFunc(likeInfo, args) }},
+		{Name: "lower", Call: caseFunc('A', 'Z')},
+		{Name: "ltrim", Call: trimFunc(true, false)},
+		{Name: "max", Call: minMaxFunc(1)},
+		{Name: "min", Call: minMaxFunc(-1)},
+		{Name: "nullif", Call: nullifFunc},
+		{Name: "octet_length", Call: octetLengthFunc},
+		{Name: "printf", Call: printfFunc},
+		{Name: "quote", Call: quoteFunc(false)},
+		{Name: "random", Call: randomFunc},
+		{Name: "randomblob", Call: randomblobFunc},
+		{Name: "replace", Call: replaceFunc},
+		{Name: "round", Call: roundFunc},
+		{Name: "rtrim", Call: trimFunc(false, true)},
+		{Name: "sign", Call: signFunc},
+		{Name: "sqlite_source_id", Call: constFunc("2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76")},
+		{Name: "sqlite_version", Call: constFunc("3.54.1")},
+		{Name: "substr", Call: substrFunc},
+		{Name: "substring", Call: substrFunc},
+		{Name: "total_changes", Conn: func(c *Conn) int64 { return c.totalChanges }},
+		{Name: "trim", Call: trimFunc(true, true)},
+		{Name: "typeof", Call: typeofFunc},
+		{Name: "unhex", Call: unhexFunc},
+		{Name: "unicode", Call: unicodeFunc},
+		{Name: "unistr", Call: unistrFunc},
+		{Name: "unistr_quote", Call: quoteFunc(true)},
+		{Name: "upper", Call: caseFunc('a', 'z')},
+		{Name: "zeroblob", Call: zeroblobFunc},
 	} {
 		m[f.Name] = f
 	}
@@ -182,4 +197,55 @@ func minMaxFunc(sign int) func([]record.Value, Collation) (record.Value, error) 
 		}
 		return copyValue(best), nil
 	}
+}
+
+// roundFunc is round(x[, digits]), digits from 0 to 30.
+func roundFunc(args []record.Value, _ Collation) (record.Value, error) {
+	n := int64(0)
+	if len(args) == 2 {
+		if args[1].IsNull() {
+			return null, nil
+		}
+		n = min(max(IntValue(args[1]), 0), 30)
+	}
+	if args[0].IsNull() {
+		return null, nil
+	}
+	r := RealValue(args[0])
+	switch {
+	case r < -1<<52 || r > 1<<52:
+		// There is nothing after the decimal point.
+	case n == 0 && r < 0:
+		r = float64(int64(r - 0.5))
+	case n == 0:
+		r = float64(int64(r + 0.5))
+	default:
+		r, _, _ = fp.AtoF(fp.Append(nil, r, fp.Spec{Verb: 'f', Precision: int(n), Full: true}))
+	}
+	return realVal(r), nil
+}
+
+// randomFunc is random(): never the smallest integer, which has no abs().
+func randomFunc([]record.Value, Collation) (record.Value, error) {
+	var b [8]byte
+	_, _ = rand.Read(b[:]) // never fails
+	r := int64(binary.NativeEndian.Uint64(b[:]))
+	if r < 0 {
+		r = -(r & math.MaxInt64)
+	}
+	return intVal(r), nil
+}
+
+func randomblobFunc(args []record.Value, _ Collation) (record.Value, error) {
+	n := max(IntValue(args[0]), 1)
+	if n > lengthLimit {
+		return null, errTooBig
+	}
+	b := make([]byte, n)
+	_, _ = rand.Read(b) // never fails
+	return record.BlobValue(b), nil
+}
+
+func constFunc(s string) func([]record.Value, Collation) (record.Value, error) {
+	return func([]record.Value, Collation) (record.Value, error) { return textVal([]byte(s)), nil }
 }

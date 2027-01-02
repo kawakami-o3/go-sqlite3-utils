@@ -297,7 +297,9 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	if c.unsupported != nil {
 		return nil, c.unsupported
 	}
-	return c.program(c.nTab), nil
+	prog := c.program(c.nTab)
+	prog.CountChanges = true
+	return prog, nil
 }
 
 // codeDefault is sqlite3ExprCodeFactorable of a column's DEFAULT (NULL

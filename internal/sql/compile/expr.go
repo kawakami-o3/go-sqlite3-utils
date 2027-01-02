@@ -150,6 +150,14 @@ func exprConst(e *parse.Expr, notJoin bool) bool {
 	return e.Query == nil
 }
 
+// callsVarying reports whether e calls a scalar function that may return another
+// value at each call, such as random().
+func callsVarying(e *parse.Expr) bool {
+	return !eachNode(e, false, func(e *parse.Expr) bool {
+		return e.Op != parse.OpFunction || e.Has(parse.FlagAgg) || function.Constant(e.Text, len(e.List))
+	})
+}
+
 // eachNode calls f with e and each expression in it, those of its subqueries
 // too if nested is set, until f returns false. It reports whether f never did.
 func eachNode(e *parse.Expr, nested bool, f func(e *parse.Expr) bool) bool {

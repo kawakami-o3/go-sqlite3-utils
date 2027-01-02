@@ -181,6 +181,12 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			break
 		}
 		c.invalidate()
+		if op.P5&FlagNChange != 0 {
+			vm.h.nChange++
+		}
+		if op.P5&FlagLastRowid != 0 {
+			vm.db.lastRowid = vm.regs[op.P3].Int
+		}
 		fl := btree.InsertFlags{Append: op.P5&FlagAppend != 0, SavePosition: op.P5&FlagSavePosition != 0}
 		if op.P5&FlagUseSeek != 0 {
 			fl.SeekResult = c.seekResult
@@ -277,10 +283,18 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			c.eph.deleteFirst()
 			break
 		}
+		if op.P2&FlagNChange != 0 {
+			vm.h.nChange++
+		}
 		return true, c.bt.Delete(op.P5&FlagSavePosition != 0)
 	case OpClear:
-		// OP_Clear (103423). P3 > 0 would count the rows deleted.
-		return true, btree.ClearTable(vm.pager, uint32(op.P1), vm.db.Peers)
+		// OP_Clear (103423). P3 > 0 would count the rows deleted in a
+		// register too.
+		n, err := btree.ClearTable(vm.pager, uint32(op.P1), vm.db.Peers)
+		if op.P3 != 0 {
+			vm.h.nChange += n
+		}
+		return true, err
 	case OpOpenEphemeral, OpOpenAutoindex:
 		// OP_OpenEphemeral: an index when P4 is a KeyInfo, else a rowid
 		// table.

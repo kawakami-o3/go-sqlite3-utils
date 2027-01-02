@@ -89,7 +89,7 @@ func TestPartialIndexErrors(t *testing.T) {
 			}
 		}
 	}
-	expectRefused(t, db, "CREATE INDEX i ON t(a) WHERE round(a)", "function round")
+	expectRefused(t, db, "CREATE INDEX i ON t(a) WHERE json_valid(a)", "function json_valid")
 	// With statistics the plan is not known.
 	db = sqlitecli.NewDB(t, partialTables+partialTable+partialFill+"; CREATE INDEX ta ON t(a) WHERE b; ANALYZE;")
 	for _, s := range []string{"SELECT c FROM t WHERE b", "UPDATE t SET a = 1 WHERE b", "DELETE FROM t WHERE b"} {
@@ -118,7 +118,7 @@ func TestPartialIndexStored(t *testing.T) {
 		compareWrites(t, setup, []string{s, "INSERT INTO t(a, b) VALUES (7, 'zz')"}, func(s, err, want string) { t.Errorf("WHERE %s: %s: %s, want %s", c.where, s, err, want) })
 	}
 	// A function that the program which made the file has added.
-	for _, w := range []string{"nofunc(a)", "a > 2 AND nofunc(a)", "lower(nofunc(a)) = 'x' COLLATE nosuch", "nofunc(a) = 1 AND 'x' COLLATE nosuch = b", "round(nofunc(a))", "nofunc(a) = f2(b)"} {
+	for _, w := range []string{"nofunc(a)", "a > 2 AND nofunc(a)", "lower(nofunc(a)) = 'x' COLLATE nosuch", "nofunc(a) = 1 AND 'x' COLLATE nosuch = b", "json_valid(nofunc(a))", "nofunc(a) = f2(b)"} {
 		db := sqlitecli.NewDB(t, stored(w))
 		before := readFile(t, db)
 		for _, s := range []string{partialFill, "INSERT INTO t(a) VALUES (1)", "INSERT INTO t(a) VALUES (1 = 'x' COLLATE nope)", "INSERT INTO t(a) VALUES (zz)", "INSERT INTO t(a) VALUES (1, 2)"} {
@@ -131,9 +131,9 @@ func TestPartialIndexStored(t *testing.T) {
 			t.Errorf("WHERE %s: the file changed", w)
 		}
 	}
-	db := sqlitecli.NewDB(t, partialTables+partialTable+"CREATE INDEX ta ON t(a) WHERE round(c) > 2;")
-	expectRefused(t, db, partialFill, "function round")
-	expectRefused(t, db, "INSERT INTO t(a) VALUES (1)", "function round")
+	db := sqlitecli.NewDB(t, partialTables+partialTable+"CREATE INDEX ta ON t(a) WHERE json_valid(c) > 2;")
+	expectRefused(t, db, partialFill, "function json_valid")
+	expectRefused(t, db, "INSERT INTO t(a) VALUES (1)", "function json_valid")
 	// A condition that is not read is not taken for none.
 	for w, want := range map[string]string{"b REGEXP 'x'": "a WHERE that is not supported", "b -> 'x'": "function ->"} {
 		db := sqlitecli.NewDB(t, stored(w))
