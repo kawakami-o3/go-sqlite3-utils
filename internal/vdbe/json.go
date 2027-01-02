@@ -3,7 +3,6 @@ package vdbe
 import (
 	"bytes"
 	"errors"
-	"fmt"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/record"
 )
@@ -553,25 +552,18 @@ func (s cstr) unicodeSpace(i int) int {
 	return 0
 }
 
-// jsonText returns the text of an argument, a JSON text. Of a BLOB, which
-// may be JSONB, it is refused.
-func jsonText(name string, v record.Value) (cstr, error) {
-	if v.Type == record.Blob {
-		return nil, fmt.Errorf("unsupported: %s of a BLOB", name)
-	}
+// parseJSONArg is parseJSON of an argument that is not JSONB. A BLOB is read
+// as a text.
+func parseJSONArg(v record.Value) (*jsonParse, bool) {
 	z, _ := cText(v)
-	return z, nil
+	return parseJSON(z)
 }
 
 func jsonbFunc(args []record.Value, _ Collation) (record.Value, error) {
-	if args[0].Type == record.Null {
-		return null, nil
+	if args[0].Type == record.Null || isJSONB(args[0]) {
+		return args[0], nil
 	}
-	z, err := jsonText("jsonb", args[0])
-	if err != nil {
-		return null, err
-	}
-	p, ok := parseJSON(z)
+	p, ok := parseJSONArg(args[0])
 	if !ok {
 		return null, errMalformedJSON
 	}
@@ -591,11 +583,10 @@ func jsonValidFunc(args []record.Value, _ Collation) (record.Value, error) {
 	if args[0].Type == record.Null {
 		return null, nil
 	}
-	z, err := jsonText("json_valid", args[0])
-	if err != nil {
-		return null, err
+	if isJSONB(args[0]) {
+		return intVal(int64(b2i(flags&4 != 0 || flags&8 != 0 && checkJSONB(args[0].Bytes, 0, 1) == 0))), nil
 	}
-	p, ok := parseJSON(z)
+	p, ok := parseJSONArg(args[0])
 	return intVal(int64(b2i(ok && (flags&2 != 0 || flags&1 != 0 && !p.nonstd)))), nil
 }
 
@@ -603,13 +594,12 @@ func jsonErrorFunc(args []record.Value, _ Collation) (record.Value, error) {
 	if args[0].Type == record.Null {
 		return null, nil
 	}
-	z, err := jsonText("json_error_position", args[0])
-	if err != nil {
-		return null, err
+	if isJSONB(args[0]) {
+		return intVal(int64(checkJSONB(args[0].Bytes, 0, 1))), nil
 	}
-	p, ok := parseJSON(z)
+	p, ok := parseJSONArg(args[0])
 	if ok {
 		return intVal(0), nil
 	}
-	return intVal(int64(p.errPos - continuations(z[:p.errPos]) + 1)), nil
+	return intVal(int64(p.errPos - continuations(p.text[:p.errPos]) + 1)), nil
 }
