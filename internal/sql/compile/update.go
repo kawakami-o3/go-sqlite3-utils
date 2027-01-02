@@ -42,6 +42,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	if err := c.writeCoroutines(u.Coroutines, u.Table.Name); err != nil {
 		return nil, err
 	}
+	c.pushWith(u.With)
 
 	var changes []string
 	for _, it := range u.Set {

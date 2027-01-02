@@ -99,7 +99,8 @@ func (c *compiler) limitToOne(q *query) {
 	}
 	if v, ok := intValue(q.limit.Left); !ok || v != 0 && v != 1 {
 		zero := &parse.Expr{Op: parse.OpInteger, Text: "0", Flags: parse.FlagIsFalse, Aff: byte(vdbe.AffNumeric), Height: 1}
-		q.limit.Left = c.newNode(parse.Expr{Op: parse.OpNe, Left: q.limit.Left, Right: zero})
+		// A copy, which counts as a use of the tables of a WITH in it.
+		q.limit.Left = c.newNode(parse.Expr{Op: parse.OpNe, Left: q.limit.Left.Copy(), Right: zero})
 	}
 }
 

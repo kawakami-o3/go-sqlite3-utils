@@ -29,6 +29,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	if err := c.codeCoroutines(ins.Coroutines); err != nil {
 		return nil, err
 	}
+	c.pushWith(ins.With)
 	// sqlite3BeginWriteOperation(pParse, pSelect || pTrigger, iDb).
 	c.multiWrite = ins.Select != nil
 
@@ -40,7 +41,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	if ins.Schema != "" {
 		tabName = ins.Schema + "." + ins.Table
 	}
-	if sel := ins.Select; sel != nil && ins.Columns == nil && xferCandidate(sel, sch, t) {
+	if sel := ins.Select; sel != nil && ins.With == nil && ins.Columns == nil && xferCandidate(sel, sch, t) {
 		return nil, fmt.Errorf("unsupported: INSERT INTO ... SELECT * (the transfer optimization)")
 	}
 	nCol := len(t.Columns)

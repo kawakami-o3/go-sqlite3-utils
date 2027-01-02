@@ -36,6 +36,7 @@ func (c *compiler) deleteStmt(d *parse.Delete, sch *schema.Schema) (*vdbe.Progra
 	if err := c.writeCoroutines(d.Coroutines, d.Table.Name); err != nil {
 		return nil, err
 	}
+	c.pushWith(d.With)
 
 	t, err := writeTable(d.Table.Schema, d.Table.Name, sch, "DELETE from", nil)
 	if err != nil {

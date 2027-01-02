@@ -34,6 +34,48 @@ func TestWith(t *testing.T) {
 		// But each time if it reads the query around it.
 		"SELECT (WITH q AS MATERIALIZED (SELECT t.a + u.a AS z FROM u) SELECT sum(q.z + p.z) FROM q, q AS p) FROM t", "SELECT (WITH q AS MATERIALIZED (SELECT t.a AS z) SELECT (SELECT z FROM q) + (SELECT z FROM q)) FROM t",
 		// A subquery that is copied reads it twice.
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT EXISTS (SELECT 1 FROM t LIMIT (SELECT max(a) FROM q) - 2)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT (SELECT b FROM t LIMIT (SELECT max(a) FROM q))",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT (SELECT b FROM t LIMIT 1 OFFSET (SELECT max(a) FROM q))",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT (SELECT b FROM t UNION ALL SELECT a FROM u LIMIT (SELECT max(a) FROM q))",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT b FROM t UNION ALL SELECT a FROM u LIMIT (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT b FROM t UNION SELECT a FROM u ORDER BY 1 LIMIT (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT count((SELECT max(a) FROM q)) FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT sum((SELECT max(a) FROM q) + b) FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT min((SELECT max(a) FROM q) + b) FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT max((SELECT max(a) FROM q) + b) FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT min((SELECT max(a) FROM q) + b), 1 FROM t GROUP BY c",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT count(DISTINCT (SELECT max(a) FROM q) + b) FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT count(DISTINCT (SELECT max(a) FROM q) + b) FROM t GROUP BY c",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT count(DISTINCT b) FROM t GROUP BY c + (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT sum(DISTINCT b), count(*) FROM t GROUP BY c + (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT count(b) FROM t GROUP BY c + (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT c + (SELECT max(a) FROM q) AS z FROM t GROUP BY z",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT c + (SELECT max(a) FROM q) AS z FROM t ORDER BY z",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT c + (SELECT max(a) FROM q) AS z FROM t ORDER BY 1",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT DISTINCT c + (SELECT max(a) FROM q) AS z FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT DISTINCT c + (SELECT max(a) FROM q) AS z FROM t ORDER BY z",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE b BETWEEN (SELECT min(a) FROM q) AND 5",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE (SELECT min(a) FROM q) BETWEEN b AND c",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT (SELECT min(a) FROM q) BETWEEN b AND c FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT CASE (SELECT min(a) FROM q) WHEN b THEN 1 WHEN c THEN 2 END FROM t",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE b = (SELECT min(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE b = (SELECT min(a) FROM q) OR b = 3",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE b = (SELECT min(a) FROM q) OR c = 3",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE (b, c) = (SELECT min(a), 2 FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE (b, c) > (SELECT min(a), 2 FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE (b, c) IN (SELECT a, 2 FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE b IN (1, (SELECT max(a) FROM q))",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE b LIKE (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM (SELECT b, c FROM t GROUP BY c) s WHERE s.b > (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM (SELECT b, c FROM t UNION ALL SELECT a, b FROM u) s WHERE s.b > (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t RIGHT JOIN w ON t.c = w.c WHERE w.a > (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t RIGHT JOIN w ON t.c = w.c AND w.a > (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT c, count(*) FROM t GROUP BY c HAVING c > (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT c, count(*) FROM t GROUP BY c HAVING count(*) > (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.b LIMIT (SELECT max(a) FROM q))",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT * FROM t WHERE b IN (SELECT a FROM u LIMIT (SELECT max(a) FROM q))",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT count(*) FROM (SELECT b FROM t UNION ALL SELECT a FROM u WHERE a > (SELECT min(a) FROM q))",
 		"SELECT * FROM (SELECT (WITH q AS (SELECT 7 AS a) SELECT a FROM q) AS z, a FROM t)", "SELECT z, z + 1 FROM (SELECT (WITH q AS (SELECT DISTINCT a FROM u) SELECT a FROM q) AS z FROM t)", "WITH q AS (SELECT DISTINCT a FROM u) SELECT (SELECT max(a) FROM q) AS z FROM t ORDER BY z + a",
 		"INSERT INTO e WITH q AS (SELECT DISTINCT a FROM t) SELECT q.a, p.a FROM q, q AS p", "INSERT INTO e WITH q AS (SELECT DISTINCT x FROM e) SELECT q.x, p.x FROM q, q AS p",
 		// Not read, whatever is in it.
@@ -57,8 +99,7 @@ func TestWith(t *testing.T) {
 		"WITH q(a, a) AS (SELECT 1, 2) SELECT * FROM q", "WITH q AS (SELECT a + 1, a FROM t) SELECT * FROM q AS z", "WITH q(x, y) AS (SELECT a, B FROM t) SELECT X, q.y, * FROM q", "WITH q AS (VALUES (1, 2)) SELECT * FROM q",
 	})
 	for want, stmts := range map[string][]string{
-		"recursive":   {"WITH q AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM q WHERE a < 5) SELECT * FROM q", "INSERT INTO e WITH q AS (SELECT 1 AS a UNION SELECT a FROM q) SELECT a, a FROM q"},
-		"WITH before": {"WITH q AS (SELECT 1) INSERT INTO e VALUES (1, 2)", "WITH q AS (SELECT 1) REPLACE INTO e VALUES (1, 2)", "WITH q AS (SELECT 1) UPDATE e SET x = 1", "WITH q AS (SELECT 1) DELETE FROM e"},
+		"recursive": {"WITH q AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM q WHERE a < 5) SELECT * FROM q", "INSERT INTO e WITH q AS (SELECT 1 AS a UNION SELECT a FROM q) SELECT a, a FROM q"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)
@@ -76,6 +117,8 @@ func TestWithErrors(t *testing.T) {
 		"WITH q(a) AS (SELECT 1, 2) SELECT * FROM q", "WITH q(a, b) AS (SELECT x.* FROM t) SELECT * FROM q", "WITH q AS (SELECT zz FROM t) SELECT * FROM q", "WITH q AS (SELECT * FROM nosuch) SELECT zz FROM q", "WITH q AS (SELECT a FROM t) SELECT rowid FROM q", "WITH q AS (SELECT 1 AS a) SELECT main.q.a FROM q", "WITH q AS (SELECT 1 AS a) SELECT q.a FROM q AS x", "WITH q AS (SELECT 1) SELECT * FROM main.q", "WITH q AS (WITH r AS (SELECT 1) SELECT * FROM r) SELECT * FROM r",
 		// Circular ones.
 		"WITH t AS (SELECT * FROM t) SELECT * FROM t", "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a", "WITH q AS (SELECT count(*) FROM q) SELECT * FROM q", "WITH q AS (SELECT a FROM q UNION ALL SELECT 2) SELECT * FROM q", "WITH q AS (SELECT 1 AS a INTERSECT SELECT a FROM q) SELECT * FROM q", "WITH q AS (SELECT 1 AS a UNION ALL SELECT (SELECT a FROM q)) SELECT * FROM q", "WITH q AS (SELECT 1 AS a UNION ALL SELECT q.a FROM q, q AS p) SELECT * FROM q", "WITH q AS (SELECT 1 AS a UNION ALL SELECT q.a FROM q, q AS p UNION ALL SELECT a FROM q) SELECT * FROM q",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT c + (SELECT max(a) FROM q) AS z FROM t UNION SELECT 1 ORDER BY z + 0",
+		"WITH q AS (SELECT DISTINCT a FROM u) SELECT c + (SELECT max(a) FROM q) AS z FROM t UNION SELECT 1 ORDER BY c + (SELECT max(a) FROM q)",
 		// Some errors do not end the search for the other tables.
 		"WITH q(a, b) AS (SELECT x.*, 1 FROM t) SELECT * FROM q", "WITH q AS (SELECT x.* FROM t) SELECT * FROM q, nosuch", "WITH q AS (SELECT x.* FROM t), r AS (SELECT 1) SELECT * FROM q, r", "WITH q AS (SELECT x.* FROM t) SELECT * FROM (SELECT * FROM q), nosuch", "WITH q AS (SELECT x.* FROM t) SELECT 1 FROM nosuch UNION SELECT * FROM q", "SELECT 1 FROM v1, nosuch UNION ALL SELECT x.* FROM v1", "SELECT 1 FROM v3, nosuch UNION ALL SELECT x.* FROM t", "SELECT x.*, (SELECT 1 FROM v1, nosuch) FROM v1", "WITH q AS (SELECT 1 FROM (t JOIN u) RIGHT JOIN u AS s USING (a)) SELECT * FROM q, nosuch",
 		// After an error, the names are not looked for.
@@ -121,6 +164,72 @@ func TestWithErrors(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestWithWrites compares INSERT, UPDATE and DELETE after a WITH clause.
+func TestWithWrites(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	stmts := []string{
+		"WITH q AS (SELECT a, b FROM t) INSERT INTO e SELECT * FROM q", "WITH q AS (SELECT a, b FROM t) INSERT INTO e(y) SELECT b FROM q WHERE a > 1", "WITH q AS (SELECT DISTINCT x FROM e) INSERT INTO e SELECT q.x, p.x FROM q, q AS p", "WITH q AS (SELECT 1 AS a) INSERT INTO e VALUES ((SELECT a FROM q), 2)", "WITH q AS (SELECT 1 AS a) INSERT INTO e VALUES ((SELECT a FROM q), 2), (3, (SELECT a + 1 FROM q))", "WITH q AS (SELECT 1) INSERT INTO e DEFAULT VALUES", "WITH q AS (SELECT 1) INSERT INTO e VALUES (1, 2), (3, 4)", "WITH q AS (SELECT 1 AS a) INSERT INTO e VALUES (5 IN q, EXISTS (SELECT 1 FROM q))",
+		"WITH q AS (SELECT a, b FROM t) UPDATE u SET b = (SELECT max(a) FROM q) WHERE a IN (SELECT a FROM q)", "WITH q AS (SELECT DISTINCT a FROM u) UPDATE t SET c = (SELECT count(*) FROM q), b = (SELECT min(a) FROM q) WHERE a IN q", "WITH q AS MATERIALIZED (SELECT a, b FROM u) UPDATE t SET (b, c) = (SELECT b, a FROM q WHERE q.a = t.a)", "WITH q AS (SELECT max(a) AS m FROM t) UPDATE t SET c = 0 WHERE a = (SELECT m FROM q)", "WITH q AS (SELECT 1) UPDATE e SET x = 1", "WITH q AS (SELECT a FROM t) UPDATE t AS q SET c = (SELECT max(a) FROM q)",
+		"WITH q AS (SELECT min(a) AS m FROM t) DELETE FROM t WHERE a = (SELECT m FROM q)", "WITH q AS (SELECT DISTINCT a FROM u) DELETE FROM t WHERE a IN q AND EXISTS (SELECT 1 FROM q WHERE q.a = t.a + 1)", "WITH q AS (SELECT 1) DELETE FROM w", "WITH RECURSIVE q AS (SELECT 1) DELETE FROM e WHERE x = 1 AND y > (SELECT * FROM q)",
+		// The table that is written is never one of the WITH.
+		"WITH e AS (SELECT 7, 8) INSERT INTO e SELECT * FROM e", "WITH e(x) AS (SELECT 7) UPDATE e SET y = (SELECT x FROM e) WHERE x IN e", "WITH e(x) AS (SELECT 7) DELETE FROM e WHERE x IN (SELECT x FROM e)", "WITH q AS (SELECT 1) INSERT INTO q VALUES (1)", "WITH q AS (SELECT 1) UPDATE q SET x = 1", "WITH q AS (SELECT 1) DELETE FROM q",
+		// A WITH in the SELECT hides the one around it; one row of VALUES does not see it.
+		"WITH q AS (SELECT 1 AS a), p AS (SELECT 2 AS a) INSERT INTO e WITH q AS (SELECT 3 AS a) SELECT q.a, p.a FROM q, p", "WITH q AS (SELECT 1 AS a) INSERT INTO e WITH q AS (SELECT 3 AS a) VALUES ((SELECT a FROM q), 1)", "INSERT INTO e WITH q AS (SELECT 3 AS a) VALUES ((SELECT a FROM q), 1)", "WITH q AS (SELECT 1 AS a) INSERT INTO e WITH q AS (SELECT 3 AS a) VALUES ((SELECT a FROM q), 1), (2, 3)",
+		// Nor is it seen in a view.
+		"WITH t AS (SELECT 9 AS a, 9 AS b, 9 AS c) INSERT INTO e SELECT a, b FROM v1", "WITH nothere AS (SELECT 1) INSERT INTO e SELECT * FROM gone",
+		// It keeps SELECT * from being a transfer.
+		"WITH q AS (SELECT 1) INSERT INTO e SELECT * FROM u", "WITH u AS (SELECT 1, 2) INSERT INTO e SELECT * FROM u",
+		// Errors.
+		"WITH q AS (SELECT zz) INSERT INTO e VALUES (1, 2)", "WITH q AS (SELECT zz) INSERT INTO e SELECT 1, a FROM q", "WITH q AS (SELECT 1), q AS (SELECT 2) DELETE FROM e", "WITH q AS (SELECT 1) INSERT INTO e SELECT * FROM q", "WITH q AS (SELECT * FROM q) DELETE FROM e WHERE x IN q", "WITH q AS (SELECT 1) DELETE FROM nosuch WHERE a IN q", "WITH q AS (SELECT 1) UPDATE e SET zz = (SELECT * FROM q)", "WITH q(a, b) AS (SELECT 1) UPDATE e SET x = (SELECT a FROM q)",
+		"WITH q AS (SELECT 1) DELETE FROM v1 WHERE a IN q", "WITH q AS (SELECT 1) CREATE TABLE z(a)", "WITH q AS (SELECT 1) BEGIN", "WITH q AS (SELECT 1)", "WITH q AS (SELECT 1) DELETE e", "WITH q AS (SELECT 1) WITH p AS (SELECT 1) DELETE FROM e", "WITH q AS (DELETE FROM e) SELECT 1",
+	}
+	compareWrites(t, flattenSetup, stmts, func(s, err, want string) { t.Errorf("%s: %s, want %s", s, err, want) })
+
+	// Those refused for the triggers of a view come after the errors.
+	triggers := flattenSetup + `CREATE TRIGGER d1 INSTEAD OF DELETE ON v1 BEGIN SELECT 1; END; CREATE TRIGGER u1 INSTEAD OF UPDATE ON v1 BEGIN SELECT 1; END;`
+	var refused []string
+	compareWrites(t, triggers, []string{
+		"WITH q AS (SELECT 1) DELETE FROM v1 WHERE a IN q", "WITH q AS (SELECT 1) UPDATE v1 SET a = 1 WHERE a IN q",
+		"WITH q AS (SELECT zz) DELETE FROM v1 WHERE a IN q", "WITH q AS (SELECT 1) DELETE FROM v1 WHERE a IN p", "WITH q AS (SELECT 1) UPDATE v1 SET a = zz WHERE a IN q",
+	}, func(s, err, want string) {
+		if want != "" {
+			t.Errorf("%s: %s, want %s", s, err, want)
+		}
+		refused = append(refused, s)
+	})
+	if len(refused) != 2 {
+		t.Errorf("refused: %q", refused)
+	}
+}
+
+// TestWithWritesRandom compares random statements that write, whose subqueries
+// read common table expressions with the names of the tables.
+func TestWithWritesRandom(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	for seed := *writeSubFrom; seed < *writeSubFrom+*writeSubSeeds; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			g := flattenGen{Rand: rand.New(rand.NewSource(int64(seed))), in: seed%2 == 1}
+			var stmts []string
+			for i := range 30 {
+				s := g.putSubqueries(g.write(), 2)
+				if i%5 == 4 { // rows for those deleted
+					s = g.pick("INSERT INTO t(b, c) SELECT a, b FROM u", "INSERT INTO u SELECT a, a + 0.5 FROM t", "INSERT INTO w SELECT b || a, c FROM t")
+				}
+				as := func() string { return g.pick(" AS ", " AS ", " AS MATERIALIZED ", " AS NOT MATERIALIZED ") }
+				u := "u(a, b)" + as() + g.pick("(SELECT a, b FROM main.u)", "(SELECT DISTINCT a, c FROM main.t)", "(SELECT c, count(*) FROM main.t GROUP BY c)", "(SELECT a, b FROM main.u ORDER BY b LIMIT 3)", "(VALUES (1, 2), (3, 'x'))", "(SELECT a, b FROM main.u UNION ALL SELECT c, a FROM main.t)", "(SELECT x, y FROM e WHERE x > 1)")
+				v := "t(a, b, c)" + as() + g.pick("(SELECT * FROM main.t)", "(SELECT a, b, a + 1 FROM u)", "(SELECT p.a, q.b, 1 FROM u AS p, u AS q LIMIT 9)", "(SELECT a, b, c FROM main.t ORDER BY b)", "(SELECT 2, 'b', NULL UNION SELECT a, b, c FROM main.t)")
+				stmts = append(stmts, "WITH "+g.pick(u, v+", "+u, u+", "+v)+" "+s)
+			}
+			compareWrites(t, flattenSetup+inSetup, stmts, func(s, err, want string) {
+				t.Errorf("%s: %s, want %s", s, err, want)
+			})
+		})
 	}
 }
 

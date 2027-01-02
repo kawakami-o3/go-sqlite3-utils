@@ -302,7 +302,8 @@ func (c *compiler) oneGroup(q *query, a *aggInfo, req planReq) bool {
 func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd int, distinctGroup bool) bool {
 	n := len(q.group)
 	if len(a.funcs) == 1 && a.funcs[0].dist != nil && len(a.funcs[0].e.List) > 0 {
-		req.distinct = append(append(req.distinct, q.group...), orderTerm{e: a.funcs[0].e.List[0]})
+		// Copies, which count as uses of the tables of a WITH in them.
+		req.distinct = append(copyTerms(q.group), orderTerm{e: a.funcs[0].e.List[0].Copy()})
 	}
 	sorter := c.nTab
 	c.nTab++
@@ -450,7 +451,7 @@ func (c *compiler) minMaxOrder(f *parse.Expr) []orderTerm {
 	if len(f.List) != 1 {
 		return nil
 	}
-	t := orderTerm{e: f.List[0].Copy()}
+	t := orderTerm{e: f.List[0]}
 	switch parse.FoldName(f.Text) {
 	case "min":
 		if canBeNull(t.e) {
@@ -461,6 +462,7 @@ func (c *compiler) minMaxOrder(f *parse.Expr) []orderTerm {
 	default:
 		return nil
 	}
+	t.e = t.e.Copy()
 	return []orderTerm{t}
 }
 

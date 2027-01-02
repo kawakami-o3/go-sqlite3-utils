@@ -8,6 +8,7 @@ import (
 
 // Insert is `INSERT INTO [schema.]table [(columns)] source`.
 type Insert struct {
+	With    *With    // the WITH clause before the statement, or nil
 	Schema  string   // the schema as written, or ""
 	Table   string   // the table name
 	Columns []string // the column list, or nil
@@ -67,7 +68,7 @@ func (p *parser) insertStmt() (Stmt, error) {
 			return nil, err
 		}
 		if ins.Select = s.(*Select); ins.Select.Values && ins.Select.Prior == nil {
-			// As in sqlite3, the row does not see a WITH in front of it.
+			// As in sqlite3, the row does not see a WITH between it and INTO.
 			ins.Values, ins.Select = exprsOf(ins.Select.Columns), nil
 		}
 	default:

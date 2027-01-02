@@ -405,10 +405,19 @@ func (p *parser) statement() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		if t := p.peek(); slices.ContainsFunc([]string{"INSERT", "REPLACE", "UPDATE", "DELETE"}, t.Keyword) {
-			return nil, unsupportedf("WITH before %s", UpperName(t.Text))
+		if t := p.peek(); !slices.ContainsFunc([]string{"INSERT", "REPLACE", "UPDATE", "DELETE"}, t.Keyword) {
+			return p.withSelect(w, stk)
 		}
-		return p.withSelect(w, stk)
+		s, err := p.statement()
+		switch s := s.(type) {
+		case *Insert:
+			s.With = w
+		case *Update:
+			s.With = w
+		case *Delete:
+			s.With = w
+		}
+		return s, err
 	case t.Keyword("CREATE"):
 		if n := p.toks[p.pos+1]; n.Keyword("INDEX") || n.Keyword("UNIQUE") {
 			return p.createIndex()
