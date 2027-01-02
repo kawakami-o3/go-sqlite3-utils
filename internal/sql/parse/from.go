@@ -23,7 +23,10 @@ const (
 // TableRef is a table of a FROM clause.
 type TableRef struct {
 	Schema, Name, Alias string
-	Sub                 *Select // a subquery, in place of a name, or nil
+	// ViewSchema is set if Schema is not written, but that of the view the
+	// table is in: Name may be that of a common table expression.
+	ViewSchema bool
+	Sub        *Select // a subquery, in place of a name, or nil
 	// Join is 0 for the first table. On is its ON clause, and Using the columns
 	// of its USING; both are nil without one.
 	Join  JoinType
@@ -142,8 +145,7 @@ func (p *parser) fromItem(stk int, first bool) ([]*TableRef, error) {
 			return nil, err
 		}
 		var err error
-		switch t := p.peek(); {
-		case t.Keyword("SELECT") || t.Keyword("VALUES"):
+		if p.atSelect() {
 			var s Stmt
 			p.stk += stk
 			s, err = p.selectStmt()
@@ -151,9 +153,7 @@ func (p *parser) fromItem(stk int, first bool) ([]*TableRef, error) {
 			if err == nil {
 				ref.Sub = s.(*Select)
 			}
-		case t.Keyword("WITH"):
-			err = fmt.Errorf("unsupported: %s in FROM", UpperName(t.Text))
-		default:
+		} else {
 			// stl_prefix LP
 			inner, err = p.tables(stk + 2)
 		}

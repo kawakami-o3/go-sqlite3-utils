@@ -71,7 +71,7 @@ func newViewInfo(t *schema.Table, sch *schema.Schema, views map[*schema.Table]*v
 	if s == nil {
 		return nil, nil
 	}
-	if s.Prior == nil && len(s.From) == 1 && parse.EqualName(s.From[0].Schema, "main") {
+	if s.With == nil && s.Prior == nil && len(s.From) == 1 && parse.EqualName(s.From[0].Schema, "main") {
 		// selectExpander resolves a view in FROM first.
 		if ft, ok := sch.Table(s.From[0].Name); ok && ft.IsView {
 			from, err := newViewInfo(ft, sch, views)
@@ -138,7 +138,7 @@ func (v *viewInfo) parse() *parse.Select {
 	s.EachSelect(func(s *parse.Select) {
 		for _, f := range s.From {
 			if f.Sub == nil && f.Schema == "" {
-				f.Schema = "main"
+				f.Schema, f.ViewSchema = "main", true
 			}
 		}
 	})

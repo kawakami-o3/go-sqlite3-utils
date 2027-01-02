@@ -181,7 +181,7 @@ func (p *parser) createTable() (*CreateTable, error) {
 		if st.live && p.loading {
 			// sqlite3EndTable: never stored. The caller has the message.
 			p.pos++
-			if p.peek().Keyword("SELECT") {
+			if p.atSelect() {
 				if _, err := p.selectStmt(); err != nil && Reportable(err) {
 					return nil, err
 				}

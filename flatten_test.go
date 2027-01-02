@@ -78,11 +78,6 @@ func TestFlatten(t *testing.T) {
 		"SELECT * FROM (SELECT a, a, a FROM t)", "SELECT A FROM (SELECT a FROM t)", "SELECT * FROM (SELECT A, a+1, rowid, t.b, c COLLATE nocase FROM t)",
 		`SELECT * FROM (SELECT a AS "true" FROM t)`, `SELECT true FROM (SELECT a AS "true" FROM t)`, "SELECT rowid FROM (SELECT rowid FROM t)", "SELECT \"a:1\" FROM (SELECT a, a FROM t)",
 	})
-	for s, want := range map[string]string{
-		"SELECT * FROM (WITH q AS (SELECT 1) SELECT * FROM q)": "WITH",
-	} {
-		expectRefused(t, db, s, want)
-	}
 }
 
 // TestFlattenErrors compares the errors, in the order sqlite3 finds them.
@@ -152,6 +147,7 @@ type flattenGen struct {
 	*rand.Rand
 	in       bool // IN with a subquery
 	compound bool // compound SELECTs, see subquery, and the views of compoundSetup
+	with     bool // some subqueries in FROM are common table expressions
 	arm      bool // no ORDER BY or LIMIT, for a part of a compound SELECT
 }
 
@@ -211,7 +207,7 @@ func (g flattenGen) cond(cols []string) string {
 func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 	arm := g.arm
 	g.arm = false
-	var from string
+	var with, from string
 	var cols []string
 	if depth == 0 && !top && g.Intn(8) == 0 {
 		from, cols = "(SELECT 1 AS a, 'B' AS b)", []string{"a", "b"}
@@ -225,6 +221,10 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 	} else {
 		from, cols = g.subquery(depth-1, false)
 		from = "(" + from + ")"
+		if g.with && !arm && g.Intn(4) > 0 {
+			with = fmt.Sprintf("WITH q%d AS %s ", depth, from)
+			from = fmt.Sprint("q", depth)
+		}
 		if g.Intn(2) == 0 {
 			from += g.pick(" s", " AS s")
 			cols = append(slices.Clone(cols), "s."+cols[0])
@@ -253,7 +253,7 @@ func (g flattenGen) query(depth int, top bool) (sql string, names []string) {
 			out = append(out, g.expr(cols, g.Intn(3))+" AS "+names[i])
 		}
 	}
-	sql = "SELECT "
+	sql = with + "SELECT "
 	if !agg && oneIn(6) {
 		sql += "DISTINCT "
 	}

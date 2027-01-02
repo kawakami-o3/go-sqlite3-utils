@@ -62,8 +62,10 @@ func (c *compiler) autoIndex(w *whereClause, l *whereLevel, notReady uint64) {
 	for col := range src.colsRead {
 		used[bit(col)] = true
 	}
+	// Of a view or subquery all columns are, but not of a common table
+	// expression, which is no view to sqlite3.
 	for col := range t.Columns {
-		if col < bms-1 && !keyed[col] && (src.sub != nil || used[col]) || col >= bms-1 && used[bms-1] {
+		if col < bms-1 && !keyed[col] && (src.sub != nil && src.cte == nil || used[col]) || col >= bms-1 && used[bms-1] {
 			add(col, "BINARY")
 		}
 	}

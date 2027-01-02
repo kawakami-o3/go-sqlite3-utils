@@ -32,6 +32,8 @@ type source struct {
 	// fill is the subroutine that puts the rows of sub in the ephemeral table
 	// of cur, or nil.
 	fill *subRtn
+	// cte is the common table expression that sub is a copy of, or nil.
+	cte *cte
 	// subCorrelated is fg.isCorrelated: sub reads a query around this one.
 	subCorrelated bool
 	// join is how the table is joined to those to the left of it, and using

@@ -8,7 +8,7 @@ var ErrValuesTerms = errors.New("all VALUES must have the same number of terms")
 // A VALUES of several rows is one of two things (sqlite3MultiValues). The
 // rows after the first that are constant make a co-routine with the one before
 // them, and the VALUES is a SELECT * FROM it. Any other row is a term of a
-// UNION ALL. A VALUES may have both.
+// UNION ALL, and so is every row after a WITH. A VALUES may have both.
 //
 // sqlite3 codes the co-routines while it parses, ahead of the rest of the
 // statement and even if that drops the expression they are in.
@@ -82,7 +82,7 @@ func (p *parser) valuesRow(stk int) ([]ResultColumn, error) {
 func (p *parser) addRow(sel *Select, cols []ResultColumn) *Select {
 	row := exprsOf(cols)
 	started := sel.From != nil
-	if p.loading || !parseConstant(row, true) || !started && !noAffinity(exprsOf(sel.Columns)) {
+	if p.hasWith || p.loading || !parseConstant(row, true) || !started && !noAffinity(exprsOf(sel.Columns)) {
 		s := &Select{Values: true, Columns: cols, Prior: sel, Op: "UNION ALL"}
 		s.MultiValue = !started && (sel.Prior == nil || sel.MultiValue)
 		sel.MultiValue = false

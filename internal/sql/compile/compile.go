@@ -76,6 +76,12 @@ type compiler struct {
 	withinRJ int
 	// rows are the co-routines of VALUES, by the SELECT of their first row.
 	rows map[*parse.Select]rowSource
+	// with are the WITH clauses whose names are visible, and inCTE is set in the
+	// SELECT of one of their tables.
+	with  *withScope
+	inCTE bool
+	// cursors are those of the FROM clauses, see assignCursors.
+	cursors map[*parse.TableRef]int
 }
 
 // scope is the FROM clause of a SELECT: its first table, and the others.
@@ -246,10 +252,12 @@ func (c *compiler) enter(q *query) { c.scope = q.scope }
 
 // expand is expandOne for s and the SELECTs to the left of it.
 func (c *compiler) expand(s *parse.Select) (*query, error) {
-	converted := !c.inView && orderedByCollate(s)
+	converted := !c.inView && !c.inCTE && orderedByCollate(s)
 	if converted {
 		s = selectAll(s)
 	}
+	defer func(w *withScope) { c.with = w }(c.with)
+	c.pushWith(s.With)
 	last, err := c.expandOne(s)
 	if err == nil {
 		last.converted = converted
@@ -282,13 +290,19 @@ func (c *compiler) expandOne(s *parse.Select) (*query, error) {
 	} else if c.numSelects == 0 {
 		c.numSelects = *s.NumSelects
 	}
-	if q.tab == nil {
+	if q.tab != nil {
+		q.cur = c.nTab
+		c.nTab++
+	} else {
+		q.cur = -1
+		c.assignCursors(s.From)
 		for i, f := range s.From {
 			src := &q.source
 			if i > 0 {
 				src = &source{colsRead: map[int]bool{}}
 				q.rest = append(q.rest, src)
 			}
+			src.cur = c.cursors[f]
 			src.join, src.using = f.Join, slices.Clone(f.Using)
 			if err := c.fromTable(src, f, q.inView); err != nil {
 				return nil, err
@@ -297,12 +311,6 @@ func (c *compiler) expandOne(s *parse.Select) (*query, error) {
 	}
 	if c.prior != nil {
 		return nil, c.prior
-	}
-	q.cur = -1
-	for _, src := range q.sources() {
-		// sqlite3SrcListAssignCursors.
-		src.cur = c.nTab
-		c.nTab++
 	}
 	if err := c.processJoin(q); err != nil {
 		return nil, err
@@ -363,6 +371,9 @@ func (c *compiler) fromTable(src *source, f *parse.TableRef, inView bool) error 
 		}
 		return nil
 	}
+	if t, in := c.findCTE(f); t != nil {
+		return c.fromCTE(src, f, t, in, inView)
+	}
 	// The temp schema exists in every connection, holding no tables
 	// until one is created; it is not implemented.
 	switch n := parse.FoldName(f.Name); {
@@ -394,6 +405,9 @@ func (c *compiler) fromTable(src *source, f *parse.TableRef, inView bool) error 
 			return t.Unsupported
 		}
 		src.tab = v.tab
+		// The names of a WITH around the view are not visible in it.
+		defer func(w *withScope) { c.with = w }(c.with)
+		c.with = nil
 		return expandSub(v.parse(), true)
 	}
 	src.tab = t
