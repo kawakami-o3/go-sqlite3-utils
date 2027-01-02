@@ -365,7 +365,7 @@ func TestWriteUnsupported(t *testing.T) {
 		"INSERT INTO tr VALUES(1)",
 		"INSERT INTO ts(a) VALUES(1)",
 		"INSERT INTO big SELECT * FROM tr",
-		"INSERT INTO u VALUES(1, 2, 3), (4, 5, abs(1))",
+		"INSERT INTO u VALUES(1, 2, 3), (4, 5, json(1))",
 		"REPLACE INTO u VALUES(1, 2, 3)",
 		"INSERT OR IGNORE INTO u VALUES(1, 2, 3)",
 		"INSERT INTO u VALUES(1, 2, 3) RETURNING x",

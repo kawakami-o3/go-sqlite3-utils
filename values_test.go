@@ -75,7 +75,7 @@ func TestMultiValues(t *testing.T) {
 	check("VALUES (1)" + strings.Repeat(", ((SELECT 2))", 600) + " UNION ALL SELECT 1")
 	check("VALUES (1)" + strings.Repeat(", ((SELECT 2))", 600) + " foo")
 
-	expectRefused(t, deep, "CREATE VIEW x AS VALUES (1), (abs(1))", "function abs")
+	expectRefused(t, deep, "CREATE VIEW x AS VALUES (1), (json(1))", "function json")
 }
 
 // TestMultiValuesRandom compares random statements with VALUES and lists of

@@ -20,6 +20,9 @@ func (r *resolver) function(e *parse.Expr) error {
 		r.last = r.unsup
 		return r.last
 	}
+	if ok && inlineFunc(parse.FoldName(e.Text)) == inlineLikely {
+		e.Flags |= parse.FlagUnlikely
+	}
 	fail := func(format string) { r.last = fmt.Errorf(format, e.Text) }
 	if ok && parse.EqualName(e.Text, "likelihood") && !r.laterRow && !isProbability(e.List[1]) {
 		fail("second argument to %s() must be a constant between 0.0 and 1.0")
@@ -39,11 +42,7 @@ func (r *resolver) function(e *parse.Expr) error {
 	case !ok:
 		fail("wrong number of arguments to function %s()")
 	default:
-		known := vdbe.FindAggregate(parse.FoldName(e.Text)) != nil
-		if !agg {
-			known = (parse.EqualName(e.Text, "like") || parse.EqualName(e.Text, "glob")) && e.Flags&parse.FlagDistinct == 0
-		}
-		if !known {
+		if agg && vdbe.FindAggregate(parse.FoldName(e.Text)) == nil || !agg && !runnable(e) {
 			r.c.refuseFunction(e.Text)
 		}
 	}
@@ -150,4 +149,56 @@ func needsCollation(e *parse.Expr) bool {
 		return true
 	}
 	return false
+}
+
+// funcCollation is the collation a call with the arguments args compares
+// them by.
+func (c *compiler) funcCollation(args []*parse.Expr) vdbe.Collation {
+	for _, x := range args {
+		if k := c.collSeq(x); k.name != "" {
+			coll, _ := lookupCollation(k.name)
+			return coll
+		}
+	}
+	return vdbe.Binary
+}
+
+// Functions that are coded without a call (SQLITE_FUNC_INLINE).
+const (
+	inlineCoalesce = iota + 1
+	inlineIif
+	inlineLikely
+)
+
+// inlineFunc is which of them the function called name, in lower case, is, or 0.
+func inlineFunc(name string) int {
+	switch name {
+	case "coalesce", "ifnull":
+		return inlineCoalesce
+	case "iif", "if":
+		return inlineIif
+	case "likely", "unlikely", "likelihood":
+		return inlineLikely
+	}
+	return 0
+}
+
+// runnable reports whether the scalar function that e calls is implemented.
+func runnable(e *parse.Expr) bool {
+	name := parse.FoldName(e.Text)
+	return inlineFunc(name) != 0 || vdbe.FindFunc(name, len(e.List)) != nil
+}
+
+// checkFunction reports whether the call e of a scalar function can be coded.
+// A call that is not resolved, as it is in a DEFAULT, may be wrong.
+func (c *compiler) checkFunction(e *parse.Expr) bool {
+	def, ok, _ := function.Find(e.Text, len(e.List))
+	switch {
+	case !ok || def.Kind == function.Aggregate || def.Kind == function.Window || def.Kind == function.Internal:
+		c.fail(fmt.Errorf("unknown function: %s()", e.Text))
+		return false
+	case !runnable(e):
+		c.refuseFunction(e.Text)
+	}
+	return true
 }

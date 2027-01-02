@@ -302,16 +302,6 @@ func likeFunc(info compareInfo, args []record.Value) (record.Value, error) {
 	return intVal(int64(b2i(patternCompare(pat, 0, str, 0, &info, escape) == match))), nil
 }
 
-// Like and Glob are the built-in like() and glob() functions.
-var (
-	Like = &Func{Name: "like", Call: func(args []record.Value) (record.Value, error) {
-		return likeFunc(likeInfo, args)
-	}}
-	Glob = &Func{Name: "glob", Call: func(args []record.Value) (record.Value, error) {
-		return likeFunc(globInfo, args)
-	}}
-)
-
 // UTF8Read is sqlite3Utf8Read on the NUL-terminated string s at i: the
 // character there and the index after it.
 func UTF8Read(s []byte, i int) (r uint32, next int) {

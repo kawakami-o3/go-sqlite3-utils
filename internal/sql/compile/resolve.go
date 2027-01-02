@@ -352,7 +352,7 @@ func (r *resolver) walk(e *parse.Expr) error {
 		}
 		return nil
 	case parse.OpIs, parse.OpIsNot:
-		right := skipCollate(e.Right)
+		right := skipCollateAndLikely(e.Right)
 		// A qualified name is a TK_DOT, which is not looked at first.
 		if right.Op == parse.OpID && right.Table == "" || right.Op == parse.OpTrueFalse {
 			if err := r.walk(right); err != nil {

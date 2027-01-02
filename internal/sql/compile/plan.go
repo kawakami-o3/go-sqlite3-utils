@@ -528,7 +528,7 @@ func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 	}
 	src := p.w.tabs[0]
 	for _, t := range dterms {
-		if isTableColumn(skipCollate(t.e), src.cur, -1) {
+		if isTableColumn(skipCollateAndLikely(t.e), src.cur, -1) {
 			return true
 		}
 	}
@@ -543,7 +543,7 @@ func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 			}
 			// findIndexCol.
 			found := slices.ContainsFunc(dterms, func(t orderTerm) bool {
-				return isTableColumn(skipCollate(t.e), src.cur, col) && parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])
+				return isTableColumn(skipCollateAndLikely(t.e), src.cur, col) && parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])
 			})
 			if !found || !src.notNull(ix, j) {
 				redundant = false
@@ -699,7 +699,7 @@ func cheaperProperSubset(x, y *wloop) bool {
 // with ix nil): i+1 when indexMightHelpWithOrderBy.
 func (p *planner) sortIdx(src *source, i int, ix *schema.Index) int {
 	for _, t := range p.orderBy {
-		x := skipCollate(t.e)
+		x := skipCollateAndLikely(t.e)
 		if (x.Op == parse.OpColumn || x.Op == opAggColumn) && x.Cursor == src.cur && (x.ColIdx < 0 || ix != nil && slices.Contains(ix.Cols, x.ColIdx)) {
 			return i + 1
 		}
@@ -895,6 +895,10 @@ func (p *planner) lookups(src *source, ix *schema.Index) int {
 		if !coveredBy(t.e, src.cur, ix) {
 			break
 		}
+		if t.truthProb <= 0 {
+			n += t.truthProb
+			continue
+		}
 		n--
 		if _, op := t.wo(0); op&(woEq|woIs) != 0 {
 			n -= 19
@@ -1011,7 +1015,7 @@ func (w *whereClause) scan(cur, col, mask int, notReady uint64, fits func(e *par
 					continue
 				}
 				if t.equiv && len(equiv) < 11 {
-					if r := skipCollate(t.e.Right); r.Op == parse.OpColumn && r.Fixed == nil && !slices.Contains(equiv, tabCol{r.Cursor, r.ColIdx}) {
+					if r := skipCollateAndLikely(t.e.Right); r.Op == parse.OpColumn && r.Fixed == nil && !slices.Contains(equiv, tabCol{r.Cursor, r.ColIdx}) {
 						equiv = append(equiv, tabCol{r.Cursor, r.ColIdx})
 					}
 				}
@@ -1114,9 +1118,13 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 			l.nOut = rangeOut(base.nOut, l.btm.t, l.top.t)
 		} else {
 			l.nEq++
-			l.nOut += est[l.nEq] - est[l.nEq-1]
-			if h.op == woNull {
-				l.nOut += 10
+			if t.truthProb <= 0 && ix != nil && l.nEq <= nKey {
+				l.nOut += t.truthProb - nIn
+			} else {
+				l.nOut += est[l.nEq] - est[l.nEq-1]
+				if h.op == woNull {
+					l.nOut += 10
+				}
 			}
 		}
 		if ix == nil {
@@ -1191,16 +1199,21 @@ func (p *planner) rangeVectorLen(src *source, ix *schema.Index, nEq int, e *pars
 func rangeOut(nOut int, btm, top *term) int {
 	nNew := nOut
 	if btm != nil {
-		if !btm.vnull {
+		if btm.truthProb <= 0 {
+			nNew += btm.truthProb
+		} else if !btm.vnull {
 			nNew -= 20
 		}
 		nOut--
 	}
 	if top != nil {
-		nNew -= 20
+		nNew += min(top.truthProb, 0)
+		if top.truthProb > 0 {
+			nNew -= 20
+		}
 		nOut--
 	}
-	if btm != nil && top != nil {
+	if btm != nil && top != nil && btm.truthProb > 0 && top.truthProb > 0 {
 		nNew -= 20
 	}
 	return min(nOut, max(nNew, 10))
@@ -1226,6 +1239,10 @@ func (p *planner) outputAdjust(wc *whereClause, l *wloop) {
 			}
 		}
 		if used {
+			continue
+		}
+		if t.truthProb <= 0 {
+			l.nOut += t.truthProb
 			continue
 		}
 		l.nOut--
@@ -1575,7 +1592,7 @@ func (p *planner) orderedBy(loops []*wloop, terms []orderTerm, mode orderMode) (
 		}
 		// The terms a WHERE equality fixes.
 		for i, t := range terms {
-			x := skipCollate(t.e)
+			x := skipCollateAndLikely(t.e)
 			if sat[i] || x.Op != parse.OpColumn && x.Op != opAggColumn || x.Cursor != l.src.cur {
 				continue
 			}
@@ -1666,7 +1683,7 @@ func (p *planner) matchOrder(l *wloop, terms []orderTerm, mode orderMode, sat []
 			if sat[i] || !once {
 				continue
 			}
-			if isTableColumn(skipCollate(t.e), src.cur, col) &&
+			if isTableColumn(skipCollateAndLikely(t.e), src.cur, col) &&
 				(col < 0 || parse.EqualName(nnColl(p.c.collSeq(t.e)), ix.Colls[j])) {
 				match = i
 				break

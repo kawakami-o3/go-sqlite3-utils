@@ -108,6 +108,9 @@ const (
 	// FlagCanBeNull marks a column of a table that an outer join may put a row
 	// of NULLs in the place of, whatever its NOT NULL (sqlite3's EP_CanBeNull).
 	FlagCanBeNull
+	// FlagUnlikely marks a resolved call of likely(), unlikely() or
+	// likelihood() (sqlite3's EP_Unlikely).
+	FlagUnlikely
 
 	// FlagsON are the marks of an ON clause.
 	FlagsON = FlagOuterON | FlagInnerON
@@ -897,18 +900,8 @@ func parseConst(e *Expr) bool {
 			ok = false
 			return false
 		case OpID:
-			if e.Table == "" && e.Schema == "" && e.Flags&FlagQuoted == 0 {
-				switch FoldName(e.Column) {
-				case "true":
-					*e = Expr{Op: OpTrueFalse, Text: "true", Column: e.Column, Flags: FlagIsTrue, Pos: e.Pos, End: e.End, Height: e.Height}
-					return true
-				case "false":
-					*e = Expr{Op: OpTrueFalse, Text: "false", Column: e.Column, Flags: FlagIsFalse, Pos: e.Pos, End: e.End, Height: e.Height}
-					return true
-				}
-			}
-			ok = false
-			return false
+			ok = trueFalse(e)
+			return ok
 		case OpColumn:
 			ok = false
 			return false
@@ -928,6 +921,23 @@ func parseConst(e *Expr) bool {
 	}
 	walk(e)
 	return ok
+}
+
+// trueFalse is sqlite3ExprIdToTrueFalse: it makes an unqualified, unquoted name
+// TRUE or FALSE an OpTrueFalse in place, and reports whether e was one.
+func trueFalse(e *Expr) bool {
+	if e.Op != OpID || e.Table != "" || e.Schema != "" || e.Flags&FlagQuoted != 0 {
+		return false
+	}
+	switch FoldName(e.Column) {
+	case "true":
+		*e = Expr{Op: OpTrueFalse, Text: "true", Column: e.Column, Flags: FlagIsTrue, Pos: e.Pos, End: e.End, Height: e.Height}
+	case "false":
+		*e = Expr{Op: OpTrueFalse, Text: "false", Column: e.Column, Flags: FlagIsFalse, Pos: e.Pos, End: e.End, Height: e.Height}
+	default:
+		return false
+	}
+	return true
 }
 
 // unary parses a prefix operator or a primary expression.

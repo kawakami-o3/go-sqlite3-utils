@@ -17,9 +17,11 @@ tables, views and subqueries, also in parentheses. `(SELECT ...)` and `EXISTS`
 work in expressions, `IN (SELECT ...)` and `IN table` too, and may read the
 query around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`, and
 `WITH` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`, recursive too.
-What is not implemented yet (indexes on expressions, `WITHOUT ROWID` tables,
-WAL databases, ...) returns an error starting with "unsupported:" and leaves
-the file unchanged.
+The common aggregates run, and the basic scalar functions (`lower`, `length`,
+`abs`, `coalesce`, `iif`, `likely`, ...).
+What is not implemented yet (the other functions, indexes on expressions,
+`WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
+"unsupported:" and leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement
 that fails in a transaction is undone alone, but for the errors that end the

@@ -207,6 +207,18 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		if c.okConstFactor && exprConst(e, true) {
 			return c.runJustOnce(e, -1)
 		}
+		if !c.checkFunction(e) {
+			break
+		}
+		switch inlineFunc(parse.FoldName(e.Text)) {
+		case inlineCoalesce:
+			c.codeCoalesce(e.List, target)
+			return target
+		case inlineIif:
+			return c.codeTarget(&parse.Expr{Op: parse.OpCase, List: e.List}, target)
+		case inlineLikely:
+			return c.codeTarget(e.List[0], target)
+		}
 		n := len(e.List)
 		r1 := c.nMem + 1
 		c.nMem += n
@@ -218,26 +230,12 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			}
 		}
 		if needsCollation(e) {
-			for _, a := range e.List {
-				if c.collSeq(a) != (collation{}) {
-					break
-				}
-			}
+			c.emit(vdbe.Op{Opcode: vdbe.OpCollSeq, P4: c.funcCollation(e.List)})
 		}
-		// Any other function is refused (settle).
-		f := vdbe.Like
-		if parse.EqualName(e.Text, "glob") {
-			f = vdbe.Glob
-		}
+		f := vdbe.FindFunc(parse.FoldName(e.Text), n)
 		c.emit(vdbe.Op{Opcode: vdbe.OpFunction, P2: r1, P3: target, P4: f, P5: uint16(n)})
 	case opCoalesce:
-		end := c.newLabel()
-		c.code(e.List[0], target)
-		for _, x := range e.List[1:] {
-			c.emit(vdbe.Op{Opcode: vdbe.OpNotNull, P1: target, P2: end})
-			c.code(x, target)
-		}
-		c.resolveLabel(end)
+		c.codeCoalesce(e.List, target)
 	case parse.OpBetween:
 		c.codeBetween(e, target, nil, 0)
 	case parse.OpIn:
@@ -379,7 +377,7 @@ func (c *compiler) codeReal(text string, neg bool, target int) {
 
 // codeTemp is sqlite3ExprCodeTemp.
 func (c *compiler) codeTemp(e *parse.Expr) int {
-	e = skipCollate(e)
+	e = skipCollateAndLikely(e)
 	if c.okConstFactor && e.Op != opRegister && exprConst(e, true) {
 		return c.runJustOnce(e, -1)
 	}
@@ -391,7 +389,7 @@ func (c *compiler) code(e *parse.Expr, target int) {
 	in := c.codeTarget(e, target)
 	if in != target {
 		op := vdbe.OpSCopy
-		if x := skipCollate(e); x.Op == opRegister || x.Has(parse.FlagSubquery) {
+		if x := skipCollateAndLikely(e); x.Op == opRegister || x.Has(parse.FlagSubquery) {
 			op = vdbe.OpCopy
 		}
 		c.emit(vdbe.Op{Opcode: op, P1: in, P2: target})
@@ -634,6 +632,17 @@ func (c *compiler) codeBetween(e *parse.Expr, dest int, jump func(*parse.Expr, i
 	} else {
 		c.codeTarget(and, dest)
 	}
+}
+
+// codeCoalesce codes coalesce(list...).
+func (c *compiler) codeCoalesce(list []*parse.Expr, target int) {
+	end := c.newLabel()
+	c.code(list[0], target)
+	for _, x := range list[1:] {
+		c.emit(vdbe.Op{Opcode: vdbe.OpNotNull, P1: target, P2: end})
+		c.code(x, target)
+	}
+	c.resolveLabel(end)
 }
 
 // codeCase is the TK_CASE case of sqlite3ExprCodeTarget.

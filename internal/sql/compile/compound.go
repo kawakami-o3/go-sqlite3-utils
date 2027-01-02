@@ -55,7 +55,7 @@ func (c *compiler) resolveCompoundOrderBy(q *query) error {
 			if terms[i].col > 0 {
 				continue
 			}
-			col, err := c.orderColumn(skipCollate(it.Expr), arm.cols, i+1)
+			col, err := c.orderColumn(skipCollateAndLikely(it.Expr), arm.cols, i+1)
 			if err != nil {
 				return err
 			}

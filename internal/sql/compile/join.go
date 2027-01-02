@@ -113,7 +113,7 @@ func (q *query) reduceJoin(i int) {
 // of the table of cursor cur is not NULL. With right, for a RIGHT JOIN, no ON
 // clause counts.
 func impliesNonNullRow(e *parse.Expr, cur int, right bool) bool {
-	e = skipCollate(e)
+	e = skipCollateAndLikely(e)
 	if e == nil {
 		return false
 	}

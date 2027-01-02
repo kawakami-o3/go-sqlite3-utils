@@ -678,6 +678,7 @@ func (p *parser) defaultValue(st *ctState, col *ColumnDef) error {
 		return nil
 	}
 	st.hasDefault = true
+	namesToTrueFalse(e)
 	col.Default = e
 	col.HasDefault = e.Op != OpNull
 	return nil
@@ -724,6 +725,19 @@ func constantOrFunction(e *Expr) bool {
 		}
 	}
 	return true
+}
+
+// namesToTrueFalse applies trueFalse to the names in e, which has no columns.
+func namesToTrueFalse(e *Expr) {
+	if e == nil {
+		return
+	}
+	trueFalse(e)
+	namesToTrueFalse(e.Left)
+	namesToTrueFalse(e.Right)
+	for _, x := range e.List {
+		namesToTrueFalse(x)
+	}
 }
 
 // parenExprValue parses LP expr RP and returns the expression.

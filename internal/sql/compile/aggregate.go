@@ -391,10 +391,10 @@ func (c *compiler) groupBy(q *query, o *selOut, a *aggInfo, req planReq, addrEnd
 		if t.col > 0 {
 			// The result column the term is a copy of reads the key.
 			x := q.cols[t.col-1].Expr
-			b := skipCollate(x)
+			b := skipCollateAndLikely(x)
 			for b.Op == opIfNullRow {
 				x = b.Left
-				b = skipCollate(x)
+				b = skipCollateAndLikely(x)
 			}
 			if b.Op != opAggColumn && b.Op != opRegister {
 				toRegister(x, aMem+j)
@@ -577,13 +577,7 @@ func (c *compiler) updateAccumulator(a *aggInfo, regAcc, distinct int) {
 			c.codeDistinct(f.dist, next, args, base)
 		}
 		if needsCollation(f.e) {
-			coll := vdbe.Binary
-			for _, x := range args {
-				if k := c.collSeq(x); k.name != "" {
-					coll, _ = lookupCollation(k.name)
-					break
-				}
-			}
+			coll := c.funcCollation(args)
 			if regHit == 0 && a.nAccumulator > 0 {
 				regHit = c.newReg()
 			}

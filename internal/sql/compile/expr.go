@@ -33,15 +33,25 @@ const ifNullRowCol = -99
 
 // toRegister is sqlite3ExprToRegister.
 func toRegister(e *parse.Expr, reg int) {
-	p := skipCollate(e)
+	p := skipCollateAndLikely(e)
 	orig := *p
 	*p = parse.Expr{Op: opRegister, Left: &orig, Cursor: reg, Flags: orig.Flags & parse.FlagCollate, Pos: orig.Pos, End: orig.End}
 }
 
-// skipCollate is sqlite3ExprSkipCollateAndLikely.
+// skipCollate is sqlite3ExprSkipCollate.
 func skipCollate(e *parse.Expr) *parse.Expr {
 	for e != nil && e.Op == parse.OpCollate {
 		e = e.Left
+	}
+	return e
+}
+
+// skipCollateAndLikely is sqlite3ExprSkipCollateAndLikely: e without the COLLATEs
+// and the calls of likely(), unlikely() and likelihood() around it. Before
+// name resolution a call is not skipped.
+func skipCollateAndLikely(e *parse.Expr) *parse.Expr {
+	for e = skipCollate(e); e != nil && e.Has(parse.FlagUnlikely); e = skipCollate(e) {
+		e = e.List[0]
 	}
 	return e
 }
@@ -352,7 +362,7 @@ func simplifiedAndOr(e *parse.Expr) *parse.Expr {
 
 // truthValue is sqlite3ExprTruthValue.
 func truthValue(e *parse.Expr) bool {
-	return skipCollate(e).Text == "true"
+	return skipCollateAndLikely(e).Text == "true"
 }
 
 // exprEqual is sqlite3ExprCompare reporting equality, used to share
@@ -361,7 +371,7 @@ func exprEqual(a, b *parse.Expr) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Op != b.Op || a.Not != b.Not || len(a.List) != len(b.List) || a.Query != nil {
+	if a.Op != b.Op || a.Not != b.Not || (a.Flags^b.Flags)&parse.FlagDistinct != 0 || len(a.List) != len(b.List) || a.Query != nil {
 		return false
 	}
 	switch a.Op {
