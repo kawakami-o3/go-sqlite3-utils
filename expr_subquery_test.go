@@ -145,7 +145,6 @@ func TestExprSubqueryErrors(t *testing.T) {
 	db := sqlitecli.NewDB(t, flattenSetup)
 	for want, stmts := range map[string][]string{
 		"table-valued functions": {"SELECT 1 IN t(1)"},
-		"WITH in an expression":  {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)

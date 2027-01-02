@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"slices"
 	"strings"
 
@@ -129,7 +130,9 @@ func (c *compiler) codeSub(q *query, i int) error {
 	srcs := q.sources()
 	src := srcs[i]
 	sub := src.sub
-	c.pushDown(srcs, i, q.where)
+	if src.cte == nil || !src.cte.shared() {
+		c.pushDown(srcs, i, q.where)
+	}
 	src.disableUnused()
 	code := func(d *selDest) error {
 		err := c.codeQuery(sub, d)
@@ -157,6 +160,9 @@ func (c *compiler) codeSub(q *query, i int) error {
 		c.jumpHere(co.start - 1)
 		src.co = co
 		return nil
+	}
+	if src.cte != nil && src.cte.shared() {
+		c.setUnsupported(errors.New("unsupported: common table expression whose rows are kept"))
 	}
 	if prior := src.sameView(srcs[:i]); prior != nil {
 		if prior.fill != nil {
@@ -189,7 +195,7 @@ func (c *compiler) codeSub(q *query, i int) error {
 // canBeCoroutine is fromClauseTermCanBeCoroutine: the rows of term i of srcs, a
 // subquery, are read once, in the order they are made.
 func canBeCoroutine(srcs []*source, i int) bool {
-	if srcs[0].leftOfRight() || srcs[i].sameView(srcs[i+1:]) != nil {
+	if t := srcs[i].cte; t != nil && t.shared() && t.Materialize != parse.MaterializeNo || srcs[0].leftOfRight() || srcs[i].sameView(srcs[i+1:]) != nil {
 		return false
 	}
 	return i == 0 || srcs[i].join&(parse.JoinOuter|parse.JoinCross) == 0 &&
@@ -199,11 +205,14 @@ func canBeCoroutine(srcs []*source, i int) bool {
 // sameView is isSelfJoinView: the one of srcs that is the view s is too, with the
 // same rows, or nil. Neither is a co-routine then.
 func (s *source) sameView(srcs []*source) *source {
-	if s.sub.pushed || s.tab.Name == "" {
+	if s.sub.pushed {
 		return nil
 	}
 	for _, o := range srcs {
-		if o.sub != nil && !o.sub.pushed && parse.EqualName(o.tab.Name, s.tab.Name) {
+		switch {
+		case o.sub == nil || o.sub.pushed:
+		case s.cte != nil && o.cte != nil && parse.EqualName(o.cte.Name, s.cte.Name) && o.sub.id == s.sub.id,
+			s.tab.Name != "" && parse.EqualName(o.tab.Name, s.tab.Name):
 			return o
 		}
 	}
@@ -288,7 +297,7 @@ func tableConst(e *parse.Expr, cur int) bool {
 // colsRead.
 func (s *source) disableUnused() {
 	sub := s.sub
-	if s.subCorrelated || sub.merged() {
+	if s.subCorrelated || s.cte != nil || sub.merged() {
 		return
 	}
 	for p := sub; p != nil; p = p.prior {

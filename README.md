@@ -15,9 +15,11 @@ Views and subqueries in `FROM` can be read, merged with the query around them
 or run as co-routines as `sqlite3` would. So can inner and outer joins of
 tables, views and subqueries, also in parentheses. `(SELECT ...)` and `EXISTS`
 work in expressions, `IN (SELECT ...)` and `IN table` too, and may read the
-query around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`.
-What is not implemented yet (`WITH`, indexes on expressions, `WITHOUT ROWID`
-tables, WAL databases, ...) returns an error starting with "unsupported:" and
+query around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`, and
+`WITH` before a `SELECT`, but for tables that are recursive or whose rows
+`sqlite3` would keep for several uses.
+What is not implemented yet (recursive `WITH`, indexes on expressions,
+`WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with "unsupported:" and
 leaves the file unchanged.
 
 `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work as in `sqlite3`: a statement

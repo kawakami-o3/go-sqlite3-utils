@@ -528,6 +528,8 @@ CREATE VIEW v7 AS SELECT a, b, c FROM t7 ORDER BY b DESC LIMIT 4;
 type joinGen struct {
 	*rand.Rand
 	left, sub, nest, exists, right bool
+	// with are the common table expressions made of subqueries, or nil.
+	with *[]string
 }
 
 // source is a view or subquery with columns a, b and c.
@@ -559,6 +561,11 @@ func (g joinGen) source() string {
 		s = "SELECT a, b, c FROM t7 UNION ALL SELECT x.b, y.c, x.a FROM t1 x JOIN t2 y ON x.c = y.c UNION ALL SELECT b, c, a FROM t1 WHERE a = 1"
 	}
 	s += g.pick("", "", "", "", " ORDER BY b", " ORDER BY a DESC, c", " ORDER BY 1 LIMIT 3")
+	if g.with != nil && g.Intn(5) > 0 {
+		name := fmt.Sprint("q", len(*g.with))
+		*g.with = append(*g.with, name+g.pick(" AS ", " AS NOT MATERIALIZED ")+"("+s+")")
+		return name
+	}
 	return "(" + s + ")"
 }
 

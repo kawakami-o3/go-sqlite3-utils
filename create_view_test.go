@@ -95,7 +95,7 @@ func TestCreateViewRefused(t *testing.T) {
 	t.Parallel()
 	db := sqlitecli.NewDB(t, createViewSetup)
 	for _, c := range []struct{ sql, want string }{
-		{"CREATE TEMP VIEW x AS SELECT 1", "TEMP"}, {"CREATE VIEW temp.t AS SELECT 1", "TEMP"}, {"CREATE VIEW x AS WITH q AS (SELECT 1) SELECT * FROM q", "simple SELECT"},
+		{"CREATE TEMP VIEW x AS SELECT 1", "TEMP"}, {"CREATE VIEW temp.t AS SELECT 1", "TEMP"},
 		{"SELECT ?0", "bound parameters"},
 	} {
 		expectRefused(t, db, c.sql, c.want)

@@ -51,13 +51,13 @@ func (p *parser) insertStmt() (Stmt, error) {
 			return nil, err
 		}
 	}
-	switch t := p.peek(); {
-	case t.Keyword("DEFAULT"):
+	switch {
+	case p.peek().Keyword("DEFAULT"):
 		p.pos++
 		if !p.acceptKeyword("VALUES") {
 			return nil, p.syntaxError()
 		}
-	case t.Keyword("SELECT") || t.Keyword("VALUES"):
+	case p.atSelect():
 		// with insert_cmd INTO xfullname idlist_opt stay on the stack
 		// below the select.
 		p.stk += stkInsertSelect
@@ -67,10 +67,9 @@ func (p *parser) insertStmt() (Stmt, error) {
 			return nil, err
 		}
 		if ins.Select = s.(*Select); ins.Select.Values && ins.Select.Prior == nil {
+			// As in sqlite3, the row does not see a WITH in front of it.
 			ins.Values, ins.Select = exprsOf(ins.Select.Columns), nil
 		}
-	case t.Keyword("WITH"):
-		return nil, unsupportedf("WITH")
 	default:
 		return nil, p.syntaxError()
 	}

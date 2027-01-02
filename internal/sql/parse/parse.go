@@ -17,6 +17,9 @@ type Explain struct{ Stmt Stmt }
 // terms] [HAVING expr] [ORDER BY terms] [LIMIT ...]`, or a row of VALUES. A
 // compound SELECT is its last one, with the ORDER BY and LIMIT of all of it.
 type Select struct {
+	// With is the WITH clause in front of it, or nil. All of a compound SELECT
+	// sees that of its last one.
+	With *With
 	// Prior is the SELECT to the left of the operator Op ("UNION ALL"), which
 	// may be a compound too, or nil.
 	Prior *Select
@@ -76,7 +79,8 @@ func (s *Select) EachExpr(f func(e *Expr)) {
 }
 
 // EachSelect calls f for s and the SELECTs in it, in the order of
-// sqlite3WalkSelect.
+// sqlite3WalkSelect. Those of a WITH clause come after the ON clauses, as in
+// fixSelectCb.
 func (s *Select) EachSelect(f func(s *Select)) {
 	f(s)
 	each := func(e *Expr) {
@@ -84,6 +88,11 @@ func (s *Select) EachSelect(f func(s *Select)) {
 	}
 	for _, t := range s.From {
 		each(t.On)
+	}
+	if s.With != nil {
+		for _, t := range s.With.Tables {
+			t.Select.EachSelect(f)
+		}
 	}
 	s.EachExpr(each)
 	for _, t := range s.From {
@@ -207,6 +216,8 @@ type parser struct {
 	vars *variables
 	// nSelect counts the SELECTs and VALUES read.
 	nSelect int
+	// hasWith is set once a WITH clause has named a table (bHasWith).
+	hasWith bool
 	// coroutines are those of the rows of VALUES, and coder codes them.
 	coroutines []*TableRef
 	coder      RowCoder
@@ -389,6 +400,15 @@ func (p *parser) statement() (Stmt, error) {
 	switch t := p.peek(); {
 	case t.Keyword("SELECT") || t.Keyword("VALUES"):
 		return p.selectStmt()
+	case t.Keyword("WITH"):
+		w, stk, err := p.with()
+		if err != nil {
+			return nil, err
+		}
+		if t := p.peek(); slices.ContainsFunc([]string{"INSERT", "REPLACE", "UPDATE", "DELETE"}, t.Keyword) {
+			return nil, unsupportedf("WITH before %s", UpperName(t.Text))
+		}
+		return p.withSelect(w, stk)
 	case t.Keyword("CREATE"):
 		if n := p.toks[p.pos+1]; n.Keyword("INDEX") || n.Keyword("UNIQUE") {
 			return p.createIndex()
@@ -431,8 +451,20 @@ func (p *parser) compoundOp() string {
 	return ""
 }
 
-// selectStmt parses a SELECT or VALUES, simple or compound.
+// selectStmt parses a SELECT or VALUES, simple or compound, with its WITH
+// clause.
 func (p *parser) selectStmt() (Stmt, error) {
+	if !p.peek().Keyword("WITH") {
+		return p.selectNoWith()
+	}
+	w, stk, err := p.with()
+	if err != nil {
+		return nil, err
+	}
+	return p.withSelect(w, stk)
+}
+
+func (p *parser) selectNoWith() (Stmt, error) {
 	sel, err := p.oneSelect()
 	if err != nil {
 		return nil, err

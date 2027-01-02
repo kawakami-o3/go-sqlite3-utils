@@ -21,7 +21,7 @@ func (c *compiler) flatten(q *query) error {
 		if len(src.tab.Columns) != len(sub.cols) {
 			return errViewColumns(src.tab, len(sub.cols))
 		}
-		if sub.isAgg {
+		if sub.isAgg || src.cte != nil && src.cte.Materialize == parse.MaterializeYes {
 			continue
 		}
 		// An ORDER BY under another, or in a join, does nothing
@@ -96,7 +96,7 @@ func canFlattenCompound(q, sub *query) bool {
 // becomes the sum of the counts of its queries.
 func (c *compiler) countOfView(q *query) {
 	if !q.isAgg || q.rest != nil || len(q.cols) != 1 || q.where != nil || q.having != nil || q.group != nil || q.terms != nil ||
-		q.correlated || q.sub == nil || q.sub.prior == nil || q.sub.merged() {
+		q.correlated || q.sub == nil || q.sub.prior == nil || q.cte != nil || q.sub.merged() {
 		return
 	}
 	if e := q.cols[0].Expr; e.Op != parse.OpFunction || !e.Has(parse.FlagAgg) || parse.FoldName(e.Text) != "count" || len(e.List) != 0 {

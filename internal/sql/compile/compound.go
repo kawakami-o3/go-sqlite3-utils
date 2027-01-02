@@ -32,7 +32,7 @@ func orderedByCollate(s *parse.Select) bool {
 func selectAll(s *parse.Select) *parse.Select {
 	outer, inner := *s, *s
 	inner.GroupBy, inner.Having, inner.OrderBy, inner.Limit = nil, nil, nil, nil
-	outer.Prior, outer.Op, outer.Where = nil, "", nil
+	outer.With, outer.Prior, outer.Op, outer.Where = nil, nil, "", nil
 	outer.Columns, outer.From = []parse.ResultColumn{{Star: true}}, []*parse.TableRef{{Sub: &inner}}
 	return &outer
 }

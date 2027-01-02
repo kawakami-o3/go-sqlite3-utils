@@ -1116,9 +1116,6 @@ func (p *parser) subquery(op Op, pos int) (*Expr, error) {
 
 // parenSelect parses select RP.
 func (p *parser) parenSelect() (*Select, error) {
-	if t := p.peek(); t.Keyword("WITH") {
-		return nil, fmt.Errorf("unsupported: %s in an expression", UpperName(t.Text))
-	}
 	s, err := p.selectStmt()
 	if err != nil {
 		return nil, err

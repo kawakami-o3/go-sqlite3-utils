@@ -153,6 +153,7 @@ func (q *query) CopyQuery() parse.Query {
 	c.terms, c.group = copyTerms(q.terms), copyTerms(q.group)
 	if q.sub != nil {
 		c.sub = q.sub.CopyQuery().(*query)
+		c.source.copied()
 	}
 	c.rest = slices.Clone(q.rest)
 	for i, src := range c.rest {
@@ -160,6 +161,7 @@ func (q *query) CopyQuery() parse.Query {
 		n.colsRead = maps.Clone(src.colsRead)
 		if src.sub != nil {
 			n.sub = src.sub.CopyQuery().(*query)
+			n.copied()
 		}
 		c.rest[i] = &n
 	}
