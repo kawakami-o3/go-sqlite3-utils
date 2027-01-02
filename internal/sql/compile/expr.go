@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/function"
@@ -56,7 +55,7 @@ func skipCollateAndLikely(e *parse.Expr) *parse.Expr {
 	return e
 }
 
-var errRowValue = errors.New("row value misused")
+var errRowValue = parse.ErrRowValue
 
 // vectorSize is sqlite3ExprVectorSize: the number of elements of a row
 // value, and 1 for any other expression.

@@ -111,6 +111,9 @@ const (
 	// FlagUnlikely marks a resolved call of likely(), unlikely() or
 	// likelihood() (sqlite3's EP_Unlikely).
 	FlagUnlikely
+	// FlagPure marks a resolved call in the definition of an index, which
+	// runs as OP_PureFunc.
+	FlagPure
 
 	// FlagsON are the marks of an ON clause.
 	FlagsON = FlagOuterON | FlagInnerON

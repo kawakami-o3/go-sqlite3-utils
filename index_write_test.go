@@ -129,7 +129,6 @@ func TestIndexWritesRefused(t *testing.T) {
 		{"INSERT INTO x VALUES(1, 2)", "on expressions"},
 		{"UPDATE x SET a = 1", "on expressions"},
 		{"DELETE FROM x WHERE a = 1", "on expressions"},
-		{"INSERT INTO p VALUES(1, 2)", "partial"},
 		{"UPDATE p SET a = 1", "partial"},
 		{"DELETE FROM p WHERE rowid = 1", "partial"},
 		{"INSERT INTO o VALUES(1, 2)", "ON CONFLICT"},
@@ -147,7 +146,7 @@ func TestIndexWritesRefused(t *testing.T) {
 	runWriteCase(t, writeCase{name: "rowid", setup: setup, stmts: []string{"UPDATE r SET z = 1 WHERE a = 1", "UPDATE r SET b = 1 WHERE a > 1 AND z > 1",
 		"DELETE FROM r WHERE a IN (1, 9)", "DELETE FROM r WHERE a = 2 OR a = 3", "DELETE FROM r WHERE a > 0 AND z > 1", "DELETE FROM t WHERE a = 1 AND b = 3",
 		"UPDATE r SET z = 1 WHERE a > 0", "DELETE FROM r WHERE rowid < 1 OR a > 5", "DELETE FROM r WHERE a > 0 AND b = 1"}})
-	runWriteCase(t, writeCase{name: "clear", setup: setup, stmts: []string{"DELETE FROM x", "DELETE FROM p", "DELETE FROM o", "DELETE FROM t WHERE c = 2", "DELETE FROM t WHERE c = 3"}})
+	runWriteCase(t, writeCase{name: "clear", setup: setup, stmts: []string{"DELETE FROM x", "INSERT INTO p VALUES(1, 2), (3, 1)", "DELETE FROM p", "DELETE FROM o", "DELETE FROM t WHERE c = 2", "DELETE FROM t WHERE c = 3"}})
 }
 
 // indexScript makes a random schema and statements for it.

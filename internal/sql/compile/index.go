@@ -15,10 +15,10 @@ import (
 // plus 1 + i.
 
 // writeIndexes tells whether a statement (as "UPDATE of") can keep the
-// indexes of t in step: not those on expressions and partial ones. With
-// statistics, whose costs plan does not know, it is refused too when sqlite3
-// could use an index to find the rows of its WHERE, one with a column that
-// the WHERE mentions (maybe a skip-scan).
+// indexes of t in step: not those on expressions, and partial ones only for an
+// INSERT. With statistics, whose costs plan does not know, it is refused too
+// when sqlite3 could use an index to find the rows of its WHERE, one with a
+// column that the WHERE mentions (maybe a skip-scan).
 func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string) error {
 	mentioned := map[int]bool{}
 	var walk func(e *parse.Expr)
@@ -43,7 +43,7 @@ func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string)
 		walk(where)
 	}
 	for _, ix := range t.Indexes {
-		if ix.Opaque {
+		if ix.Opaque || ix.Where != nil && verb != "INSERT into" {
 			return fmt.Errorf("unsupported: %s a table with an index on expressions or a partial index", verb)
 		}
 		if slices.ContainsFunc(ix.Cols, func(i int) bool { return mentioned[i] }) {
@@ -137,6 +137,12 @@ func (c *compiler) prepareIndexes(t *schema.Table, cur int, regs []int, regRowid
 		}
 		done = true
 		c.emit(vdbe.Op{Opcode: vdbe.OpNoop, Comment: "prep index"})
+		ok := c.newLabel()
+		if ix.Where != nil {
+			// The record stays NULL for a row that is not in the index.
+			c.emit(vdbe.Op{Opcode: vdbe.OpNull, P2: reg})
+			c.indexWhere(t, ix, -1, regRowid, ok)
+		}
 		for k, col := range ix.Cols {
 			if col == t.RowidAlias {
 				c.emit(vdbe.Op{Opcode: vdbe.OpIntCopy, P1: regRowid, P2: reg + 1 + k})
@@ -148,9 +154,9 @@ func (c *compiler) prepareIndexes(t *schema.Table, cur int, regs []int, regRowid
 		c.emit(vdbe.Op{Opcode: vdbe.OpIntCopy, P1: regRowid, P2: reg + 1 + nKey})
 		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: reg + 1, P2: nKey + 1, P3: reg})
 		if !ix.Unique {
+			c.resolveLabel(ok)
 			continue
 		}
-		ok := c.newLabel()
 		c.emit(vdbe.Op{Opcode: vdbe.OpNoConflict, P1: cur + 1 + i, P2: ok, P3: reg + 1, P4: nKey})
 		if regOld != 0 {
 			// The entry of the row itself is no conflict.
@@ -165,6 +171,28 @@ func (c *compiler) prepareIndexes(t *schema.Table, cur int, regs []int, regRowid
 		return ""
 	}
 	return aff
+}
+
+// indexWhere codes the WHERE of the partial index ix on t: a jump to dest if it
+// is false or NULL for the row of the cursor cur, or for that in the registers
+// from regRow on, its rowid first, if regRow is not 0.
+func (c *compiler) indexWhere(t *schema.Table, ix *schema.Index, cur, regRow, dest int) {
+	saved, outer := c.scope, c.outer
+	c.scope, c.outer = scope{source: source{tab: t, tabName: t.Name, cur: cur}}, nil
+	e := ix.Where.Copy()
+	err := (&resolver{c: c, self: true}).resolve(e)
+	c.scope, c.outer = saved, outer
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "unsupported:") {
+			c.refuseAfterErrors(err)
+		} else {
+			c.fail(err)
+		}
+		return
+	}
+	c.selfRef, c.regRow = true, regRow
+	c.ifFalse(e, dest, vdbe.JumpIfNull)
+	c.selfRef, c.regRow = false, 0
 }
 
 // uniqueConstraint is sqlite3UniqueConstraint.
@@ -184,6 +212,9 @@ func (c *compiler) uniqueConstraint(t *schema.Table, ix *schema.Index) {
 func (c *compiler) insertIndexes(t *schema.Table, cur int, regs []int, p5 uint16) {
 	for i, ix := range t.Indexes {
 		if regs[i] != 0 {
+			if ix.Where != nil {
+				c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regs[i], P2: c.addr() + 2})
+			}
 			c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: cur + 1 + i, P2: regs[i], P3: regs[i] + 1, P4: indexKeyLen(ix), P5: p5})
 		}
 	}

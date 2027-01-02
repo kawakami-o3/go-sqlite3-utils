@@ -174,10 +174,13 @@ type Table struct {
 type Index struct {
 	Name    string
 	Columns []string // indexed columns, in order
-	// Opaque is set for one on expressions, partial, or whose definition
-	// was not read. The fields below do not describe it.
+	// Opaque is set for one on expressions or whose definition was not
+	// read. The fields below do not describe it.
 	Opaque bool
-	Root   uint32
+	// Where is the WHERE of a partial index as it was parsed, its names
+	// not resolved, or nil.
+	Where *parse.Expr
+	Root  uint32
 	// Cols are the numbers of the indexed columns, Colls their collations
 	// and Desc whether each is in descending order. The rowid follows them
 	// in an entry.
@@ -195,6 +198,10 @@ type Index struct {
 	// the rowid's aside.
 	Covering bool
 }
+
+// Unread reports whether what reads the index, or finds its entries, is not
+// implemented: it is opaque or partial.
+func (x *Index) Unread() bool { return x.Opaque || x.Where != nil }
 
 // addIndex puts x at the head of the list of the table's indexes.
 func (t *Table) addIndex(x *Index) {
@@ -663,7 +670,7 @@ func lower(b byte) byte {
 
 // newIndex is the index on t of a CREATE INDEX (sqlite3CreateIndex).
 func newIndex(t *Table, name string, ci *parse.CreateIndex, root uint32, unique, format4 bool) *Index {
-	x := &Index{Name: name, Columns: ci.Columns, Opaque: ci.Opaque, Root: root, Unique: unique, UniqNotNull: unique}
+	x := &Index{Name: name, Columns: ci.Columns, Opaque: ci.Opaque, Where: ci.Where, Root: root, Unique: unique, UniqNotNull: unique}
 	if x.Opaque || t.Columns == nil {
 		x.Opaque = true
 		return x

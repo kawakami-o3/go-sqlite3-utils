@@ -204,13 +204,12 @@ func (p *parser) createIndex() (*CreateIndex, error) {
 	}
 	ci.Columns = ci.terms.names
 	if p.acceptKeyword("WHERE") {
-		ci.Opaque = true
-		ci.where, err = p.sub(13, func() (*Expr, error) { return p.expr(precOr) })
+		ci.Where, err = p.sub(13, func() (*Expr, error) { return p.expr(precOr) })
 		if err != nil {
 			if !p.loading || Reportable(err) {
 				return nil, err
 			}
-			ci.where = nil
+			ci.Where, ci.Opaque = nil, true
 			return ci, nil
 		}
 	}
@@ -253,7 +252,7 @@ func (ci *CreateIndex) CheckNew(table string, hasColumn func(string) bool, colla
 
 func (ci *CreateIndex) check(r *selfResolver, collate func(string) string) error {
 	r.in = inWhere
-	r.resolve(ci.where)
+	r.resolve(ci.Where)
 	r.rowid, r.in = false, inIndex
 	for i, x := range ci.terms.exprs {
 		r.resolve(stringToID(x))
@@ -771,6 +770,9 @@ const (
 	inCheck     = "CHECK constraints"
 )
 
+// ErrRowValue is for a row value where one value, or one of another size, goes.
+var ErrRowValue = errors.New("row value misused")
+
 // selfResolver finds the errors in the names of an expression over the
 // columns of one table (sqlite3ResolveSelfReference). It stops at a
 // function it does not know enough of, as if there were no error in it or
@@ -819,6 +821,22 @@ func (r *selfResolver) walk(x *Expr) (stop, sure bool) {
 		}
 		if right.Op == OpID && right.Table == "" && r.name(right) {
 			return true, true
+		}
+	}
+	size := func(x *Expr) int {
+		if x.Op == OpVector {
+			return len(x.List)
+		}
+		return 1
+	}
+	switch x.Op {
+	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIs, OpIsNot:
+		if size(x.Left) != size(x.Right) {
+			r.err = ErrRowValue
+		}
+	case OpBetween:
+		if n := size(x.Left); n != size(x.List[0]) || n != size(x.List[1]) {
+			r.err = ErrRowValue
 		}
 	}
 	if r.err != nil {
@@ -880,8 +898,10 @@ func (r *selfResolver) function(x *Expr) (sure bool) {
 			kind = "window"
 		}
 		r.err = fmt.Errorf("misuse of %s function %s()", kind, x.Text)
-	case ok && (def.Kind != function.Scalar || EqualName(x.Text, "likelihood")):
+	case ok && def.Kind != function.Scalar:
 		return false
+	case ok && EqualName(x.Text, "likelihood") && !IsProbability(x.List[1]):
+		r.err = errors.New("second argument to likelihood() must be a constant between 0.0 and 1.0")
 	case ok && r.in != inCheck && !function.Deterministic(x.Text, n):
 		r.err = fmt.Errorf("non-deterministic functions prohibited in %s", r.in)
 	case !ok && exists:
@@ -894,6 +914,16 @@ func (r *selfResolver) function(x *Expr) (sure bool) {
 	// An error in the arguments does not end the walk.
 	_, sure = r.walkList(x.List)
 	return sure
+}
+
+// IsProbability is whether exprProbability takes e: a literal with a
+// decimal point or an exponent, up to 1.0.
+func IsProbability(e *Expr) bool {
+	if e.Op != OpFloat {
+		return false
+	}
+	v, err := strconv.ParseFloat(e.Text, 64)
+	return err == nil && v <= 1
 }
 
 // isRowidName is sqlite3IsRowid.

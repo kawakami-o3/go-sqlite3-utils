@@ -62,6 +62,7 @@ const (
 	OpIfNot
 	OpCast
 	OpFunction
+	OpPureFunc
 	OpSeekRowid
 	OpSeekGE
 	OpSeekGT
@@ -203,6 +204,7 @@ var opNames = [...]string{
 	OpIfNot:         "IfNot",
 	OpCast:          "Cast",
 	OpFunction:      "Function",
+	OpPureFunc:      "PureFunc",
 	OpSeekRowid:     "SeekRowid",
 	OpSeekGE:        "SeekGE",
 	OpSeekGT:        "SeekGT",
@@ -347,7 +349,7 @@ func MayAbort(ops []Op) bool {
 	const oeAbort = 2
 	for _, op := range ops {
 		switch op.Opcode {
-		case OpFunction, OpParseSchema:
+		case OpFunction, OpPureFunc, OpParseSchema:
 			return true
 		case OpHalt, OpHaltIfNull:
 			if op.P1 != 0 && op.P2 == oeAbort {
@@ -964,7 +966,7 @@ func (vm *VM) step() (bool, error) {
 			}
 		case OpCast:
 			vm.regs[op.P1] = Cast(vm.regs[op.P1], Affinity(op.P2))
-		case OpFunction:
+		case OpFunction, OpPureFunc:
 			f := op.P4.(*Func)
 			v, err := f.Call(vm.regs[op.P2:op.P2+int(op.P5)], vm.funcColl())
 			if err != nil {

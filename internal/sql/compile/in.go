@@ -169,7 +169,7 @@ func (c *compiler) inCandidate(e *parse.Expr, q *query, loop bool) (kind inKind,
 		}
 	}
 	for _, ix := range q.tab.Indexes {
-		if ix.Opaque {
+		if ix.Unread() {
 			c.unsupported = fmt.Errorf("unsupported: IN with table %s, which has an index on expressions or a partial index", q.tab.Name)
 			return inNoop, nil, nil
 		}
@@ -416,7 +416,8 @@ func (c *compiler) codeINCompare(e *parse.Expr, rLhs int, coll vdbe.Collation, a
 // codeRhsOfIN is sqlite3CodeRhsOfIN: a subroutine, run once, that fills the
 // ephemeral index iTab with the values on the right of the IN e. A list that
 // is not constant and a correlated SELECT are no subroutine, and are read each
-// time. bloom is whether a SELECT may fill a Bloom filter too.
+// time, and so is one in the definition of an index. bloom is whether a SELECT
+// may fill a Bloom filter too.
 //
 // An expression coded before (EP_Subrtn), or copied from one, calls that
 // subroutine and opens a second cursor on its index: the branches of an OR
@@ -426,7 +427,7 @@ func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int, bloom bool) {
 	aff := inAffinity(e)
 	once := -1
 	var sub *inSub
-	if q == nil || !q.correlated {
+	if !c.selfRef && (q == nil || !q.correlated) {
 		s, ok := e.Subrtn.(*inSub)
 		if !ok || s.c != c {
 			s = c.findInSub(q, aff)

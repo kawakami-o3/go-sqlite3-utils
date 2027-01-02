@@ -104,6 +104,15 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			}
 			return reg
 		}
+		if c.regRow != 0 && e.Op == parse.OpColumn {
+			reg := c.regRow + 1 + e.ColIdx
+			if affinity(e) != byte(vdbe.AffReal) {
+				return reg
+			}
+			c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: reg, P2: target})
+			c.emit(vdbe.Op{Opcode: vdbe.OpRealAffinity, P1: target})
+			return target
+		}
 		c.codeColumnOf(e, target)
 	case parse.OpInteger:
 		c.codeInteger(e, false, target)
@@ -233,7 +242,11 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			c.emit(vdbe.Op{Opcode: vdbe.OpCollSeq, P4: c.funcCollation(e.List)})
 		}
 		f := vdbe.FindFunc(parse.FoldName(e.Text), n)
-		c.emit(vdbe.Op{Opcode: vdbe.OpFunction, P2: r1, P3: target, P4: f, P5: uint16(n)})
+		op := vdbe.OpFunction
+		if e.Has(parse.FlagPure) {
+			op = vdbe.OpPureFunc
+		}
+		c.emit(vdbe.Op{Opcode: op, P2: r1, P3: target, P4: f, P5: uint16(n)})
 	case opCoalesce:
 		c.codeCoalesce(e.List, target)
 	case parse.OpBetween:
