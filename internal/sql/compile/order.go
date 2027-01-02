@@ -68,7 +68,7 @@ func (c *compiler) resolveOrderGroupBy(items []parse.OrderTerm, cols []parse.Res
 		t := &terms[i]
 		t.e = it.Expr
 		t.flags = orderFlags(it)
-		e2 := skipCollate(t.e)
+		e2 := skipCollateAndLikely(t.e)
 		if clause == "ORDER" {
 			if t.col = asName(e2, cols); t.col > 0 {
 				continue

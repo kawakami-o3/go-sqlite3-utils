@@ -962,7 +962,7 @@ func (vm *VM) step() (bool, error) {
 			vm.regs[op.P1] = Cast(vm.regs[op.P1], Affinity(op.P2))
 		case OpFunction:
 			f := op.P4.(*Func)
-			v, err := f.Call(vm.regs[op.P2 : op.P2+int(op.P5)])
+			v, err := f.Call(vm.regs[op.P2:op.P2+int(op.P5)], vm.funcColl())
 			if err != nil {
 				return false, err
 			}
@@ -1102,12 +1102,6 @@ func copyValue(v record.Value) record.Value {
 		v.Bytes = append([]byte(nil), v.Bytes...)
 	}
 	return v
-}
-
-// Func is a built-in SQL function called by OP_Function.
-type Func struct {
-	Name string
-	Call func(args []record.Value) (record.Value, error)
 }
 
 // seekRowidKey is the key conversion of OP_SeekRowid: ok is false when the

@@ -997,7 +997,7 @@ func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
 	// any index may let sqlite3 scan that index in order.
 	orderCols := map[string]bool{}
 	ordered := func(e *parse.Expr) {
-		if x := skipCollate(e); x.Op == parse.OpColumn && x.Cursor == src.cur && x.ColIdx >= 0 {
+		if x := skipCollateAndLikely(e); x.Op == parse.OpColumn && x.Cursor == src.cur && x.ColIdx >= 0 {
 			orderCols[parse.FoldName(src.tab.Columns[x.ColIdx].Name)] = true
 		}
 	}

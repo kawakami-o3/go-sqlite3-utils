@@ -155,20 +155,15 @@ func (v *viewInfo) compiler(s *parse.Select) *compiler {
 	return c
 }
 
-// skipCollateAndLikely is sqlite3ExprSkipCollateAndLikely: e without the
-// COLLATEs and the calls of likely(), unlikely() and likelihood() around it.
-func skipCollateAndLikely(e *parse.Expr) *parse.Expr {
+// namedExpr is skipCollateAndLikely for the expression of a column that is not
+// resolved yet: sqlite3 names the columns of a view after that.
+func namedExpr(e *parse.Expr) *parse.Expr {
 	for {
 		e = skipCollate(e)
-		if e == nil || e.Op != parse.OpFunction || len(e.List) == 0 {
+		if e == nil || e.Op != parse.OpFunction || len(e.List) == 0 || inlineFunc(parse.FoldName(e.Text)) != inlineLikely {
 			return e
 		}
-		switch parse.FoldName(e.Text) {
-		case "likely", "unlikely", "likelihood":
-			e = e.List[0]
-		default:
-			return e
-		}
+		e = e.List[0]
 	}
 }
 
@@ -181,7 +176,7 @@ func viewColumnNames(cols []parse.ResultColumn, nested []nestedColumn) []string 
 	taken := map[string]int{}
 	for i, rc := range cols {
 		if rc.Alias == "" {
-			rc.Expr = skipCollateAndLikely(rc.Expr)
+			rc.Expr = namedExpr(rc.Expr)
 		}
 		name := columnName(rc)
 		if rc.Alias == "" && rc.Expr.Op == parse.OpID {

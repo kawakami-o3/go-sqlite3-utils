@@ -34,6 +34,10 @@ type term struct {
 	// termIsEquivalence accepts, on the term and on its commuted copy.
 	equiv bool
 
+	// truthProb is the LogEst of the probability that likely(), unlikely() or
+	// likelihood() gives the term, at most 0, or 1.
+	truthProb int
+
 	// What exprAnalyze records for exprAnalyzeOrTerm:
 	leftCol bool // leftCursor is set: the left side is a column, of any table
 	allowed bool // allowedOp(op) held when the term was analyzed
@@ -273,21 +277,37 @@ func (w *whereClause) split(e *parse.Expr) {
 	if w.or {
 		op = parse.OpOr
 	}
-	if p := skipCollate(e); p.Op == op {
+	if p := skipCollateAndLikely(e); p.Op == op {
 		w.split(p.Left)
 		w.split(p.Right)
 		return
 	}
 	// whereClauseInsert stores the term without a COLLATE on top.
-	w.terms = append(w.terms, term{e: skipCollate(e), parent: -1})
+	w.terms = append(w.terms, term{e: skipCollateAndLikely(e), parent: -1, truthProb: truthProb(e)})
 	w.nBase = len(w.terms)
+}
+
+// truthProb is the truthProb of a term for e, as written.
+func truthProb(e *parse.Expr) int {
+	if !e.Has(parse.FlagUnlikely) {
+		return 1
+	}
+	p := 0.9375
+	switch parse.FoldName(e.Text) {
+	case "unlikely":
+		p = 0.0625
+	case "likelihood":
+		p, _, _ = fp.AtoF([]byte(e.List[1].Text))
+	}
+	return logEst(uint64(p*(1<<27))) - logEst(1<<27)
 }
 
 // add inserts a virtual term; with parent >= 0 it is marked as that term's
 // child (markTermAsChild).
 func (w *whereClause) add(e *parse.Expr, parent int) int {
-	w.terms = append(w.terms, term{e: skipCollate(e), virtual: true, parent: parent})
+	w.terms = append(w.terms, term{e: skipCollateAndLikely(e), virtual: true, parent: parent, truthProb: truthProb(e)})
 	if parent >= 0 {
+		w.terms[len(w.terms)-1].truthProb = w.terms[parent].truthProb
 		w.terms[parent].nChild++
 	}
 	return len(w.terms) - 1
@@ -420,7 +440,7 @@ restart:
 			// A term for each element takes the place of this one.
 			for k := range n {
 				x := derived(w.c.newNode(parse.Expr{Op: e.Op, Left: fieldExpr(e.Left, k), Right: fieldExpr(e.Right, k)}), e)
-				w.terms = append(w.terms, term{e: x, parent: -1, slice: true})
+				w.terms = append(w.terms, term{e: x, parent: -1, slice: true, truthProb: 1})
 				w.nBase = len(w.terms)
 				if err := w.analyze(len(w.terms) - 1); err != nil {
 					return err
@@ -478,7 +498,7 @@ restart:
 			break
 		}
 		if alt := simplifiedAndOr(e); alt != e {
-			t.e = skipCollate(alt)
+			t.e = skipCollateAndLikely(alt)
 			goto restart
 		}
 		if err := w.orTerm(i); err != nil {

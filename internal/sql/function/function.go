@@ -9,9 +9,8 @@ import (
 
 // The functions of sqlite3's standard build, as pragma_function_list names
 // them: name/arguments, where -1 is any number, -3 one or more and -4 two
-// or more. Only like and glob can be run; the others are known for the
-// errors sqlite3 reports in a call, and for the statement to be refused
-// after them.
+// or more. Those that cannot be run yet are known for the errors sqlite3
+// reports in a call, and for the statement to be refused after them.
 const (
 	scalarFuncs = "" +
 		"->/2 ->>/2 abs/1 acos/1 acosh/1 asin/1 asinh/1 atan/1 atan2/2 atanh/1 ceil/1 ceiling/1 " +

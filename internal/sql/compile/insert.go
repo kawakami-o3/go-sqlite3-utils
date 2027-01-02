@@ -305,12 +305,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 func (c *compiler) codeDefault(col *schema.Column, reg int) {
 	e := &parse.Expr{Op: parse.OpNull}
 	if col.Default != nil {
-		e = col.Default.Copy()
-		res := &resolver{c: c}
-		if err := res.resolve(e); err != nil {
-			c.fail(err)
-			return
-		}
+		e = col.Default.Copy() // sqlite3 does not resolve it
 	}
 	if c.okConstFactor && exprConst(e, true) {
 		// sqlite3AddDefaultValue stores the expression under a TK_SPAN
@@ -346,28 +341,8 @@ func insertUnsupported(t *schema.Table, ins *parse.Insert, colMap []int, nColumn
 		if col.DefaultUnusable {
 			return fmt.Errorf("unsupported: the DEFAULT of column %s", col.Name)
 		}
-		if f := findFunc(col.Default); f != "" {
-			return fmt.Errorf("unsupported: function %s", f)
-		}
 	}
 	return nil
-}
-
-// findFunc returns the name of a function other than like and glob called
-// in e, or "".
-func findFunc(e *parse.Expr) string {
-	if e == nil {
-		return ""
-	}
-	if e.Op == parse.OpFunction && !parse.EqualName(e.Text, "like") && !parse.EqualName(e.Text, "glob") {
-		return e.Text
-	}
-	for _, x := range append([]*parse.Expr{e.Left, e.Right}, e.List...) {
-		if f := findFunc(x); f != "" {
-			return f
-		}
-	}
-	return ""
 }
 
 // columnIndex is sqlite3ColumnIndex: the column called name, or -1.

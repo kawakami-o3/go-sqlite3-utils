@@ -256,18 +256,13 @@ func (vm *VM) stepAggregate(op *Op) (bool, error) {
 		if vm.regs[op.P3].Type == record.Blob {
 			state = vm.aggs[op.P3]
 		}
-		var coll Collation
-		prev := &vm.prog.Ops[vm.pc-2]
-		if prev.Opcode == OpCollSeq {
-			coll = prev.P4.(Collation)
-		}
-		state, skip := op.P4.(*Aggregate).step(state, vm.regs[op.P2:op.P2+int(op.P5)], coll)
+		state, skip := op.P4.(*Aggregate).step(state, vm.regs[op.P2:op.P2+int(op.P5)], vm.funcColl())
 		if vm.aggs == nil {
 			vm.aggs = map[int]any{}
 		}
 		vm.aggs[op.P3] = state
 		vm.regs[op.P3] = record.BlobValue(nil)
-		if skip && prev.P1 != 0 {
+		if prev := &vm.prog.Ops[vm.pc-2]; skip && prev.P1 != 0 {
 			vm.regs[prev.P1] = intVal(1)
 		}
 	case OpAggFinal:
@@ -313,4 +308,13 @@ func (vm *VM) stepAggregate(op *Op) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// funcColl is sqlite3GetFuncCollSeq: the collation of the OP_CollSeq before
+// the OP_Function or OP_AggStep that runs, or nil if there is none.
+func (vm *VM) funcColl() Collation {
+	if prev := &vm.prog.Ops[vm.pc-2]; prev.Opcode == OpCollSeq {
+		return prev.P4.(Collation)
+	}
+	return nil
 }

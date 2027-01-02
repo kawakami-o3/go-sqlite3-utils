@@ -176,7 +176,7 @@ func (s *Stmt) compile(st parse.Stmt) error {
 		return errors.New("unsupported statement")
 	}
 	if err != nil {
-		if explain && strings.HasPrefix(err.Error(), "no such function: ") {
+		if explain && (strings.HasPrefix(err.Error(), "no such function: ") || strings.HasPrefix(err.Error(), "unknown function: ")) {
 			// The shell is built to accept it in an EXPLAIN
 			// (SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION).
 			return errors.New("unsupported: EXPLAIN with an unknown function")
