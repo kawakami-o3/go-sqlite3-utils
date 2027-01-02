@@ -568,7 +568,6 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	}
 	c.countOfView(q)
 	for _, src := range q.sources() {
-		c.readsDB = c.readsDB || src.tab.Name != ""
 		src.nColUsed = colUsed(q, src.cur)
 	}
 	for i, src := range q.sources() {

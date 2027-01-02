@@ -192,6 +192,7 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 			wi.onePass = onePassMulti
 		}
 		src := l.src
+		c.readsDB = c.readsDB || src.tab.Name != ""
 		switch {
 		case src.sub != nil || (f.orSub || l.indexOnly(wi)) && !src.right() && !src.leftOfRight():
 		case wi.onePass != onePassOff:

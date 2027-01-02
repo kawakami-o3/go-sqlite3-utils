@@ -66,7 +66,7 @@ func comparePlans(t *testing.T, setup string, stmts []string) (n planCounts) {
 		if !slices.Equal(got, want) {
 			t.Errorf("EXPLAIN %s\n got  %v\n want %v\n%s", s, got, want, setup)
 		}
-		if strings.HasPrefix(s, "SELECT") {
+		if slices.Contains(want, "ResultRow") {
 			reads = append(reads, s)
 		} else {
 			writes = append(writes, s)
