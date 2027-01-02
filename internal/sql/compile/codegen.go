@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -112,6 +113,9 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 			c.emit(vdbe.Op{Opcode: vdbe.OpSCopy, P1: reg, P2: target})
 			c.emit(vdbe.Op{Opcode: vdbe.OpRealAffinity, P1: target})
 			return target
+		}
+		if reg := c.codePartial(e, target); reg != 0 {
+			return reg
 		}
 		c.codeColumnOf(e, target)
 	case parse.OpInteger:
@@ -231,6 +235,11 @@ func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 		n := len(e.List)
 		r1 := c.nMem + 1
 		c.nMem += n
+		// The registers of constants are not used again.
+		if !slices.ContainsFunc(e.List[:min(n, 32)], func(a *parse.Expr) bool { return exprConst(a, false) }) {
+			at := c.temps.get(n)
+			defer c.temps.release(at, n)
+		}
 		for i, a := range e.List {
 			if c.okConstFactor && exprConst(a, true) {
 				c.runJustOnce(a, r1+i)

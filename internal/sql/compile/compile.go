@@ -87,6 +87,10 @@ type compiler struct {
 	// with the columns after it, or 0 for the row of a cursor (iSelfTab).
 	selfRef bool
 	regRow  int
+	temps   tempRange
+	// partial are the columns that are constant by the WHERE of a partial index
+	// (pIdxPartExpr).
+	partial []partialColumn
 	// recursive is the table of each term of a FROM clause that reads the
 	// recursive common table expression it is in.
 	recursive map[*parse.TableRef]*schema.Table
@@ -954,8 +958,8 @@ func colUsed(q *query, cur int) int {
 }
 
 // checkIndexes refuses the query q, which reads src, if src has an index on
-// expressions or a partial one, and with statistics, whose costs plan does not
-// know, if sqlite3 might use an index: one that holds every column the query
+// expressions, and with statistics, whose costs plan does not know, if sqlite3
+// might use an index: a partial one, one that holds every column the query
 // reads (a covering index scan), one with a column the WHERE clause mentions
 // (maybe a skip-scan over the columns before it), or one with a column that
 // orders the rows.
@@ -964,8 +968,8 @@ func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
 		return nil
 	}
 	for _, ix := range src.tab.Indexes {
-		if ix.Unread() {
-			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or a partial index", src.tab.Name)
+		if ix.Opaque {
+			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or with a WHERE that is not supported", src.tab.Name)
 		}
 	}
 	if !c.analyzed {
@@ -1048,7 +1052,7 @@ func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
 		for _, n := range ix.Columns {
 			ordered = ordered || orderCols[parse.FoldName(n)]
 		}
-		if covering || mentioned || ordered {
+		if covering || mentioned || ordered || ix.Where != nil {
 			c.refuseAfterErrors(fmt.Errorf("unsupported: query on table %s that could use one of its indexes", src.tab.Name))
 			return nil
 		}

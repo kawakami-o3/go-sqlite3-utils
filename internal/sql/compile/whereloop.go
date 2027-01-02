@@ -687,6 +687,9 @@ func (c *compiler) openLoopIndex(wi *whereInfo, l *whereLevel, covCur int) {
 		op.P5 = vdbe.FlagSeekEq
 	}
 	l.idxCur = op.P1
+	if wi.onePass == onePassOff && !wi.orSub {
+		c.usePartial(l)
+	}
 	c.emit(op)
 }
 
@@ -1037,6 +1040,11 @@ func (c *compiler) indexLoop(w *whereClause, wi *whereInfo, l *whereLevel) {
 	}
 
 	// whereLoopIsOneRow: each combination of IN values has one entry at most.
+	if ix.Where != nil && l.leftJoin == 0 && l.rj == nil {
+		if cond, err := c.indexCondition(l.src.tab, ix, l.src.cur); err == nil {
+			w.applyPartial(cond)
+		}
+	}
 	oneRow := l.in != nil && !bigNull && ix.Unique && nEq == nKey
 	for _, x := range lp.terms[:nEq] {
 		oneRow = oneRow && x.t.e.Op != parse.OpIs && x.t.e.Op != parse.OpIsNull

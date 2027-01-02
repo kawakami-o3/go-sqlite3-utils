@@ -921,15 +921,14 @@ func TestIndexedTables(t *testing.T) {
 		CREATE TABLE e(a, b);
 		CREATE INDEX ee ON e(a + b);
 		INSERT INTO e VALUES (1, 2);
-		CREATE TABLE q(a, b);
-		CREATE INDEX qp ON q(b) WHERE b > 0;
-		INSERT INTO q VALUES (1, 2);
+		CREATE TABLE pt(a, b);
+		CREATE INDEX pb ON pt(b) WHERE b > 0;
+		INSERT INTO pt VALUES (1, 2);
 		CREATE TABLE m(id INTEGER PRIMARY KEY, a, b);
 		CREATE INDEX "m i" ON m("a" COLLATE nocase DESC, b);
 		INSERT INTO m VALUES (1, 'B', 2), (2, 'a', 1);`)
 	refused := []string{
 		"SELECT * FROM e",
-		"SELECT * FROM q",
 	}
 	for _, q := range refused {
 		_, _, err := query(t, db, q)
@@ -941,6 +940,8 @@ func TestIndexedTables(t *testing.T) {
 		"SELECT b FROM t",
 		"SELECT rowid FROM t",
 		"SELECT a FROM t WHERE b > 'b'",
+		"SELECT * FROM pt",
+		"SELECT a FROM pt WHERE b > 0",
 		"SELECT * FROM t WHERE b = 'a'",
 		"SELECT a FROM u",
 		"SELECT * FROM u WHERE a = 1",

@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -90,10 +91,10 @@ func TestPartialIndexErrors(t *testing.T) {
 	}
 	expectRefused(t, db, "CREATE INDEX i ON t(a) WHERE round(a)", "function round")
 	expectRefused(t, db, "CREATE INDEX i ON t(a + 1) WHERE a", "expressions")
-	// What reads the index or changes its entries comes later.
-	db = sqlitecli.NewDB(t, partialTables+partialTable+"CREATE INDEX ta ON t(a) WHERE b; CREATE TABLE o(x); CREATE INDEX ox ON o(x) WHERE x;")
-	for _, s := range []string{"SELECT a FROM t", "UPDATE t SET a = 1", "DELETE FROM t WHERE a = 1", "SELECT 1 IN o", "INSERT INTO src SELECT a, b, c, d, e FROM t"} {
-		expectRefused(t, db, s, "partial index")
+	// With statistics the plan is not known.
+	db = sqlitecli.NewDB(t, partialTables+partialTable+partialFill+"; CREATE INDEX ta ON t(a) WHERE b; ANALYZE;")
+	for _, s := range []string{"SELECT c FROM t WHERE b", "UPDATE t SET a = 1 WHERE b", "DELETE FROM t WHERE b"} {
+		expectRefused(t, db, s, "one of its indexes")
 	}
 }
 
@@ -135,7 +136,7 @@ func TestPartialIndexStored(t *testing.T) {
 	expectRefused(t, db, partialFill, "function round")
 	expectRefused(t, db, "INSERT INTO t(a) VALUES (1)", "function round")
 	// A condition that is not read is not taken for none.
-	for w, want := range map[string]string{"b REGEXP 'x'": "partial index", "b -> 'x'": "function ->"} {
+	for w, want := range map[string]string{"b REGEXP 'x'": "a WHERE that is not supported", "b -> 'x'": "function ->"} {
 		db := sqlitecli.NewDB(t, stored(w))
 		expectRefused(t, db, partialFill, want)
 		expectRefused(t, db, "INSERT INTO t(a) VALUES (1)", want)
@@ -147,10 +148,14 @@ var (
 	partialSeeds = flag.Int("partialseeds", 8, "number of seeds of TestPartialIndexRandom")
 )
 
-// partialStatements makes random indexes on t, and INSERTs into it.
-func partialStatements(rnd *rand.Rand, n int) []string {
+// partialCondition makes a random condition on the columns of the table called
+// tab, or without its name if that is "".
+func partialCondition(rnd *rand.Rand, tab string, depth int) string {
 	pick := func(s ...string) string { return s[rnd.Intn(len(s))] }
-	col := func() string { return pick("a", "b", "c", "d", "e", "id") }
+	if tab != "" {
+		tab += "."
+	}
+	col := func() string { return tab + pick("a", "b", "c", "d", "e", "id") }
 	val := func() string {
 		return pick("1", "2", "-3", "0", "NULL", "'b'", "'ABC'", "'12'", "2.5", "7.0", "x'61'", "''")
 	}
@@ -163,7 +168,7 @@ func partialStatements(rnd *rand.Rand, n int) []string {
 			case 2:
 				return "NOT " + cond(depth-1)
 			case 3:
-				return pick("likely", "unlikely", "abs", "coalesce") + "(" + cond(depth-1) + ")"
+				return pick("likely(", "unlikely(", "abs(", "coalesce(NULL, ") + cond(depth-1) + ")"
 			case 4:
 				return "CASE WHEN " + cond(depth-1) + " THEN " + cond(depth-1) + " ELSE " + val() + " END"
 			}
@@ -171,15 +176,34 @@ func partialStatements(rnd *rand.Rand, n int) []string {
 		return pick(col()+pick(" = ", " <> ", " < ", " >= ", " IS ", " IS NOT ")+pick(val(), col()), col()+pick(" IS NULL", " IS NOT NULL", " IS TRUE"), col()+pick(" IN (", " NOT IN (")+val()+", "+pick(val(), col())+", "+val()+", "+val()+")",
 			col()+" BETWEEN "+val()+" AND "+val(), pick("lower", "length", "typeof", "-", "trim")+"("+col()+")"+pick(" > ", " = ")+val(), col()+" LIKE 'a%'", col(), val(), "("+col()+", "+col()+") "+pick("=", "<")+" ("+val()+", "+val()+")")
 	}
+	return cond(depth)
+}
+
+// partialStatements makes random indexes on t, and changes its rows.
+func partialStatements(rnd *rand.Rand, n int) []string {
+	pick := func(s ...string) string { return s[rnd.Intn(len(s))] }
+	col := func() string { return pick("a", "b", "c", "d", "e", "id") }
+	val := func() string {
+		return pick("1", "2", "-3", "0", "NULL", "'b'", "'ABC'", "'12'", "2.5", "7.0", "x'61'", "''")
+	}
+	var conds []string
+	where := func() string {
+		if len(conds) == 0 || rnd.Intn(3) == 0 {
+			return partialCondition(rnd, "", 1)
+		}
+		return conds[rnd.Intn(len(conds))] + pick("", "", " AND "+partialCondition(rnd, "", 0), " AND "+partialCondition(rnd, "", 0), " OR "+partialCondition(rnd, "", 0))
+	}
 	var stmts []string
 	for i := range n {
-		switch rnd.Intn(3) {
+		switch rnd.Intn(6) {
 		case 0:
+			cond := partialCondition(rnd, "", 2)
+			conds = append(conds, "("+cond+")")
 			cols := []string{col()}
 			if c := col(); c != cols[0] && rnd.Intn(2) == 0 {
 				cols = append(cols, c)
 			}
-			stmts = append(stmts, fmt.Sprintf("CREATE %sINDEX x%d ON t(%s%s) WHERE %s", pick("", "", "UNIQUE "), i, strings.Join(cols, ", "), pick("", "", " DESC", " COLLATE nocase"), strings.ReplaceAll(cond(2), "coalesce(", "coalesce(NULL, ")))
+			stmts = append(stmts, fmt.Sprintf("CREATE %sINDEX x%d ON t(%s%s) WHERE %s", pick("", "", "UNIQUE "), i, strings.Join(cols, ", "), pick("", "", " DESC", " COLLATE nocase"), cond))
 		case 1:
 			row := func() string {
 				return "(" + val() + ", " + val() + ", " + val() + ", " + val() + ", " + val() + ")"
@@ -189,6 +213,15 @@ func partialStatements(rnd *rand.Rand, n int) []string {
 				s += ", " + row()
 			}
 			stmts = append(stmts, s)
+		case 2:
+			stmts = append(stmts, "DELETE FROM t WHERE "+where())
+		case 3, 4:
+			set := col()
+			s := "UPDATE t SET " + set + " = " + pick(val(), "a", "b || 'x'", "c", "d", "id + 20", "-id")
+			if c := col(); c != set && rnd.Intn(2) == 0 {
+				s += ", " + c + " = " + pick(val(), "b", "e", "id + 30")
+			}
+			stmts = append(stmts, s+" WHERE "+where())
 		default:
 			stmts = append(stmts, partialFill+" WHERE "+pick("a", "b", "c", "d", "e")+" > "+val())
 		}
@@ -204,5 +237,115 @@ func TestPartialIndexRandom(t *testing.T) {
 			t.Parallel()
 			compareWrites(t, partialTables+partialTable+partialFill+";", partialStatements(rand.New(rand.NewSource(int64(seed))), 40), func(s, err, want string) { t.Errorf("%s: %s", s, err) })
 		})
+	}
+}
+
+// TestPartialIndexSearch compares the queries on tables with partial indexes.
+func TestPartialIndexSearch(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	setup := partialTables + partialTable + partialFill + ";" + partialFill + `;
+		CREATE INDEX t1 ON t(a) WHERE b = 'b'; CREATE INDEX t2 ON t(b, c) WHERE a > 2; CREATE UNIQUE INDEX t3 ON t(id, d) WHERE d IS NOT NULL;
+		CREATE INDEX t4 ON t(c DESC) WHERE a = 1 AND b = 'abc' AND c = 1; CREATE INDEX t5 ON t(d) WHERE a = 5 OR b IS NOT NULL; CREATE INDEX t6 ON t(e) WHERE 1; CREATE INDEX t7 ON t(c, e) WHERE c = 2.5; CREATE INDEX t8 ON t(b, a) WHERE d = '7'; CREATE INDEX t9 ON t(b) WHERE a = 1 AND a = '1';
+		CREATE TABLE n(k NOT NULL, v); INSERT INTO n VALUES (1, 0), (1, 0), (1, 2), (2, 3); CREATE UNIQUE INDEX nk ON n(k) WHERE v > 0;
+		CREATE TABLE u(x INT NOT NULL, y TEXT, z REAL UNIQUE); INSERT INTO u SELECT coalesce(a, 9), b, c FROM src; CREATE UNIQUE INDEX uy ON u(y) WHERE x < 3; CREATE INDEX ux ON u(x) WHERE y = 'b'; CREATE INDEX un ON u(z) WHERE x IS NOT NULL;`
+	var stmts []string
+	for _, w := range []string{
+		"b = 'b'", "'b' = b", "b = 'b' AND a > 3", "b = 'b' AND a = 7", "b IS 'b'", "b = 'b' COLLATE nocase", "b = 'b' OR a = 1", "(b = 'b' AND a = 7) OR (a > 2 AND b = 'a%')", "b IN ('b')", "likely(b = 'b')", "+b = 'b'",
+		"a > 2", "a > 2 AND b = 'a%'", "a > 2 AND b = 'a%' AND c < 5", "a > 3", "2 < a", "a > 2 AND b > 'a'", "a > 2.0", "a BETWEEN 3 AND 5", "NOT a <= 2",
+		"d IS NOT NULL", "d = 5 AND id = 3", "d > 1", "d + 1 > 2", "d * 2 = 10", "d IN (5, 7)", "d IN (SELECT 5)", "NOT d", "d IS TRUE", "d IS NOT TRUE", "d IS 5", "d BETWEEN 1 AND 6", "1 BETWEEN d AND 3", "(d || 'x') = '5x'", "-d < 0", "d & 1", "~d", "d LIKE '5'", "d COLLATE nocase = 'X'", "d IS NULL", "abs(d) > 2", "(d IN (SELECT 5)) = 1", "(d IN (5, 7)) = 1", "(d BETWEEN 1 AND 6) = 0", "(d IS TRUE) = 0", "(d IS TRUE) * 1", "(d IS TRUE) + 1",
+		"a = 1 AND b = 'abc' AND c = 1", "c = 1 AND b = 'abc' AND a = 1", "a = 1 AND b = 'abc'", "a = 5", "a = 5 AND d > 1", "b > 'a' AND d = 5", "iif(a = 5, d)", "iif(a = 5, d, 0)", "iif(a = 5, d, 1)", "CASE WHEN a = 5 THEN 1 END", "CASE WHEN a = 5 THEN 1 ELSE FALSE END", "CASE WHEN a = 5 THEN 1 ELSE TRUE END", "d = '7' AND a IS NULL", "e = 'abc' AND e = 'ABC'", "CASE a WHEN 5 THEN 1 END",
+		"c = 2.5", "c = 2.5 AND e > 'a'", "1", "e = 'abc'", "b = a AND a > 2 AND b = 5", "a > 2 AND id IN (SELECT x FROM u)", "EXISTS (SELECT 1 FROM u WHERE y = 'b' AND x = t.a)", "EXISTS (SELECT 1 FROM u WHERE x < 3 AND y = t.b)", "b IN (SELECT y FROM u)", "b IN (SELECT y FROM u WHERE x < 3)",
+	} {
+		for _, q := range []string{"SELECT * FROM t WHERE %s", "SELECT a, b FROM t WHERE %s", "SELECT c, e, id FROM t WHERE %s", "SELECT count(*), max(a), min(b), sum(c) FROM t WHERE %s", "SELECT DISTINCT b, a FROM t WHERE %s", "SELECT a, b || 'x' FROM t WHERE %s ORDER BY a, id", "SELECT b, count(*), max(c) FROM t WHERE %s GROUP BY b", "SELECT max(a) FROM t WHERE %s", "SELECT id FROM t WHERE %s ORDER BY c DESC LIMIT 3"} {
+			stmts = append(stmts, fmt.Sprintf(q, w))
+		}
+	}
+	for _, j := range []string{"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"} {
+		for _, on := range []string{"b = 'b' AND a = x", "b = 'b' AND a < x", "a = x", "a > 2 AND b = y", "x < 3 AND y = b", "y = 'b' AND x = a", "y = 'b'", "d IS NOT NULL AND id = x", "c = 2.5 AND y = e", "z = a"} {
+			for _, rest := range []string{"", " WHERE b = 'b'", " WHERE y = 'b'", " WHERE a > 2 AND x < 3", " WHERE z > 1"} {
+				for _, tabs := range []string{"u %s t ON %s%s", "t %s u ON %s%s"} {
+					from := fmt.Sprintf(tabs, j, on, rest)
+					stmts = append(stmts, "SELECT * FROM "+from, "SELECT x, a, b FROM "+from, "SELECT count(*), max(y), max(b) FROM "+from)
+				}
+			}
+		}
+	}
+	// The constant columns stay after a loop that is not one pass.
+	stmts = append(stmts,
+		"UPDATE t SET d = b || 'x' WHERE b = 'b'", "UPDATE t SET d = b || 'y', b = 'c' WHERE b = 'b' AND a = 7", "UPDATE t SET id = id + 100, d = b || 'z' WHERE b = 'b'", "UPDATE t SET c = a WHERE a = 1 AND a = '1'",
+		"UPDATE t SET d = b || (SELECT 1) WHERE b = 'b' AND id IN (SELECT id + 0 FROM t)", "DELETE FROM t WHERE b = 'b' AND id IN (SELECT id + 0 FROM t WHERE id > 100)", "DELETE FROM t WHERE b = 'b'", "DELETE FROM t WHERE a > 2 AND b > 'a'", "DELETE FROM t WHERE d IS NOT NULL")
+	stmts = append(stmts, "SELECT a, c FROM t WHERE a = 1 AND a = '1'", "SELECT DISTINCT k FROM n", "SELECT DISTINCT k FROM n WHERE v > 0", "SELECT count(*) FROM t", "SELECT a FROM t", "SELECT a FROM t ORDER BY a", "SELECT DISTINCT y FROM u", "SELECT DISTINCT y FROM u WHERE x < 3", "SELECT y FROM u WHERE y = 'abc'", "SELECT y FROM u WHERE x < 3 AND y = 'abc'", "SELECT 'b' IN (SELECT y FROM u)",
+		"SELECT a, b FROM t WHERE b = 'b' UNION ALL SELECT a, b FROM t WHERE a > 2", "SELECT * FROM (SELECT a, b FROM t WHERE b = 'b' LIMIT 2) WHERE a > 1", "SELECT (SELECT max(a) FROM t WHERE b = 'b'), b FROM t", "WITH w AS (SELECT * FROM t WHERE b = 'b') SELECT * FROM w, w AS v WHERE w.a = v.a")
+	comparePlans(t, setup, stmts)
+}
+
+// TestPartialIndexRandomSearch compares random queries on random partial indexes.
+func TestPartialIndexRandomSearch(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	for seed := *partialFrom; seed < *partialFrom+*partialSeeds; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			rnd := rand.New(rand.NewSource(int64(seed)))
+			pick := func(s ...string) string { return s[rnd.Intn(len(s))] }
+			setup := partialTables + partialTable + partialFill + ";CREATE TABLE u(a INT, b TEXT, c REAL, id INTEGER PRIMARY KEY, d, e TEXT COLLATE nocase); INSERT INTO u(a, b, c, d, e) SELECT d, e, a, b, c FROM src;"
+			conds := map[string][]string{}
+			for i := range 8 {
+				tab := pick("t", "t", "u")
+				cond := partialCondition(rnd, "", rnd.Intn(2))
+				if rnd.Intn(3) == 0 {
+					cond = pick("b = 'b'", "a = 1 AND b = 'ABC'", "c = 1", "e = 'abc' AND d IS NOT NULL", "b IS NOT NULL", "a IS NOT NULL")
+				}
+				cols := pick("a", "b", "c", "d", "e", "a, b", "b, a", "c, e", "d, a, b", "id, c", "b, c, d, e")
+				setup += fmt.Sprintf("CREATE INDEX i%d ON %s(%s%s) WHERE %s;", i, tab, cols, pick("", "", " DESC"), cond)
+				conds[tab] = append(conds[tab], cond)
+			}
+			// A condition with the names of the table.
+			where := func(tab string) string {
+				c := partialCondition(rnd, tab, rnd.Intn(2))
+				if cs := conds[tab]; len(cs) > 0 && rnd.Intn(4) > 0 {
+					c = regexp.MustCompile(`\b(a|b|c|d|e|id)\b([^%']|$)`).ReplaceAllString(cs[rnd.Intn(len(cs))], tab+".$1$2")
+				}
+				return "(" + c + ")"
+			}
+			var stmts []string
+			for range 60 {
+				w := where("t")
+				if rnd.Intn(2) == 0 {
+					w += pick(" AND ", " AND ", " OR ") + where("t")
+				}
+				from := "t"
+				if rnd.Intn(2) == 0 {
+					from = pick("t", "u") + pick(" JOIN ", " LEFT JOIN ", " RIGHT JOIN ", " FULL JOIN ")
+					if from[0] == 't' {
+						from += "u"
+					} else {
+						from += "t"
+					}
+					from += " ON " + pick("t.a = u.a", "t.b = u.b", "t.id = u.id", "t.c > u.c", "t.e = u.b") + pick("", " AND "+where("t"), " AND "+where("u"), " AND "+where("u"))
+					w = pick(w, where("u"), w+" AND "+where("u"), "1")
+				}
+				cols := pick("*", "t.a, t.b", "t.b, t.c", "count(*), max(t.a)", "DISTINCT t.b", "t.id", "t.e, t.d", "sum(t.c), min(t.b)")
+				stmts = append(stmts, "SELECT "+cols+" FROM "+from+" WHERE "+w+pick("", "", " ORDER BY t.a, t.id", " ORDER BY t.b DESC", " GROUP BY t.b", " GROUP BY t.a"))
+			}
+			comparePlans(t, setup, stmts)
+		})
+	}
+}
+
+// TestDeleteIndexRegisters has functions of many arguments, whose registers
+// sqlite3 uses again for the keys of the indexes.
+func TestDeleteIndexRegisters(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	setup := "CREATE TABLE t(a, b, c, d, e, f, u NOT NULL); INSERT INTO t VALUES(1, 2, 3, 4, 5, 6, 7), (2, 3, 4, 5, 6, 7, 8), (9, 1, 1, 1, 1, 1, 1); CREATE INDEX i1 ON t(a, b); CREATE INDEX i2 ON t(a, c);"
+	stmts := []string{
+		"DELETE FROM t WHERE f = 1", "UPDATE t SET a = 1, u = 2", "UPDATE t SET a = max(a, b, c, d, e, f)", "UPDATE t SET c = max(a, b, c, d, e)", "DELETE FROM t WHERE max(a, b, c, d) = 7", "DELETE FROM t WHERE max(a, b, c, d, e, f) = 7",
+		"DELETE FROM t WHERE max(a, b, c, d, e, f) = 7 AND a IN (1, 2, 3)", "DELETE FROM t WHERE max(a, b, c, d, e, f) = 7 AND e IN (1, 2, 3)", "DELETE FROM t WHERE max(a, b, c, d, e, f) = 7 AND (SELECT 1)", "DELETE FROM t WHERE max(a, b, c, d, e, 1) = 7", "DELETE FROM t WHERE max(a, b, max(c, d, e, f), d, e, f, u) = 7",
+		"DELETE FROM t WHERE max(a, b, c, d, e, f) = 7 AND (SELECT max(a, b, c, d) FROM t)", "DELETE FROM t WHERE substr(a, b, c) = 7 OR max(a, b, c, d, e, f, u, a, b)",
+	}
+	for _, more := range []string{"", "CREATE INDEX i3 ON t(a, d) WHERE b = 2; CREATE INDEX i4 ON t(a, e);", "CREATE UNIQUE INDEX i3 ON t(u) WHERE max(a, b, c, d, e, f) > 2;", "CREATE INDEX i3 ON t(a, b, c, d, e); CREATE INDEX i4 ON t(a, d); CREATE INDEX i5 ON t(a) WHERE max(a, b, c, d, e, f) > 2; CREATE INDEX i6 ON t(a, c, f) WHERE b;"} {
+		comparePlans(t, setup+more, stmts)
 	}
 }

@@ -139,7 +139,16 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	c.nTab++
 	regIdx := make([]int, len(t.Indexes))
 	for i, ix := range t.Indexes {
-		if chngRowid || slices.ContainsFunc(ix.Cols, func(col int) bool { return xref[col] >= 0 }) {
+		// The rows of a partial index change with the columns of its WHERE.
+		changes := chngRowid || slices.ContainsFunc(ix.Cols, func(col int) bool { return xref[col] >= 0 })
+		if ix.Where != nil {
+			if cond, err := c.indexCondition(t, ix, cur); err == nil {
+				eachColumn(cond, cur, false, func(col int) { changes = changes || xref[col] >= 0 })
+			} else {
+				changes = true // to be refused
+			}
+		}
+		if changes {
 			regIdx[i] = c.allocIndexRegs(ix)
 		}
 	}

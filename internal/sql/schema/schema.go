@@ -199,10 +199,6 @@ type Index struct {
 	Covering bool
 }
 
-// Unread reports whether what reads the index, or finds its entries, is not
-// implemented: it is opaque or partial.
-func (x *Index) Unread() bool { return x.Opaque || x.Where != nil }
-
 // addIndex puts x at the head of the list of the table's indexes.
 func (t *Table) addIndex(x *Index) {
 	t.Indexes = slices.Insert(t.Indexes, 0, x)

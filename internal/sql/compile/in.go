@@ -169,9 +169,12 @@ func (c *compiler) inCandidate(e *parse.Expr, q *query, loop bool) (kind inKind,
 		}
 	}
 	for _, ix := range q.tab.Indexes {
-		if ix.Unread() {
-			c.unsupported = fmt.Errorf("unsupported: IN with table %s, which has an index on expressions or a partial index", q.tab.Name)
+		if ix.Opaque {
+			c.unsupported = fmt.Errorf("unsupported: IN with table %s, which has an index on expressions or with a WHERE that is not supported", q.tab.Name)
 			return inNoop, nil, nil
+		}
+		if ix.Where != nil {
+			continue
 		}
 		// The rowid is the last column.
 		nKey := len(ix.Cols)
@@ -491,6 +494,7 @@ func (c *compiler) codeRhsOfIN(e *parse.Expr, iTab int, bloom bool) {
 	c.emit(vdbe.Op{Opcode: vdbe.OpNullRow, P1: iTab})
 	c.jumpHere(once)
 	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: sub.regReturn, P2: sub.iAddr, P3: 1})
+	c.temps.n = 0
 }
 
 // codeInList puts the values of the list of e in the ephemeral index iTab. It
