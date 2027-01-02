@@ -244,6 +244,9 @@ func (c *compiler) simpleCount(q *query, a *aggInfo) bool {
 func (c *compiler) countIndex() *schema.Index {
 	var best *schema.Index
 	for _, ix := range c.tab.Indexes {
+		if ix.Where != nil {
+			continue
+		}
 		if w := indexWidth(c.tab, ix); w < tableWidth(c.tab) && (best == nil || w < indexWidth(c.tab, best)) {
 			best = ix
 		}

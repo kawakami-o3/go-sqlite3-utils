@@ -20,8 +20,8 @@ query around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`, and
 The common aggregates run, and the basic scalar functions (`lower`, `length`,
 `abs`, `coalesce`, `iif`, `likely`, ...) and those on text and blobs (`substr`,
 `trim`, `replace`, `hex`, `quote`, `concat`, ...).
-Partial indexes (`CREATE INDEX ... WHERE`) can be made, and their tables
-inserted into, but not queried, updated or deleted from yet.
+Partial indexes (`CREATE INDEX ... WHERE`) are made, kept in step and searched
+too.
 What is not implemented yet (the other functions, indexes on expressions,
 `WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
 "unsupported:" and leaves the file unchanged.

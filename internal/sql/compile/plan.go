@@ -533,7 +533,7 @@ func (p *planner) distinctRedundant(dterms []orderTerm) bool {
 		}
 	}
 	for _, ix := range p.indexes(src) {
-		if !ix.Unique {
+		if !ix.Unique || ix.Where != nil {
 			continue
 		}
 		redundant := true
@@ -577,7 +577,7 @@ func (p *planner) shortCut() *wloop {
 		return &wloop{kind: loopEq, src: src, self: 1, eq: lt, terms: []lterm{lt}, nEq: 1, flags: flagEq | flagOneRow, rRun: 33, nOut: 1, transcons: h.equiv}
 	}
 	for _, ix := range p.indexes(src) {
-		if !ix.Unique || len(ix.Cols) > 3 { // aLTermSpace
+		if !ix.Unique || ix.Where != nil || len(ix.Cols) > 3 { // aLTermSpace
 			continue
 		}
 		mask := woEq
@@ -736,6 +736,9 @@ func rowEst(ix *schema.Index) []int {
 	}
 	est := make([]int, len(ix.Cols)+2)
 	est[0] = rowLogEst
+	if ix.Where != nil {
+		est[0] -= 10 // half of them
+	}
 	for j := 1; j <= len(ix.Cols); j++ {
 		est[j] = 23
 		if few := []int{33, 32, 30, 28, 26}; j <= len(few) {
@@ -768,9 +771,15 @@ func (p *planner) covers(src *source, ix *schema.Index, shortCut bool) bool {
 		return true
 	}
 	beyond := func(col int) bool { return col >= bms-1 }
+	constant := map[int]bool{} // not read
+	if ix.Where != nil {
+		if cond, err := p.c.indexCondition(src.tab, ix, src.cur); err == nil {
+			p.c.partialColumns(src.tab, cond, func(col int, _ *parse.Expr) { constant[col] = true })
+		}
+	}
 	last := false
 	for col := range src.colsRead {
-		if !beyond(col) && !slices.Contains(ix.Cols, col) {
+		if !beyond(col) && !constant[col] && !slices.Contains(ix.Cols, col) {
 			return false
 		}
 		last = last || beyond(col)
@@ -837,19 +846,23 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 	search.sortIdx, search.nOut = sortIdx, rows
 	p.addSearches(wc, nil, search, 0)
 	for i, ix := range p.indexes(src) {
+		if ix.Where != nil && !p.usable(wc, src, ix) {
+			continue
+		}
+		rows := rowEst(ix)[0]
 		sortIdx := p.sortIdx(src, i+1, ix)
 		p.lastSortIdx = sortIdx
 		base := base
-		base.kind, base.ix, base.nOut = loopIndex, ix, rowLogEst
+		base.kind, base.ix, base.nOut = loopIndex, ix, rows
 		covering := p.covers(src, ix, false)
 		if covering {
 			base.flags = flagCovering
 		}
 		width, tabWidth := indexWidth(src.tab, ix), tableWidth(src.tab)
-		if sortIdx != 0 || covering && width < tabWidth && !p.onePass {
+		if sortIdx != 0 || ix.Where != nil || covering && width < tabWidth && !p.onePass {
 			base.sortIdx = sortIdx
 			l := base
-			l.rRun = rowLogEst + 1 + 15*width/tabWidth
+			l.rRun = rows + 1 + 15*width/tabWidth
 			if !covering {
 				l.rRun = logEstAdd(l.rRun, p.lookups(src, ix))
 			}
@@ -889,7 +902,7 @@ func (p *planner) addAutoIndexes(wc *whereClause, base wloop) {
 // lookups is the cost of finding in the table the rows of a scan of ix: the
 // leading terms of the WHERE that the index can decide leave fewer.
 func (p *planner) lookups(src *source, ix *schema.Index) int {
-	n := rowLogEst + 16
+	n := rowEst(ix)[0] + 16
 	for i := range p.w.terms {
 		t := &p.w.terms[i]
 		if !coveredBy(t.e, src.cur, ix) {
@@ -1052,7 +1065,7 @@ func (p *planner) addSearches(wc *whereClause, ix *schema.Index, base wloop, nIn
 		nKey = len(ix.Cols)
 	}
 	est := rowEst(ix)
-	rLogSize := estLog(rowLogEst)
+	rLogSize := estLog(est[0])
 	for _, h := range wc.scanIndex(base.src, ix, base.nEq, mask, base.self) {
 		if p.limit == 0 && p.limitHit {
 			return
@@ -1263,7 +1276,11 @@ func (p *planner) outputAdjust(wc *whereClause, l *wloop) {
 			}
 		}
 	}
-	l.nOut = min(l.nOut, p.c.rowEstimate(l.src)-iReduce)
+	rows := p.c.rowEstimate(l.src)
+	if l.ix != nil {
+		rows = rowEst(l.ix)[0]
+	}
+	l.nOut = min(l.nOut, rows-iReduce)
 }
 
 // patternLength is estLikePatternLength: the most characters other than

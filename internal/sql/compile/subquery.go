@@ -71,6 +71,7 @@ func (c *compiler) codeSubquery(e *parse.Expr) int {
 	// The functions whose result has a subtype, which OP_ClrSubtype would
 	// remove here, are not run by this package.
 	c.emit(vdbe.Op{Opcode: vdbe.OpReturn, P1: s.regReturn, P2: s.iAddr, P3: 1})
+	c.temps.n = 0
 	return s.reg
 }
 

@@ -15,10 +15,10 @@ import (
 // plus 1 + i.
 
 // writeIndexes tells whether a statement (as "UPDATE of") can keep the
-// indexes of t in step: not those on expressions, and partial ones only for an
-// INSERT. With statistics, whose costs plan does not know, it is refused too
-// when sqlite3 could use an index to find the rows of its WHERE, one with a
-// column that the WHERE mentions (maybe a skip-scan).
+// indexes of t in step: not those on expressions. With statistics, whose
+// costs plan does not know, it is refused too when sqlite3 could use an index to
+// find the rows of its WHERE, one with a column that the WHERE mentions (maybe a
+// skip-scan) or a partial one.
 func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string) error {
 	mentioned := map[int]bool{}
 	var walk func(e *parse.Expr)
@@ -43,10 +43,10 @@ func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string)
 		walk(where)
 	}
 	for _, ix := range t.Indexes {
-		if ix.Opaque || ix.Where != nil && verb != "INSERT into" {
-			return fmt.Errorf("unsupported: %s a table with an index on expressions or a partial index", verb)
+		if ix.Opaque {
+			return fmt.Errorf("unsupported: %s a table with an index on expressions or with a WHERE that is not supported", verb)
 		}
-		if slices.ContainsFunc(ix.Cols, func(i int) bool { return mentioned[i] }) {
+		if c.analyzed && where != nil && ix.Where != nil || slices.ContainsFunc(ix.Cols, func(i int) bool { return mentioned[i] }) {
 			return fmt.Errorf("unsupported: %s table %s that could use one of its indexes", verb, t.Name)
 		}
 	}
@@ -177,11 +177,7 @@ func (c *compiler) prepareIndexes(t *schema.Table, cur int, regs []int, regRowid
 // is false or NULL for the row of the cursor cur, or for that in the registers
 // from regRow on, its rowid first, if regRow is not 0.
 func (c *compiler) indexWhere(t *schema.Table, ix *schema.Index, cur, regRow, dest int) {
-	saved, outer := c.scope, c.outer
-	c.scope, c.outer = scope{source: source{tab: t, tabName: t.Name, cur: cur}}, nil
-	e := ix.Where.Copy()
-	err := (&resolver{c: c, self: true}).resolve(e)
-	c.scope, c.outer = saved, outer
+	e, err := c.indexCondition(t, ix, cur)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "unsupported:") {
 			c.refuseAfterErrors(err)
@@ -220,44 +216,61 @@ func (c *compiler) insertIndexes(t *schema.Table, cur int, regs []int, p5 uint16
 	}
 }
 
+// tempRange follows which registers sqlite3 keeps to use again
+// (sqlite3GetTempRange and sqlite3ReleaseTempRange), by numbers of its own: the
+// code here takes new ones, but what is in them already depends on it. Only the
+// arguments of functions and the keys of deleteIndexes are followed.
+type tempRange struct{ last, free, n int }
+
+// get returns the first of n registers, 0 for a single one, which is always the
+// same.
+func (r *tempRange) get(n int) int {
+	at := r.free
+	switch {
+	case n == 1:
+		return 0
+	case n <= r.n:
+		r.free, r.n = r.free+n, r.n-n
+	default:
+		at, r.last = r.last+1, r.last+n
+	}
+	return at
+}
+
+func (r *tempRange) release(at, n int) {
+	if n > 1 && n > r.n {
+		r.free, r.n = at, n
+	}
+}
+
 // deleteIndexes is sqlite3GenerateRowIndexDelete: it deletes the entries
 // of the row the table's cursor is on, from the indexes with registers in
 // regs, or from all when regs is nil, but not from the one at place noSeek of
 // the list, whose cursor is on the entry already (-1 for none).
 //
 // A column that the index before has at the same place is not read again
-// when the key goes to the same registers, which depends on how sqlite3
-// reuses registers (sqlite3GetTempRange and sqlite3ReleaseTempRange). What
-// the code before left for reuse makes no difference: at most three
-// registers, the arguments of a function.
+// when the key goes to the same registers in sqlite3 (see tempRange).
 func (c *compiler) deleteIndexes(t *schema.Table, cur int, regs []int, noSeek int) {
 	var prior *schema.Index
-	var priorReg, tempReg, rangeReg, nRange int
+	var at, reg int
 	for i, ix := range t.Indexes {
 		if regs != nil && regs[i] == 0 || i == noSeek {
 			continue
 		}
 		nCol := indexKeyLen(ix)
-		var reg int
-		switch {
-		case nCol == 1:
-			if tempReg == 0 {
-				tempReg = c.newReg()
-			}
-			reg = tempReg
-		case nCol <= nRange:
-			reg = rangeReg
-			if left := nRange - nCol; left < nCol {
-				nRange = nCol
-			} else {
-				rangeReg, nRange = rangeReg+nCol, left
-			}
-		default:
+		skip := c.newLabel()
+		if ix.Where != nil {
+			c.indexWhere(t, ix, cur, 0, skip)
+		}
+		was := at
+		at = c.temps.get(nCol)
+		c.temps.release(at, nCol)
+		if prior == nil || at != was {
 			reg = c.nMem + 1
 			c.nMem += nCol
-			rangeReg, nRange = reg, nCol
+			prior = nil
 		}
-		if reg != priorReg {
+		if ix.Where != nil || prior != nil && prior.Where != nil {
 			prior = nil
 		}
 		// column is the table column of field k, -1 for the rowid.
@@ -283,6 +296,7 @@ func (c *compiler) deleteIndexes(t *schema.Table, cur int, regs []int, noSeek in
 			}
 		}
 		c.emit(vdbe.Op{Opcode: vdbe.OpIdxDelete, P1: cur + 1 + i, P2: reg, P5: uint16(nCol)})
-		prior, priorReg = ix, reg
+		c.resolveLabel(skip)
+		prior = ix
 	}
 }
