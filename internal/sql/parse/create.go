@@ -232,17 +232,19 @@ func (p *parser) createTable() (*CreateTable, error) {
 					return nil, p.syntaxError()
 				}
 				n := p.next()
-				if !EqualName(p.sql[n.Pos:n.End], "rowid") {
+				if EqualName(p.sql[n.Pos:n.End], "rowid") {
+					ct.WithoutRowid = true
+				} else {
 					p.fail(fmt.Errorf("unknown table option: %s", p.sql[n.Pos:n.End]))
 				}
-				ct.WithoutRowid = true
 				last = n
 			} else if p.isNm(p.pos) {
 				n := p.next()
-				if !EqualName(p.sql[n.Pos:n.End], "strict") {
+				if EqualName(p.sql[n.Pos:n.End], "strict") {
+					ct.Strict = true
+				} else {
 					p.fail(fmt.Errorf("unknown table option: %s", p.sql[n.Pos:n.End]))
 				}
-				ct.Strict = true
 				last = n
 			} else {
 				return nil, p.syntaxError()
@@ -255,7 +257,7 @@ func (p *parser) createTable() (*CreateTable, error) {
 	}
 	// sqlite3EndTable.
 	if st.live {
-		p.fail(p.endTable(st))
+		p.failOver(p.endTable(st))
 	}
 	if err := p.storedEnd(); err != nil {
 		return nil, err
