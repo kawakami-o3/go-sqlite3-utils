@@ -18,7 +18,8 @@ work in expressions, `IN (SELECT ...)` and `IN table` too, and may read the
 query around them. So do `UNION`, `EXCEPT`, `INTERSECT` and `VALUES`, and
 `WITH` before a `SELECT`, `INSERT`, `UPDATE` or `DELETE`, recursive too.
 The common aggregates run, and the basic scalar functions (`lower`, `length`,
-`abs`, `coalesce`, `iif`, `likely`, ...).
+`abs`, `coalesce`, `iif`, `likely`, ...) and those on text and blobs (`substr`,
+`trim`, `replace`, `hex`, `quote`, `concat`, ...).
 What is not implemented yet (the other functions, indexes on expressions,
 `WITHOUT ROWID` tables, WAL databases, ...) returns an error starting with
 "unsupported:" and leaves the file unchanged.
