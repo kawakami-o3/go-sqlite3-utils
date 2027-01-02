@@ -128,6 +128,7 @@ const (
 	OpFilter
 	OpRowSetRead
 	OpOpenDup
+	OpRowData
 	OpAggStep
 	OpAggFinal
 	OpCollSeq
@@ -268,6 +269,7 @@ var opNames = [...]string{
 	OpFilter:        "Filter",
 	OpRowSetRead:    "RowSetRead",
 	OpOpenDup:       "OpenDup",
+	OpRowData:       "RowData",
 	OpAggStep:       "AggStep",
 	OpAggFinal:      "AggFinal",
 	OpCollSeq:       "CollSeq",
@@ -730,7 +732,7 @@ func (vm *VM) step() (bool, error) {
 			if err := c.moveto(); err != nil {
 				return false, err
 			}
-			if c.nullRow {
+			if c.nullRow && c.pseudo == 0 {
 				vm.regs[op.P3] = record.Value{}
 				break
 			}

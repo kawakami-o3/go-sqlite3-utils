@@ -205,6 +205,7 @@ func (c *compiler) aggregate(q *query, o *selOut, distinctGroup bool) bool {
 				open.P2, open.P4 = int(ix.Root), c.indexKeyInfo(ix)
 			}
 			c.emit(open)
+			c.readsDB = true
 			c.assignAggRegs(a)
 			c.emit(vdbe.Op{Opcode: vdbe.OpCount, P1: cur, P2: a.funcReg(0)})
 			c.emit(vdbe.Op{Opcode: vdbe.OpClose, P1: cur})

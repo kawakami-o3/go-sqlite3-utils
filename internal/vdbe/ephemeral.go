@@ -36,6 +36,12 @@ func (e *ephemeral) insert(rowid int64, row []byte) {
 	e.keys[i], e.rows[i] = rowid, row
 }
 
+// deleteFirst deletes the first row, which the cursor is on.
+func (e *ephemeral) deleteFirst() {
+	e.rows[0] = nil
+	e.keys, e.rows = e.keys[1:], e.rows[1:]
+}
+
 // newRowid is the rowid after the last one.
 func (e *ephemeral) newRowid() int64 {
 	if n := len(e.keys); n > 0 {

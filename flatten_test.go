@@ -45,6 +45,8 @@ func TestFlatten(t *testing.T) {
 		"SELECT * FROM v1", "SELECT * FROM v2", "SELECT * FROM v3", "SELECT * FROM nested", "SELECT * FROM main.v1 AS z WHERE z.a = 1",
 		"SELECT main.v1.a FROM v1", "SELECT v1.*, b FROM v1", "SELECT count(*) FROM v1", "SELECT count(*), sum(a) FROM v1 GROUP BY b",
 		"SELECT max(a) FROM v1", "SELECT b, count(*) FROM v1 GROUP BY b HAVING b > 'a' ORDER BY b DESC", "SELECT DISTINCT b FROM v1 ORDER BY b",
+		// A join that is left out: no table is read.
+		"SELECT x.column1 FROM (VALUES (1), (2)) AS x LEFT JOIN t ON t.a = x.column1", "SELECT x.column1 FROM (VALUES (1), (2)) AS x LEFT JOIN v1 ON v1.a = x.column1", "SELECT count(*) FROM one",
 		// Parentheses and aliases.
 		"SELECT * FROM (t)", "SELECT q.a FROM (t AS p) q", "SELECT p.a FROM ((t AS p))", "SELECT * FROM ((SELECT a FROM t))", "SELECT y.a FROM ((SELECT a FROM t) x) y", "SELECT x.a FROM ((SELECT a FROM t) x)",
 		// The collation of an expression is not an explicit one.

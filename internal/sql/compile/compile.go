@@ -82,6 +82,9 @@ type compiler struct {
 	inCTE bool
 	// cursors are those of the FROM clauses, see assignCursors.
 	cursors map[*parse.TableRef]int
+	// recursive is the table of each term of a FROM clause that reads the
+	// recursive common table expression it is in.
+	recursive map[*parse.TableRef]*schema.Table
 }
 
 // scope is the FROM clause of a SELECT: its first table, and the others.
@@ -158,6 +161,9 @@ type query struct {
 	// iLimit and iOffset are the LIMIT counters that the arms of a compound
 	// SELECT share, once the first one has set them, or 0.
 	iLimit, iOffset int
+	// fixed is the LIMIT of a recursive common table expression, which its last
+	// query is planned with (SF_FixedLimit), or nil.
+	fixed *parse.Expr
 	scope
 	nRow int // nSelectRow: estimated rows, once coded
 	// correlated is SF_Correlated: the query reads one around it.
@@ -371,6 +377,10 @@ func (c *compiler) fromTable(src *source, f *parse.TableRef, inView bool) error 
 		}
 		return nil
 	}
+	if t := c.recursive[f]; t != nil {
+		src.tab, src.tabName, src.recursive = t, cmp.Or(f.Alias, f.Name), true
+		return nil
+	}
 	if t, in := c.findCTE(f); t != nil {
 		return c.fromCTE(src, f, t, in, inView)
 	}
@@ -542,7 +552,7 @@ func (c *compiler) selectBody(s *parse.Select, sch *schema.Schema, d *selDest) (
 // codeQuery is the rest of sqlite3Select, for a SELECT whose names are
 // resolved.
 func (c *compiler) codeQuery(q *query, d *selDest) error {
-	if d.kind == destExists {
+	if d.kind == destExists || d.kind == destDistFifo {
 		q.terms, q.distinct = nil, false // IgnorableDistinct
 	}
 	if q.prior != nil {
@@ -554,7 +564,7 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if q.prior != nil {
 		return c.codeCompound(q, d) // flatten made it one
 	}
-	if d.kind == destExists {
+	if d.kind == destExists || d.kind == destFifo || d.kind == destDistFifo {
 		q.terms = nil // IgnorableOrderby
 	}
 	c.existsToJoin(q, q.where)
@@ -568,7 +578,6 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	}
 	c.countOfView(q)
 	for _, src := range q.sources() {
-		c.readsDB = c.readsDB || src.tab.Name != ""
 		src.nColUsed = colUsed(q, src.cur)
 	}
 	for i, src := range q.sources() {
@@ -614,11 +623,14 @@ func (c *compiler) codeQuery(q *query, d *selDest) error {
 	if q.iLimit != 0 {
 		limit = nil // no SF_FixedLimit
 	}
-	if n, ok := fixedLimit(limit); ok {
-		q.nRow = n
-	}
 	if limit != nil {
 		q.iLimit, q.iOffset = c.computeLimit(limit, iEnd)
+	}
+	if q.fixed != nil {
+		limit = q.fixed
+	}
+	if n, ok := fixedLimit(limit); ok {
+		q.nRow = n
 	}
 	o.iLimit, o.iOffset = q.iLimit, q.iOffset
 	if o.sort != nil && o.iLimit == 0 {
@@ -692,7 +704,11 @@ func (c *compiler) plainSelect(q *query, o *selOut, limit *parse.Expr, dterms []
 		return false
 	}
 	pl := c.plan(w, planReq{orderBy: q.terms, limit: limit, nCols: len(q.cols), distinct: dterms, results: q.cols})
-	q.nRow = min(q.nRow, pl.nRowOut)
+	if pl.nRowOut < q.nRow {
+		if q.nRow = pl.nRowOut; o.dest.kind == destDistFifo {
+			q.nRow -= 30
+		}
+	}
 	if o.dist != nil {
 		o.dist.kind = pl.distinct
 	}
@@ -744,6 +760,8 @@ type selDest struct {
 	// open is set for a destTable whose table is yet to be opened
 	// (SRT_EphemTab).
 	open bool
+	// unique is set for a destDistFifo whose rows are known to be new.
+	unique bool
 }
 
 // openTable opens the table of n columns that d is, if it is not open yet.
@@ -763,6 +781,8 @@ const (
 	destExists                    // SRT_Exists: 1 in parm if there is a row
 	destSet                       // SRT_Set: a key of the ephemeral index of cursor parm
 	destTable                     // SRT_Table: a row of the ephemeral table of cursor parm
+	destFifo                      // SRT_Fifo: as destTable, in any order
+	destDistFifo                  // SRT_DistFifo: as destFifo, if the ephemeral index of cursor parm+1 has no such row
 )
 
 // codeRow hands on the row of n columns in d.base.
@@ -781,10 +801,20 @@ func (c *compiler) codeRow(d *selDest, n int) {
 		if d.bloom != 0 {
 			c.emit(vdbe.Op{Opcode: vdbe.OpFilterAdd, P1: d.bloom, P3: d.base, P4: n})
 		}
-	case destTable:
+	case destTable, destFifo, destDistFifo:
 		r := c.newReg()
 		c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: d.base, P2: n, P3: r})
+		found := -1
+		if d.kind == destDistFifo {
+			if !d.unique {
+				found = c.emit(vdbe.Op{Opcode: vdbe.OpFound, P1: d.parm + 1, P3: d.base, P4: n})
+			}
+			c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: d.parm + 1, P2: r, P3: d.base, P4: n})
+		}
 		c.insertRow(d, r)
+		if found >= 0 {
+			c.jumpHere(found)
+		}
 	case destMem:
 		if d.base != d.parm {
 			c.emit(vdbe.Op{Opcode: vdbe.OpCopy, P1: d.base, P2: d.parm, P3: n - 1})
@@ -823,7 +853,7 @@ func (c *compiler) innerLoop(o *selOut, cont, brk int) {
 	// With a sort and no DISTINCT, a result column that an ORDER BY term in
 	// the sorter key copies is not loaded (SQLITE_ECEL_OMITREF): the key
 	// holds it. For a table, the sorter has its records.
-	obCol, table := make([]int, len(cols)), o.dest.kind == destTable
+	obCol, table := make([]int, len(cols)), o.dest.kind >= destTable
 	o.obCol = obCol
 	if sort != nil && dist == nil && !table {
 		for i, t := range sort.terms[sort.nOBSat:] {

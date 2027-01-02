@@ -866,7 +866,7 @@ func (p *planner) addBtree(wc *whereClause, base wloop) {
 // in the list of loops that a later one may take over.
 func (p *planner) addAutoIndexes(wc *whereClause, base wloop) {
 	src, rows := base.src, p.c.rowEstimate(base.src)
-	if src.subCorrelated || src.right() {
+	if src.subCorrelated || src.right() || src.recursive {
 		return
 	}
 	rLogSize := estLog(rows)

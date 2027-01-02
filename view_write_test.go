@@ -67,11 +67,11 @@ func TestViewWriteErrors(t *testing.T) {
 		"SELECT * FROM t NATURAL JOIN good",
 		"SELECT t.a FROM t, (t AS s JOIN u)",
 	}
-	views = append(views, "WITH q AS (SELECT 1) SELECT nope FROM q")
+	views = append(views, "WITH q AS (SELECT 1) SELECT nope FROM q", "WITH q AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM q WHERE a < 3) SELECT nope FROM q")
 	// Views of a form this package cannot resolve, broken in a way sqlite3
 	// reports: they are written to as views without errors (issue #16).
 	fallback := []string{
-		"WITH q AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM q WHERE a < 3) SELECT nope FROM q",
+		"SELECT nope FROM json_each('[1]')",
 	}
 	views = append(views, fallback...)
 	setup := "CREATE TABLE t(a, b); CREATE VIEW bad AS SELECT * FROM nope; CREATE VIEW good AS SELECT a FROM t;" +

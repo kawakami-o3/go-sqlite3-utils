@@ -192,8 +192,9 @@ func (c *compiler) whereBegin(w *whereClause, pl *wherePlan, f whereFlags, nColW
 			wi.onePass = onePassMulti
 		}
 		src := l.src
+		c.readsDB = c.readsDB || src.tab.Name != ""
 		switch {
-		case src.sub != nil || (f.orSub || l.indexOnly(wi)) && !src.right() && !src.leftOfRight():
+		case src.sub != nil || src.recursive || (f.orSub || l.indexOnly(wi)) && !src.right() && !src.leftOfRight():
 		case wi.onePass != onePassOff:
 			c.emit(vdbe.Op{Opcode: vdbe.OpOpenWrite, P1: src.cur, P2: int(src.tab.Root), P4: nColWrite, Comment: src.tab.Name})
 		default:
@@ -283,6 +284,9 @@ func (c *compiler) codeLoop(w *whereClause, wi *whereInfo, l *whereLevel, dupOK 
 			l.loopOp, l.loopStart = vdbe.OpGoto, c.resumeSub(l.src.co, l.stop)
 			l.loopP1, l.loopP5 = cur, 1
 			break
+		}
+		if l.src.recursive {
+			break // the one row
 		}
 		fallthrough
 	default:

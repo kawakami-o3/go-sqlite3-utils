@@ -263,6 +263,10 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			c.index.del()
 			break
 		}
+		if c.eph != nil {
+			c.eph.deleteFirst()
+			break
+		}
 		return true, c.bt.Delete(op.P5&FlagSavePosition != 0)
 	case OpClear:
 		// OP_Clear (103423). P3 > 0 would count the rows deleted.
@@ -284,6 +288,10 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 			break
 		}
 		vm.setCursor(op.P1, &cursor{index: &index{indexData: orig.index.indexData}, nullRow: true})
+	case OpRowData:
+		// OP_RowData, for the rows of an ephemeral table.
+		e := vm.cursors[op.P1].eph
+		vm.regs[op.P2] = record.BlobValue(e.rows[e.idx])
 	case OpNoop, OpExplain, OpExpire, OpClrSubtype:
 		// Expire: the schema cookie has changed, so the other statements
 		// are compiled again when they next start. ClrSubtype: no value has a

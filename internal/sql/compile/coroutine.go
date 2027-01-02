@@ -22,7 +22,8 @@ type coroutine struct{ yield, start, base int }
 // setColumnTypes is sqlite3SubqueryColumnTypes: the columns of tab get the
 // affinities and collations of the results of q, its SELECT. In a compound
 // SELECT the first query with an affinity gives it, unless another one has
-// values of a type it would change.
+// values of a type it would change. A recursive query reads the columns of tab,
+// with what is known of them so far.
 func (c *compiler) setColumnTypes(tab *schema.Table, q *query) {
 	var arms []*query
 	for p := q; p != nil; p = p.prior {
@@ -30,11 +31,21 @@ func (c *compiler) setColumnTypes(tab *schema.Table, q *query) {
 	}
 	slices.Reverse(arms)
 	for i := range min(len(tab.Columns), len(q.cols)) {
+		col := &tab.Columns[i]
+		set := func(aff byte) {
+			for _, a := range []schema.Affinity{schema.Blob, schema.Text, schema.Numeric, schema.Integer, schema.Real, schema.FlexNum} {
+				if aff == colAffinity(a) {
+					col.Affinity = a
+				}
+			}
+		}
 		first := arms[0].cols[i].Expr
 		aff, types, n := affinity(first), 0, 1
+		set(aff)
 		for ; aff <= byte(vdbe.AffNone) && n < len(arms); n++ {
 			types |= dataType(arms[n-1].cols[i].Expr)
 			aff = affinity(arms[n].cols[i].Expr)
+			set(aff)
 		}
 		if aff >= byte(vdbe.AffText) && len(arms) > 1 {
 			for _, p := range arms[n:] {
@@ -48,12 +59,7 @@ func (c *compiler) setColumnTypes(tab *schema.Table, q *query) {
 				aff = byte(vdbe.AffFlexnum)
 			}
 		}
-		col := &tab.Columns[i]
-		for _, a := range []schema.Affinity{schema.Blob, schema.Text, schema.Numeric, schema.Integer, schema.Real, schema.FlexNum} {
-			if aff == colAffinity(a) {
-				col.Affinity = a
-			}
-		}
+		set(aff)
 		col.Collate = c.collSeq(first).name
 	}
 }
@@ -230,7 +236,7 @@ func (s *source) sameView(srcs []*source) *source {
 func (c *compiler) pushDown(srcs []*source, i int, where *parse.Expr) {
 	src := srcs[i]
 	sub := src.sub
-	if where == nil || src.right() || sub.merged() && !c.binaryColumns(sub) || sub.limit != nil {
+	if where == nil || src.right() || sub.recursive() || sub.merged() && !c.binaryColumns(sub) || sub.limit != nil {
 		return
 	}
 	for ; where.Op == parse.OpAnd; where = where.Left {
