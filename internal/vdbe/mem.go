@@ -318,9 +318,6 @@ func Cast(v record.Value, aff Affinity) record.Value {
 	}
 	switch aff {
 	case AffBlob:
-		if v.Type == record.Blob {
-			return v
-		}
 		if isNumber(v) {
 			return record.BlobValue(Stringify(v))
 		}
@@ -335,7 +332,8 @@ func Cast(v record.Value, aff Affinity) record.Value {
 	if isNumber(v) {
 		return textVal(Stringify(v))
 	}
-	return textVal(v.Bytes)
+	v.Type = record.Text // the subtype stays
+	return v
 }
 
 // arith is OP_Add, OP_Subtract, OP_Multiply, OP_Divide and OP_Remainder:

@@ -83,8 +83,8 @@ func (c *compiler) codeIndexed(e *parse.Expr, target int) bool {
 		return false
 	}
 	x := c.findIndexed(e)
-	if x == nil {
-		return false
+	if x == nil || e.Has(parse.FlagSubtypeArg) && canReturnSubtype(e) {
+		return false // or the index has the value without its subtype
 	}
 	read := vdbe.Op{Opcode: vdbe.OpColumn, P1: x.idxCur, P2: x.field, P3: target}
 	if !x.nullRow && !exprConst(e, false) {

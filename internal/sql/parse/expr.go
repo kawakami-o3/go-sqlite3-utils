@@ -114,6 +114,9 @@ const (
 	// FlagPure marks a resolved call in the definition of an index, which
 	// runs as OP_PureFunc.
 	FlagPure
+	// FlagSubtypeArg marks an argument of a function that reads its subtype
+	// (sqlite3's EP_SubtArg).
+	FlagSubtypeArg
 
 	// FlagsON are the marks of an ON clause.
 	FlagsON = FlagOuterON | FlagInnerON
