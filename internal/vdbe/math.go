@@ -13,7 +13,7 @@ import (
 var mathFuncs = []*Func{
 	{Name: "acos", Call: math1Func(acos)},
 	{Name: "acosh", Call: math1Func(math.Acosh)},
-	{Name: "asin", Call: math1Func(math.Asin)},
+	{Name: "asin", Call: math1Func(asin)},
 	{Name: "asinh", Call: math1Func(math.Asinh)},
 	{Name: "atan", Call: math1Func(math.Atan)},
 	{Name: "atan2", Call: math2Func(math.Atan2)},

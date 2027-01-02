@@ -123,5 +123,6 @@ func cosh(x float64) float64 {
 	return math.Cosh(x)
 }
 
-// acos does not lose the digits of 1-x near 1, as math.Acos does.
+// asin and acos do not lose the digits of 1-x near 1, as those of math do.
+func asin(x float64) float64 { return math.Atan2(x, math.Sqrt((1-x)*(1+x))) }
 func acos(x float64) float64 { return 2 * math.Atan2(math.Sqrt(1-x), math.Sqrt(1+x)) }
