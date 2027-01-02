@@ -367,6 +367,9 @@ func MayAbort(ops []Op) bool {
 	return false
 }
 
+// CopyClrSubtype in P5 of OP_Copy clears the subtype of the copy.
+const CopyClrSubtype = 2
+
 // cursor is an open B-tree cursor with the decoded record of its row cached.
 type cursor struct {
 	bt     *btree.Cursor
@@ -1048,7 +1051,12 @@ func (vm *VM) step() (bool, error) {
 		case OpCopy:
 			for i := 0; i <= op.P3; i++ {
 				vm.regs[op.P2+i] = copyValue(vm.regs[op.P1+i])
+				if op.P5&CopyClrSubtype != 0 {
+					vm.regs[op.P2+i].Subtype = 0
+				}
 			}
+		case OpClrSubtype:
+			vm.regs[op.P1].Subtype = 0
 		case OpSCopy:
 			vm.regs[op.P2] = vm.regs[op.P1]
 		case OpAffinity:

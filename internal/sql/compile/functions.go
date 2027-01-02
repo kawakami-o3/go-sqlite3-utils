@@ -57,6 +57,9 @@ func (r *resolver) function(e *parse.Expr) error {
 			r.c.refuseFunction(e.Text)
 		}
 	}
+	if ok && (function.ReadsSubtype(e.Text) || e.Has(parse.FlagSubtypeArg)) {
+		markSubtypeArgs(e.List)
+	}
 	allowed := r.allowAgg
 	if agg {
 		// An aggregate may not be an argument of another.
@@ -202,6 +205,20 @@ func (c *compiler) checkFunction(e *parse.Expr) bool {
 		c.refuseFunction(e.Text)
 	}
 	return true
+}
+
+// markSubtypeArgs is resolveSetExprSubtypeArg: the subtypes of list are read.
+func markSubtypeArgs(list []*parse.Expr) {
+	for _, e := range list {
+		for e.Flags |= parse.FlagSubtypeArg; e.Op == parse.OpUPlus; e.Flags |= parse.FlagSubtypeArg {
+			e = e.Left
+		}
+		if q, ok := e.Query.(*query); ok && e.Op == parse.OpSelect {
+			for _, rc := range q.cols {
+				markSubtypeArgs([]*parse.Expr{rc.Expr})
+			}
+		}
+	}
 }
 
 // canReturnSubtype is sqlite3ExprCanReturnSubtype: whether the value of e may

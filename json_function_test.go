@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -220,6 +221,57 @@ func TestJSONSubtypePlans(t *testing.T) {
 	})
 }
 
+// TestJSONBuild compares the functions that make JSON of SQL values.
+func TestJSONBuild(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	values := []string{"NULL", "0", "-9223372036854775808", "1.5", "0.1", "1e300", "-0.0", "9e999", "-9e999", "123456789012345678.0", "1e-7", "5e-324", "''", "'[1]'", `'a"\b/''é'`, "char(0, 1, 8, 9, 10, 31, 127)",
+		"json('[1, {a:2}]')", "json('\"x\"')", "json(NULL)", "+json('[1]')", "json('[1]') || ''", "CAST(json('[1]') AS TEXT)", "CAST(json('12') AS INT)", "CAST(json('12') AS NUMERIC)", "CAST(json('12') AS BLOB)", "json_pretty('[1]')", "json_quote('a')", "json_quote(json_quote('a'))", "json_array()", "json_object()",
+		"json_array(1, 'a', json('[2]'))", "json_object('a', json('{b:1}'), 'a', 2)", "jsonb('[1,2]')", "jsonb_array(1, json('[2]'))", "jsonb_object('a', jsonb('[3]'))", "CAST(jsonb_array(1) AS BLOB)", "CAST(jsonb_array(1) AS TEXT)", "CAST(jsonb_array('[') AS TEXT)", "CAST(jsonb_array('{') AS TEXT)", "CAST(jsonb_array('a') AS TEXT)", "x''", "x'ff'", "x'00'", "x'01'", "x'5b'", "x'2b1f01'", "zeroblob(3)",
+		"coalesce(NULL, json('[1]'))", "ifnull(json('[1]'), 1)", "iif(1, json('[1]'), 2)", "nullif(json('[1]'), 1)", "max(json('[1]'), 'A')", "min(json('[1]'), 'z')", "likely(json('[1]'))", "lower(json('[1]'))", "substr(json('[1]'), 1)", "replace(json('[1]'), '', '')", "trim(json('[1]'))", "printf('%s', json('[1]'))",
+		"(SELECT json('[1]'))", "(SELECT '[1]')", "CASE WHEN 1 THEN json('[1]') END", "json('[1]') COLLATE nocase", "json('[1]') AND 1", "-json('1')", "json('[1]') -> 0", "subtype(json('1'))",
+		"x'1b23'", "x'2b1b23'", "json('" + strings.Repeat("[", 998) + strings.Repeat("]", 998) + "')", "json('" + strings.Repeat("[", 999) + strings.Repeat("]", 999) + "')", "json('" + strings.Repeat("[", 1000) + strings.Repeat("]", 1000) + "')", "json('" + strings.Repeat("{a:", 999) + "1" + strings.Repeat("}", 999) + "')",
+		"jsonb_array(json('" + strings.Repeat("[", 1000) + strings.Repeat("]", 1000) + "'))"}
+	var stmts []string
+	for _, v := range values {
+		if strings.Contains(v, "->") {
+			continue // not run yet
+		}
+		stmts = append(stmts, "SELECT subtype("+v+")", "SELECT json_quote("+v+")", "SELECT json_array("+v+", 1)", "SELECT jsonb_array(1, "+v+")", "SELECT json_object('k', "+v+")", "SELECT jsonb_object('k', "+v+", 'l', 2)", "SELECT json_object("+v+", 1, 'b', "+v+", 'c', 2)")
+	}
+	for _, args := range []string{"", "1", "'a'", "'a', 1, 'b'", "'a', x'ff', 1, 2", "1, x'ff'", "NULL, 1", "'a', x'1b23', 'b', x'ff'", "'a', x'ff', 'b', x'1b23'"} {
+		stmts = append(stmts, "SELECT json_object("+args+")", "SELECT jsonb_object("+args+")")
+	}
+	deep := jsonbNode(11, "", -1)
+	for range 1001 {
+		deep = jsonbNode(11, deep, -1)
+	}
+	for _, args := range []string{"x'ff', x'2b1b23'", "x'2b1b23', x'ff'", "x'ff', D", "D, x'ff'", "D, x'2b1b23'", "x'2b1b23', D", "D"} {
+		args = strings.ReplaceAll(args, "D", fmt.Sprintf("x'%x'", deep))
+		stmts = append(stmts, "SELECT json_array("+args+")", "SELECT jsonb_array("+args+")")
+	}
+	compareEach(t, sqlitecli.NewDB(t, "CREATE TABLE t(a)"), stmts)
+}
+
+// TestJSONSubtypeArgs compares programs in which a function reads the subtype of
+// its arguments, which an index on expressions does not have.
+func TestJSONSubtypeArgs(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	var stmts []string
+	for _, e := range []string{"json(a)", "+json(a)", "coalesce(json(a), 1)", "coalesce(+json(a), 1)", "lower(json(a))", "lower(b)", "+lower(b)", "json(a) || 'x'", "CASE WHEN c THEN json(a) END", "CAST(json(a) AS TEXT)", "json(a) COLLATE nocase",
+		"(SELECT json(a))", "(SELECT +json(a))", "(SELECT (SELECT json(a)))", "(SELECT json(a) UNION ALL SELECT 2)", "(SELECT 2 WHERE 0 UNION ALL SELECT json(a))", "(SELECT x FROM (SELECT json(a) x))", "json_quote(json(a))", "max(json(a), 'A')", "nullif(json(a), 1)", "json_array(json(a))", "(SELECT max(json(a)) FROM t)", "json(a) = '[1]'", "(json(a), 1) = ('[1]', 1)", "json(a) IN ('[1]')", "likely(json(a))", "jsonb(a)"} {
+		stmts = append(stmts, "SELECT json_array("+e+"), c FROM t WHERE json(a) > 'A'", "SELECT subtype("+e+"), hex("+e+") FROM t WHERE json(a) > 'A' AND lower(b) > ' '", "SELECT json_quote("+e+") FROM t WHERE lower(b) > 'a'")
+	}
+	stmts = append(stmts, "SELECT json_quote(x), subtype(x) FROM (SELECT json(a) x FROM t WHERE json(a) > 'A')", "SELECT json_quote(x), subtype(x) FROM (SELECT json(a) x FROM t LIMIT 5)", "SELECT json_quote(x), subtype(x) FROM (SELECT json(a) x FROM t UNION ALL SELECT json_quote(b) FROM t)", "SELECT subtype(x), subtype(y) FROM (SELECT DISTINCT json(a) x, json_quote(b) y FROM t) ORDER BY x",
+		"WITH s(x) AS MATERIALIZED (SELECT json(a) FROM t) SELECT json_array(x) FROM s", "WITH s(x) AS NOT MATERIALIZED (SELECT json(a) FROM t) SELECT json_array(x) FROM s", "WITH s(x) AS (SELECT json(a) FROM t) SELECT json_array(x, y) FROM s JOIN (SELECT json(a) y FROM t LIMIT 2)", "WITH RECURSIVE s(x, n) AS (SELECT json('[1]'), 1 UNION ALL SELECT json_array(x), n+1 FROM s WHERE n < 4) SELECT subtype(x), x FROM s",
+		"SELECT json_array(json(a), count(*)) FROM t GROUP BY json(a)", "SELECT json_array(max(json(a)), min(json(a))), subtype(max(json(a))) FROM t", "SELECT subtype(max(json(a))) FROM t GROUP BY c", "SELECT json_array(sum(c), max(b)) FROM t GROUP BY json(a) HAVING json_quote(json(a)) > 'A'", "SELECT json_quote(json(a)) FROM t ORDER BY json_quote(json(a)) DESC", "SELECT c FROM t WHERE json_quote(json(a)) = '[1]'",
+		"SELECT json_array(t.a, json(u.a)) FROM t LEFT JOIN t u ON json(u.a) = t.b", "SELECT json_quote(b) FROM t WHERE b = json('[1]')", "SELECT json_array(json_quote(json(a)), json_quote(a || 'x'), json_quote(b || 'x')) FROM t", "SELECT json_quote(column1) FROM (VALUES (json('[1]')), (json('[2]')))",
+		"CREATE INDEX k ON t(json_quote(json(a)))", "CREATE INDEX k2 ON t(json_array(json(a), b)) WHERE json_object('a', json(a)) > 'a'", "INSERT INTO t VALUES (json_array(1, json('[2]')), jsonb_array(1, json('[2]')), 9)", "UPDATE t SET b = json_object('a', json(a))", "SELECT a, hex(b), c FROM t WHERE json_quote(json(a)) > 'A'")
+	comparePlans(t, `CREATE TABLE t(a, b, c INT); INSERT INTO t VALUES ('[1]', '[1]', 1), ('{"a":1}', 'Q', 2), ('3', NULL, 0), ('"s"', '[2]', NULL);
+		CREATE INDEX i ON t(json(a), lower(b)); CREATE INDEX i2 ON t(lower(b), c, a); CREATE INDEX i3 ON t(b, c) WHERE b = json('[1]');`, stmts)
+}
+
 // compareJSONB compares the JSON functions on blobs, and on the same as texts
 // as far as they go.
 func compareJSONB(t *testing.T, blobs []string) {
@@ -383,5 +435,106 @@ func TestJSONBRandom(t *testing.T) {
 			}
 			compareJSONB(t, blobs)
 		})
+	}
+}
+
+// call is a random expression of the functions that make and read subtypes.
+func (g jsonGen) call(depth int) string {
+	if depth == 0 || g.r.Intn(6) == 0 {
+		return g.pick("a", "b", "c", "d", "NULL", "1.5", "'x\"y'", "json(a)", "json(a)", "jsonb(a)", "json('[1,2]')", "jsonb('{\"a\":1}')")
+	}
+	x := func() string { return g.call(depth - 1) }
+	switch g.r.Intn(16) {
+	case 0, 1:
+		return "json_quote(" + x() + ")"
+	case 2, 3:
+		return g.pick("json_array(", "jsonb_array(") + x() + ", " + x() + ")"
+	case 4:
+		return g.pick("json_object(", "jsonb_object(") + "'k', " + x() + ", CAST(coalesce(c, '') AS TEXT), " + x() + ")"
+	case 5:
+		return g.pick("coalesce(", "ifnull(", "nullif(", "max(", "min(") + x() + ", " + x() + ")"
+	case 6:
+		return "iif(" + g.pick("c", "d", "a") + ", " + x() + ", " + x() + ")"
+	case 7:
+		return "+" + x()
+	case 8:
+		return "CAST(" + x() + " AS " + g.pick("TEXT", "BLOB", "NUMERIC", "INT") + ")"
+	case 9:
+		return "(" + x() + " COLLATE " + g.pick("nocase", "binary") + ")"
+	case 10:
+		return "(" + x() + " || " + x() + ")"
+	case 11:
+		return "(SELECT " + x() + ")"
+	case 12:
+		return "(SELECT " + g.pick("max(", "min(") + x() + ") FROM t u WHERE u.c = t.c)"
+	case 13:
+		return "(SELECT x FROM (SELECT " + x() + " AS x" + g.pick("", " LIMIT 1", " FROM t LIMIT 1") + "))"
+	case 14:
+		return g.pick("lower(", "hex(", "subtype(", "likely(", "typeof(") + x() + ")"
+	}
+	return "CASE " + g.pick("c", "d") + " WHEN 1 THEN " + x() + " ELSE " + x() + " END"
+}
+
+// TestJSONCallRandom compares random expressions of these functions.
+func TestJSONCallRandom(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	for seed := *jsonFrom; seed < *jsonFrom+*jsonSeeds; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			g := jsonGen{rand.New(rand.NewSource(int64(seed)))}
+			var stmts []string
+			for range 60 {
+				e := g.call(4)
+				stmts = append(stmts, "SELECT subtype("+e+"), typeof("+e+"), hex("+e+") FROM t"+g.pick("", "", " WHERE json(a) > 'A'", " ORDER BY json(a)", " ORDER BY json_quote(json(a))"))
+			}
+			compareSelects(t, sqlitecli.NewDB(t, `CREATE TABLE t(a, b, c INT, d); INSERT INTO t VALUES ('[1]', 'x', 1, 2.5), ('{"a":[true]}', NULL, 2, '[3]'), ('"s"', x'3132', NULL, 1);
+				CREATE INDEX i ON t(json(a)); CREATE INDEX i2 ON t(c, json_quote(json(a)));`), stmts)
+		})
+	}
+}
+
+// compareSelects compares the opcodes, and the rows or the error, of stmts.
+func compareSelects(t *testing.T, db string, stmts []string) {
+	t.Helper()
+	script := cliPrelude
+	for _, s := range stmts {
+		script += "EXPLAIN " + s + ";\nSELECT '" + marker + "';\n" + s + ";\nSELECT '" + marker + "';\n"
+	}
+	stdout, msgs := sqlitecli.RunBoth(t, db, script)
+	parts := strings.Split(stdout, marker+"\n")
+	if len(parts) != 2*len(stmts)+1 {
+		t.Fatalf("sqlite3 ran %d of %d statements: %q", len(parts)/2, len(stmts), msgs)
+	}
+	conn, err := sqlite.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for i, s := range stmts {
+		var want []string
+		for _, line := range splitLines(parts[2*i]) {
+			f := strings.Split(line, unitSep)
+			want = append(want, explainOp(f[1], f[7]))
+		}
+		got, err := goExplain(db, s)
+		if len(want) == 0 && len(msgs) > 0 && errString(err) == msgs[0] {
+			msgs = msgs[1:] // and once more as it runs
+		} else if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: %v\n got %v\nwant %v", s, err, got, want)
+		}
+		lines, rows := goLines(conn, s), strings.ReplaceAll(parts[2*i+1], unitSep, "|")
+		if msg, failed := strings.CutPrefix(lines, "error: "); failed {
+			if len(msgs) == 0 || errNumber.ReplaceAllString(msgs[0], "") != msg {
+				t.Errorf("%s: %s, want %q", s, lines, msgs)
+				return
+			}
+			msgs = msgs[1:]
+		} else if lines != rows {
+			t.Errorf("%s\n got %q\nwant %q", s, lines, rows)
+		}
+	}
+	if len(msgs) > 0 {
+		t.Errorf("sqlite3 has more errors: %q", msgs)
 	}
 }

@@ -41,10 +41,13 @@ func (t Type) String() string {
 // Value is one SQL value. Only the field matching Type is meaningful:
 // Int for Integer, Float for Real, Bytes for Text and Blob.
 type Value struct {
-	Type  Type
-	Int   int64
-	Float float64
-	Bytes []byte
+	Type Type
+	// Subtype tells functions more about the value, 'J' that a text is JSON, or
+	// is 0. It is not stored in a record.
+	Subtype byte
+	Int     int64
+	Float   float64
+	Bytes   []byte
 }
 
 func IntValue(i int64) Value       { return Value{Type: Integer, Int: i} }

@@ -379,7 +379,7 @@ func (c *compiler) resumeSub(co *coroutine, brk int) int {
 func (c *compiler) columnsToCopies(src *source, start int) {
 	for i := start; i < c.addr(); i++ {
 		if op := &c.ops[i]; op.Opcode == vdbe.OpColumn && op.P1 == src.cur {
-			*op = vdbe.Op{Opcode: vdbe.OpCopy, P1: src.co.base + op.P2, P2: op.P3}
+			*op = vdbe.Op{Opcode: vdbe.OpCopy, P1: src.co.base + op.P2, P2: op.P3, P5: vdbe.CopyClrSubtype}
 		}
 	}
 }

@@ -61,6 +61,10 @@ const (
 	subtypeFuncs = "-> json json_array json_array_insert json_extract json_group_array json_group_object " +
 		"json_insert json_object json_patch json_quote json_remove json_replace json_set jsonb_array " +
 		"jsonb_group_array jsonb_group_object jsonb_object"
+	// subtypeReaders use the subtypes of their arguments (SQLITE_SUBTYPE).
+	subtypeReaders = "json_array json_array_insert json_group_array json_group_object json_insert json_object " +
+		"json_quote json_replace json_set jsonb_array jsonb_array_insert jsonb_group_array jsonb_group_object " +
+		"jsonb_insert jsonb_object jsonb_replace jsonb_set subtype"
 	// shellFuncs are not of the library, but the shell or an extension
 	// built with it: a call is neither known to fail nor to work.
 	shellFuncs = "base64 base85 decimal decimal_add decimal_cmp decimal_exp decimal_mul decimal_pow2 " +
@@ -138,6 +142,12 @@ func Deterministic(name string, n int) bool {
 // a subtype.
 func ResultSubtype(name string) bool {
 	return slices.Contains(strings.Fields(subtypeFuncs), fold(name))
+}
+
+// ReadsSubtype reports whether the function called name uses the subtypes of its
+// arguments.
+func ReadsSubtype(name string) bool {
+	return slices.Contains(strings.Fields(subtypeReaders), fold(name))
 }
 
 // fold is parse.FoldName.

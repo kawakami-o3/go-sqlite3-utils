@@ -93,7 +93,7 @@ func (w *jsonWriter) element(i int) int {
 	case jsonbText5:
 		w.text5(payload)
 	case jsonbTextRaw:
-		w.out = append(appendJSONChars(append(w.out, '"'), payload), '"')
+		w.str(payload)
 	case jsonbArray, jsonbObject:
 		open, end, seps := jsonBrackets(typ)
 		w.write(open)
@@ -284,7 +284,7 @@ func jsonFunc(args []record.Value, _ Collation) (record.Value, error) {
 	}
 	w := &jsonWriter{blob: blob}
 	w.element(0)
-	return w.result()
+	return w.marked(false)
 }
 
 func jsonPrettyFunc(args []record.Value, _ Collation) (record.Value, error) {

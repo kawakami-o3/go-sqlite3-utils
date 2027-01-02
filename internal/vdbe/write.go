@@ -316,7 +316,7 @@ func (vm *VM) stepWrite(op *Op) (ok bool, err error) {
 		// OP_RowData, for the rows of an ephemeral table.
 		e := vm.cursors[op.P1].eph
 		vm.regs[op.P2] = record.BlobValue(e.rows[e.idx])
-	case OpNoop, OpExplain, OpExpire, OpClrSubtype:
+	case OpNoop, OpExplain, OpExpire:
 		// Expire: the schema cookie has changed, so the other statements
 		// are compiled again when they next start. ClrSubtype: no value has a
 		// subtype.
