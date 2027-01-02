@@ -144,9 +144,8 @@ func TestExprSubqueryErrors(t *testing.T) {
 
 	db := sqlitecli.NewDB(t, flattenSetup)
 	for want, stmts := range map[string][]string{
-		"table-valued functions":                              {"SELECT 1 IN t(1)"},
-		"WITH in an expression":                               {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
-		"INSERT ... SELECT reading the table it inserts into": {"INSERT INTO e SELECT (SELECT max(x) FROM e), 1", "INSERT INTO e VALUES (3, 4), ((SELECT max(x) FROM e), 2)"},
+		"table-valued functions": {"SELECT 1 IN t(1)"},
+		"WITH in an expression":  {"SELECT (WITH x AS (SELECT 1) SELECT 1)"},
 	} {
 		for _, s := range stmts {
 			expectRefused(t, db, s, want)

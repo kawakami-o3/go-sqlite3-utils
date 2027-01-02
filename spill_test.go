@@ -103,6 +103,8 @@ func TestSpill(t *testing.T) {
 		{name: "after a failed INSERT", setup: spillRollbackSetup,
 			stmts: []string{"INSERT INTO t SELECT k, v FROM src", "INSERT INTO t SELECT k, v FROM src WHERE k < 1500 AND k > 1",
 				"DELETE FROM t WHERE a % 3 <> 0", "INSERT INTO t SELECT k + 5000, v FROM src WHERE k > 1", "SELECT a FROM t"}},
+		{name: "INSERT of the table's own rows", setup: tableSetup(4096, 3000, "i", "1000"),
+			stmts: []string{"INSERT INTO t SELECT a + 10000, b FROM t", "INSERT INTO t SELECT -a, b FROM t LIMIT 3000", "INSERT INTO t SELECT a + 1, b FROM t WHERE a < 0"}},
 	}
 	// The cache holds few pages of 64 KiB, and many of 512 bytes.
 	for _, c := range []struct{ size, n int }{{512, 6000}, {2048, 5000}, {8192, 5000}, {65536, 5000}} {

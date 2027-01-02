@@ -92,16 +92,7 @@ func TestJoinNames(t *testing.T) {
 		`SELECT "(subquery-2)".column1, zz FROM (VALUES (1), ((SELECT 2)))`, `SELECT "(subquery-2)".column1, zz FROM (VALUES (1), (2))`, `SELECT "(subquery-3)".column1, zz FROM (VALUES (1), (2))`,
 		"SELECT * FROM (SELECT y FROM a, b)", "SELECT zz FROM (SELECT y FROM a, b)", "SELECT y FROM (SELECT y FROM a UNION ALL SELECT z FROM a, b)",
 	}
-	refused := false
-	compareWrites(t, joinSetup, stmts, func(s, err, want string) {
-		if want != "" || !strings.Contains(err, "reading the table it inserts into") {
-			t.Errorf("%.300s: %s, want %s", s, err, want)
-		}
-		refused = true
-	})
-	if !refused {
-		t.Error("INSERT INTO a ... FROM a: not refused")
-	}
+	compareWrites(t, joinSetup, stmts, func(s, err, want string) { t.Errorf("%.300s: %s, want %s", s, err, want) })
 	// As deep as the parser's stack goes, and more.
 	db := sqlitecli.NewDB(t, joinSetup)
 	rep := strings.Repeat
