@@ -83,7 +83,7 @@ func TestExpressionIndexErrors(t *testing.T) {
 			}
 		}
 	}
-	expectRefused(t, db, "CREATE INDEX i ON t(a, json_valid(c))", "function json_valid")
+	expectRefused(t, db, "CREATE INDEX i ON t(a, json_patch(c, 1))", "function json_patch")
 	expectRefused(t, db, "CREATE INDEX i ON t(a + ?1)", "bound parameters")
 	db = sqlitecli.NewDB(t, partialTables+partialTable+partialFill+"; CREATE INDEX ta ON t(a, a + 1);")
 	for _, s := range []string{"SELECT zz FROM t", "UPDATE t SET zz = 1", "DELETE FROM t WHERE a = 'x' COLLATE nosuch", "INSERT INTO t(a) VALUES (1, 2)"} {
@@ -108,7 +108,7 @@ func TestExpressionIndexStored(t *testing.T) {
 	}
 	// A function that the program which made the file has added, and terms that
 	// are not read.
-	for x, want := range map[string]string{"nofunc(a)": "", "iif(0, nofunc(a), 1) + abs(nofunc(a))": "", "a + nofunc(a)": "", "nofunc(b) = 'x' COLLATE nosuch": "", "json_valid(nofunc(a))": "", "json_valid(a)": "function json_valid", "b REGEXP 'x'": "on expressions", "b -> 'x'": "function ->"} {
+	for x, want := range map[string]string{"nofunc(a)": "", "iif(0, nofunc(a), 1) + abs(nofunc(a))": "", "a + nofunc(a)": "", "nofunc(b) = 'x' COLLATE nosuch": "", "json_patch(nofunc(a), 1)": "", "json_patch(a, 1)": "function json_patch", "b REGEXP 'x'": "on expressions", "b -> 'x'": "function ->"} {
 		db := sqlitecli.NewDB(t, stored(x))
 		before := readFile(t, db)
 		for _, s := range []string{partialFill, "INSERT INTO t(a) VALUES (1)"} {
