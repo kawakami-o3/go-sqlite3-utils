@@ -85,12 +85,7 @@ func TestExpressionIndexErrors(t *testing.T) {
 	}
 	expectRefused(t, db, "CREATE INDEX i ON t(a, round(c))", "function round")
 	expectRefused(t, db, "CREATE INDEX i ON t(a + ?1)", "bound parameters")
-	// What is not built yet.
 	db = sqlitecli.NewDB(t, partialTables+partialTable+partialFill+"; CREATE INDEX ta ON t(a, a + 1);")
-	for _, s := range []string{"SELECT * FROM t", "SELECT 1 FROM src JOIN t", "SELECT 1 IN (SELECT b FROM t)", "SELECT 5 IN (SELECT a FROM t)", "UPDATE t SET b = 1", "UPDATE t SET a = 1 WHERE id = 3", "DELETE FROM t WHERE a = 1", "INSERT INTO t(a) SELECT a FROM t"} {
-		expectRefused(t, db, s, "on expressions")
-	}
-	// The errors sqlite3 reports come first.
 	for _, s := range []string{"SELECT zz FROM t", "UPDATE t SET zz = 1", "DELETE FROM t WHERE a = 'x' COLLATE nosuch", "INSERT INTO t(a) VALUES (1, 2)"} {
 		_, want := sqlitecli.RunErr(t, db, cliPrelude+s+";\n")
 		if got := errString(goExec(db, s)); got != want || want == "" {

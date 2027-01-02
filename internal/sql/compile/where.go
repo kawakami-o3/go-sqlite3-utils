@@ -7,6 +7,7 @@ import (
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/fp"
 
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/parse"
+	"github.com/kawakami-o3/go-sqlite3-utils/internal/sql/schema"
 	"github.com/kawakami-o3/go-sqlite3-utils/internal/vdbe"
 )
 
@@ -39,7 +40,8 @@ type term struct {
 	truthProb int
 
 	// What exprAnalyze records for exprAnalyzeOrTerm:
-	leftCol bool // leftCursor is set: the left side is a column, of any table
+	leftCol bool // leftCursor is set: the left side is at, of any table
+	at      tabCol
 	allowed bool // allowedOp(op) held when the term was analyzed
 	single  bool // eOperator is one of WO_SINGLE
 	eq      bool // eOperator is WO_EQ
@@ -115,12 +117,12 @@ func (w *whereClause) addUsage(m *uint64) func(e *parse.Expr) bool {
 	}
 }
 
-// leftMask is the mask of leftCursor: the table of the column on the left of t.
+// leftMask is the mask of leftCursor: the table of what is on the left of t.
 func (w *whereClause) leftMask(t *term) uint64 {
 	if !t.leftCol {
 		return 0
 	}
-	return w.mask(t.col().Cursor)
+	return w.mask(t.at.cur)
 }
 
 // woAll reports eOperator & WO_ALL != 0 for term i: a comparison with a
@@ -132,10 +134,10 @@ func (w *whereClause) woAll(i int) bool {
 	return t.single || t.orWc != nil || (t.leftCol && t.equiv)
 }
 
-// ownCol reports whether the column on the left of t is one of the table of
+// ownCol reports whether what is on the left of t is of the table of
 // cursor cur (leftCursor).
 func (t *term) ownCol(cur int) bool {
-	return t.leftCol && t.col().Cursor == cur
+	return t.leftCol && t.at.cur == cur
 }
 
 // left is the left side of t, or the element of it t is for.
@@ -145,9 +147,6 @@ func (t *term) left() *parse.Expr {
 	}
 	return t.e.Left
 }
-
-// col is the column on the left of t, which has one (leftCol).
-func (t *term) col() *parse.Expr { return comparedColumn(t.left(), t.e.Op) }
 
 // comparison is the comparison of t, whose affinity and collation an index is
 // to have: for an element of an IN that with the column of the SELECT.
@@ -332,17 +331,29 @@ func (w *whereClause) commute(e *parse.Expr) {
 	}
 }
 
-// comparedColumn is exprMightBeIndexed for the operand e of op: the column
-// it is, or that its first element is for an inequality, or nil.
-func comparedColumn(e *parse.Expr, op parse.Op) *parse.Expr {
-	e = skipCollate(e)
+// compared is exprMightBeIndexed for the operand e of op: the column it is, or
+// schema.ExprCol for an expression that a table has an index on. Of a row value in
+// an inequality the first element counts.
+func (w *whereClause) compared(e *parse.Expr, op parse.Op) (tabCol, bool) {
 	if e != nil && e.Op == parse.OpVector && (op == parse.OpLt || op == parse.OpLe || op == parse.OpGt || op == parse.OpGe) {
 		e = e.List[0]
 	}
-	if e == nil || e.Op != parse.OpColumn {
-		return nil
+	if e == nil {
+		return tabCol{}, false
 	}
-	return e
+	if e.Op == parse.OpColumn {
+		return tabCol{e.Cursor, e.ColIdx}, true
+	}
+	for _, src := range w.tabs {
+		for _, ix := range src.tab.Indexes {
+			for _, x := range w.c.exprs(src, ix) {
+				if isIndexed(e, x, src.cur) && !exprConst(x, false) {
+					return tabCol{src.cur, schema.ExprCol}, true
+				}
+			}
+		}
+	}
+	return tabCol{}, false
 }
 
 // allowedOp is allowedOp, for the operators in scope.
@@ -409,11 +420,11 @@ restart:
 		// Both sides reading a table leaves only WO_EQUIV in opMask, which
 		// is not one of WO_SINGLE.
 		opAll := prereqLeft&t.prereqRight == 0
-		leftCol := comparedColumn(left, e.Op) != nil
+		at, leftCol := w.compared(left, e.Op)
 		if leftCol {
-			t.leftCol, t.single, t.eq = true, opAll, opAll && e.Op == parse.OpEq
+			t.leftCol, t.at, t.single, t.eq = true, at, opAll, opAll && e.Op == parse.OpEq
 		}
-		if comparedColumn(right, e.Op) != nil && right.Fixed == nil {
+		if at, ok := w.compared(right, e.Op); ok && right.Fixed == nil {
 			n, dup := i, e
 			equiv := false
 			if leftCol {
@@ -426,7 +437,7 @@ restart:
 			w.commute(dup)
 			nt := &w.terms[n]
 			nt.prereqRight, nt.prereqAll = prereqLeft|extraRight, prereqAll
-			nt.leftCol, nt.allowed, nt.single, nt.eq = true, true, opAll, opAll && dup.Op == parse.OpEq
+			nt.leftCol, nt.at, nt.allowed, nt.single, nt.eq = true, at, true, opAll, opAll && dup.Op == parse.OpEq
 			nt.equiv = equiv
 		} else if e.Op == parse.OpIsNull && !outerON && !canBeNull(left) {
 			// Only the operator changes: a copy of the term, in a branch of
@@ -453,10 +464,14 @@ restart:
 			return nil // the other terms are still analyzed
 		}
 		t.prereqRight = w.inUsage(e)
-		// exprAnalyze: a column on the left makes a WO_IN term, unless the
+		// exprAnalyze: what is on the left makes a WO_IN term, unless the
 		// list reads the table too (opMask WO_EQUIV).
-		if skipCollate(t.left()).Op == parse.OpColumn {
-			t.leftCol, t.single = true, w.usage(e.Left)&t.prereqRight == 0
+		left := skipCollate(e.Left)
+		if t.field > 0 {
+			left = left.List[t.field-1]
+		}
+		if at, ok := w.compared(left, e.Op); ok {
+			t.leftCol, t.at, t.single = true, at, w.usage(e.Left)&t.prereqRight == 0
 		}
 		// A term for each element, all of the same expression. This one is
 		// not tested if an index does it for all of them.
@@ -474,7 +489,7 @@ restart:
 		if l := e.Left; l.Op == parse.OpColumn && l.ColIdx >= 0 && !outerON {
 			// x > NULL, for a search of an index on x.
 			nt := &w.terms[w.add(&parse.Expr{Op: parse.OpGt, Left: l.Copy(), Right: &parse.Expr{Op: parse.OpNull}}, i)]
-			nt.vnull, nt.leftCol, nt.allowed, nt.single = true, true, true, true
+			nt.vnull, nt.leftCol, nt.at, nt.allowed, nt.single = true, true, tabCol{l.Cursor, l.ColIdx}, true, true
 			nt.prereqAll = w.usage(l)
 		}
 	case parse.OpFunction:
@@ -658,22 +673,22 @@ func (w *whereClause) combineDisjuncts(one, two term) error {
 // own collation is not the comparison's. The column is one of the tables tabs.
 func (w *whereClause) orToIN(orWc *whereClause, tabs uint64) *parse.Expr {
 	var in []*parse.Expr // the alternatives with the column on the left
-	var col *parse.Expr
+	var col *term        // the first of them
 	// Both sides of the first alternative may be columns of tabs: the second
 	// try is with the column of another table.
 	for try := 0; try < 2 && in == nil; try++ {
 		i := slices.IndexFunc(orWc.terms, func(t term) bool {
-			return w.leftMask(&t)&tabs != 0 && (col == nil || !t.ownCol(col.Cursor))
+			return w.leftMask(&t)&tabs != 0 && (col == nil || !t.ownCol(col.at.cur))
 		})
 		if i < 0 {
 			return nil
 		}
-		col = orWc.terms[i].col()
+		col = &orWc.terms[i]
 		for _, t := range orWc.terms[i:] {
-			if !t.ownCol(col.Cursor) {
+			if !t.ownCol(col.at.cur) {
 				continue
 			}
-			if aff := affinity(t.e.Right); t.col().ColIdx != col.ColIdx || aff != 0 && aff != affinity(t.e.Left) {
+			if aff := affinity(t.e.Right); t.at != col.at || t.at.col == schema.ExprCol && exprCompare(t.e.Left, col.e.Left) != 0 || aff != 0 && aff != affinity(t.e.Left) {
 				in = nil
 				break
 			}

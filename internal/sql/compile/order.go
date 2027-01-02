@@ -177,7 +177,12 @@ func intValue(e *parse.Expr) (int32, bool) {
 
 // exprCompare is sqlite3ExprCompare with no parser and iTab -1: 0 when a
 // and b are the same, 1 when they differ only by a COLLATE, 2 otherwise.
-func exprCompare(a, b *parse.Expr) int {
+func exprCompare(a, b *parse.Expr) int { return exprCompareOn(a, b, -1) }
+
+// exprCompareOn is sqlite3ExprCompare with iTab cur: b may be of the definition of
+// an index, with columns of cursor -1, which are the same as those of the cursor
+// cur in a.
+func exprCompareOn(a, b *parse.Expr, cur int) int {
 	if a == nil || b == nil {
 		if a == b {
 			return 0
@@ -192,11 +197,11 @@ func exprCompare(a, b *parse.Expr) int {
 		}
 		return 2
 	}
-	if a.Op != b.Op {
-		if a.Op == parse.OpCollate && exprCompare(a.Left, b) < 2 {
+	if a.Op != b.Op && !(a.Op == opAggColumn && b.Op == parse.OpColumn && b.Cursor < 0 && a.Cursor == cur) {
+		if a.Op == parse.OpCollate && exprCompareOn(a.Left, b, cur) < 2 {
 			return 1
 		}
-		if b.Op == parse.OpCollate && exprCompare(a, b.Left) < 2 {
+		if b.Op == parse.OpCollate && exprCompareOn(a, b.Left, cur) < 2 {
 			return 1
 		}
 		return 2
@@ -226,17 +231,17 @@ func exprCompare(a, b *parse.Expr) int {
 	if (a.Flags^b.Flags)&(parse.FlagCommuted|parse.FlagDistinct) != 0 {
 		return 2
 	}
-	if a.Fixed == nil && b.Fixed == nil && exprCompare(a.Left, b.Left) != 0 {
+	if a.Fixed == nil && b.Fixed == nil && exprCompareOn(a.Left, b.Left, cur) != 0 {
 		return 2
 	}
-	if exprCompare(a.Right, b.Right) != 0 {
+	if exprCompareOn(a.Right, b.Right, cur) != 0 {
 		return 2
 	}
 	if len(a.List) != len(b.List) {
 		return 2
 	}
 	for i := range a.List {
-		if exprCompare(a.List[i], b.List[i]) != 0 {
+		if exprCompareOn(a.List[i], b.List[i], cur) != 0 {
 			return 2
 		}
 	}
@@ -244,7 +249,7 @@ func exprCompare(a, b *parse.Expr) int {
 		if a.ColIdx != b.ColIdx || (a.Op == parse.OpTruth && a.Not != b.Not) {
 			return 2
 		}
-		if (a.Op == parse.OpColumn || a.Op == opAggColumn || a.Op == opIfNullRow) && a.Cursor != b.Cursor {
+		if (a.Op == parse.OpColumn || a.Op == opAggColumn || a.Op == opIfNullRow) && a.Cursor != b.Cursor && a.Cursor != cur {
 			return 2
 		}
 	}
@@ -281,7 +286,7 @@ func nnColl(k collation) string {
 // whose right side reads no table, or else the first one; nil without any.
 func (w *whereClause) findTerm(cur, col, mask int, notReady uint64) *term {
 	var first *term
-	for _, h := range w.scan(cur, col, mask, notReady, nil) {
+	for _, h := range w.scan(cur, col, mask, notReady, nil, nil) {
 		t := &h.wc.terms[h.i]
 		if t.prereqRight == 0 && h.op&(woEq|woIs) != 0 {
 			return t

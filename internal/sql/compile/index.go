@@ -15,10 +15,9 @@ import (
 // plus 1 + i.
 
 // writeIndexes tells whether a statement (as "UPDATE of") can keep the
-// indexes of t in step: those on expressions only for an INSERT. With
-// statistics, whose costs plan does not know, it is refused too when sqlite3
-// could use an index to find the rows of its WHERE, one with a column that the
-// WHERE mentions (maybe a skip-scan) or a partial one.
+// indexes of t in step. With statistics, whose costs plan does not know, it is
+// refused too when sqlite3 could use an index to find the rows of its WHERE, one
+// with a column that the WHERE mentions (maybe a skip-scan), a partial one or one on expressions.
 func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string) error {
 	mentioned := map[int]bool{}
 	var walk func(e *parse.Expr)
@@ -43,10 +42,11 @@ func (c *compiler) writeIndexes(t *schema.Table, where *parse.Expr, verb string)
 		walk(where)
 	}
 	for _, ix := range t.Indexes {
-		if ix.Opaque || ix.Exprs != nil && verb != "INSERT into" {
+		_, err := c.indexExprs(t, ix)
+		if ix.Opaque || err != nil && where != nil {
 			return fmt.Errorf("unsupported: %s a table with an index on expressions or with a WHERE that is not supported", verb)
 		}
-		if c.analyzed && where != nil && ix.Where != nil || slices.ContainsFunc(ix.Cols, func(i int) bool { return mentioned[i] }) {
+		if c.analyzed && where != nil && (ix.Where != nil || ix.Exprs != nil) || slices.ContainsFunc(ix.Cols, func(i int) bool { return mentioned[i] }) {
 			return fmt.Errorf("unsupported: %s table %s that could use one of its indexes", verb, t.Name)
 		}
 	}
@@ -221,11 +221,12 @@ func (c *compiler) uniqueConstraint(t *schema.Table, ix *schema.Index) {
 	c.emit(vdbe.Op{Opcode: vdbe.OpHalt, P1: code, P2: 2, P4: strings.Join(names, ", "), P5: vdbe.ConstraintUnique})
 }
 
-// insertIndexes is the indexes' part of sqlite3CompleteInsertion.
-func (c *compiler) insertIndexes(t *schema.Table, cur int, regs []int, p5 uint16) {
+// insertIndexes is the indexes' part of sqlite3CompleteInsertion. An UPDATE leaves
+// an entry as it is if its record is NULL (see deleteIndexes).
+func (c *compiler) insertIndexes(t *schema.Table, cur int, regs []int, update bool, p5 uint16) {
 	for i, ix := range t.Indexes {
 		if regs[i] != 0 {
-			if ix.Where != nil {
+			if ix.Where != nil || update && ix.Exprs != nil {
 				c.emit(vdbe.Op{Opcode: vdbe.OpIsNull, P1: regs[i], P2: c.addr() + 2})
 			}
 			c.emit(vdbe.Op{Opcode: vdbe.OpIdxInsert, P1: cur + 1 + i, P2: regs[i], P3: regs[i] + 1, P4: indexKeyLen(ix), P5: p5})
@@ -267,6 +268,9 @@ func (r *tempRange) release(at, n int) {
 //
 // A column that the index before has at the same place is not read again
 // when the key goes to the same registers in sqlite3 (see tempRange).
+//
+// The record in regs of an index on expressions becomes NULL if it is the entry
+// already.
 func (c *compiler) deleteIndexes(t *schema.Table, cur int, regs []int, noSeek int) {
 	var prior *schema.Index
 	var at, reg int
@@ -299,6 +303,10 @@ func (c *compiler) deleteIndexes(t *schema.Table, cur int, regs []int, noSeek in
 		}
 		for k := 0; k < nCol; k++ {
 			col := column(ix, k)
+			if col == schema.ExprCol {
+				c.indexField(t, ix, k, cur, 0, reg+k)
+				continue
+			}
 			if prior != nil && k <= len(prior.Cols) && column(prior, k) == col {
 				continue
 			}
@@ -312,7 +320,20 @@ func (c *compiler) deleteIndexes(t *schema.Table, cur int, regs []int, noSeek in
 				*last = vdbe.Op{Opcode: vdbe.OpNoop}
 			}
 		}
-		c.emit(vdbe.Op{Opcode: vdbe.OpIdxDelete, P1: cur + 1 + i, P2: reg, P5: uint16(nCol)})
+		del := vdbe.Op{Opcode: vdbe.OpIdxDelete, P1: cur + 1 + i, P2: reg, P5: uint16(nCol)}
+		if ix.Exprs != nil {
+			var fields []int
+			for k, col := range ix.Cols {
+				if col == schema.ExprCol {
+					fields = append(fields, k)
+				}
+			}
+			del.P4 = fields
+			if regs != nil {
+				del.P3 = regs[i]
+			}
+		}
+		c.emit(del)
 		c.resolveLabel(skip)
 		prior = ix
 	}

@@ -79,6 +79,9 @@ var arithOps = map[parse.Op]vdbe.Opcode{
 // and return the register holding the result.
 func (c *compiler) codeTarget(e *parse.Expr, target int) int {
 	for {
+		if c.codeIndexed(e, target) {
+			return target
+		}
 		switch e.Op {
 		case parse.OpCollate, parse.OpUPlus:
 			if e.Op == parse.OpCollate && !hasCollate(e) {

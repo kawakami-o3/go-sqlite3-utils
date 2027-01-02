@@ -91,6 +91,10 @@ type compiler struct {
 	// partial are the columns that are constant by the WHERE of a partial index
 	// (pIdxPartExpr).
 	partial []partialColumn
+	// indexed are the expressions that an index has the value of (pIdxEpr), and
+	// exprsOf what indexExprs has resolved.
+	indexed []indexedExpr
+	exprsOf map[*schema.Index][]*parse.Expr
 	// recursive is the table of each term of a FROM clause that reads the
 	// recursive common table expression it is in.
 	recursive map[*parse.TableRef]*schema.Table
@@ -957,10 +961,11 @@ func colUsed(q *query, cur int) int {
 	return n
 }
 
-// checkIndexes refuses the query q, which reads src, if src has an index on
-// expressions, and with statistics, whose costs plan does not know, if sqlite3
-// might use an index: a partial one, one that holds every column the query
-// reads (a covering index scan), one with a column the WHERE clause mentions
+// checkIndexes refuses the query q, which reads src, if src has an index whose
+// definition is not supported, and with statistics, whose costs plan does not
+// know, if sqlite3 might use an index: a partial one or one on expressions, one
+// that holds every column the query reads (a covering index scan), one with a
+// column the WHERE clause mentions
 // (maybe a skip-scan over the columns before it), or one with a column that
 // orders the rows.
 func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
@@ -968,12 +973,15 @@ func (c *compiler) checkIndexes(q *query, src *source, distinct bool) error {
 		return nil
 	}
 	for _, ix := range src.tab.Indexes {
-		if ix.Unread() {
+		if _, err := c.indexExprs(src.tab, ix); ix.Opaque || err != nil {
 			return fmt.Errorf("unsupported: query on table %s, which has an index on expressions or with a WHERE that is not supported", src.tab.Name)
 		}
 	}
 	if !c.analyzed {
 		return nil
+	}
+	if slices.ContainsFunc(src.tab.Indexes, func(ix *schema.Index) bool { return ix.Exprs != nil }) {
+		return fmt.Errorf("unsupported: query on table %s, which has an index on expressions, with ANALYZE statistics", src.tab.Name)
 	}
 	used := map[string]bool{}
 	var walk func(e *parse.Expr, inWhere bool)

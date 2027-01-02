@@ -273,7 +273,7 @@ func (c *compiler) insertStmt(ins *parse.Insert, sch *schema.Schema) (*vdbe.Prog
 	aff := c.prepareIndexes(t, cur, regIdx, regRowid, regData, 0)
 	c.emit(vdbe.Op{Opcode: vdbe.OpMakeRecord, P1: regData, P2: nCol, P3: regRec, P4: aff})
 	// sqlite3CompleteInsertion.
-	c.insertIndexes(t, cur, regIdx, vdbe.FlagUseSeek)
+	c.insertIndexes(t, cur, regIdx, false, vdbe.FlagUseSeek)
 	// OPFLAG_USESEEKRESULT: there is no REPLACE.
 	p5 := uint16(vdbe.FlagNChange | vdbe.FlagLastRowid | vdbe.FlagUseSeek)
 	if appendFlag {

@@ -140,13 +140,18 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 	regIdx := make([]int, len(t.Indexes))
 	for i, ix := range t.Indexes {
 		// The rows of a partial index change with the columns of its WHERE.
-		changes := chngRowid || slices.ContainsFunc(ix.Cols, func(col int) bool { return xref[col] >= 0 })
+		changes := chngRowid || slices.ContainsFunc(ix.Cols, func(col int) bool { return col >= 0 && xref[col] >= 0 })
 		if ix.Where != nil {
 			if cond, err := c.indexCondition(t, ix, cur); err == nil {
 				eachColumn(cond, cur, false, func(col int) { changes = changes || xref[col] >= 0 })
 			} else {
 				changes = true // to be refused
 			}
+		}
+		exprs, err := c.indexExprs(t, ix)
+		changes = changes || err != nil // to be refused
+		for _, x := range exprs {
+			eachColumn(x, -1, false, func(col int) { changes = changes || xref[col] >= 0 })
 		}
 		if changes {
 			regIdx[i] = c.allocIndexRegs(ix)
@@ -287,7 +292,7 @@ func (c *compiler) updateStmt(u *parse.Update, sch *schema.Schema) (*vdbe.Progra
 		c.emit(vdbe.Op{Opcode: vdbe.OpDelete, P1: cur})
 	}
 	// sqlite3CompleteInsertion.
-	c.insertIndexes(t, cur, regIdx, 0)
+	c.insertIndexes(t, cur, regIdx, true, 0)
 	p5 := uint16(vdbe.FlagNChange | vdbe.FlagIsUpdate)
 	if onePass == onePassMulti {
 		p5 |= vdbe.FlagSavePosition
