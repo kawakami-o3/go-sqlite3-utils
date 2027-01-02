@@ -183,6 +183,17 @@ func (c *compiler) codeCompound(q *query, to *selDest) error {
 	return nil
 }
 
+// mergeKeyInfo is multiSelectByMergeKeyInfo: the key of the ORDER BY of a
+// compound SELECT. A term without a COLLATE gets the collation of its column.
+func (c *compiler) mergeKeyInfo(q *query) *vdbe.KeyInfo {
+	for i, t := range q.terms {
+		if !hasCollate(t.e) {
+			q.terms[i].e = withCollate(t.e, nnColl(c.multiSelectCollSeq(q, t.col-1)))
+		}
+	}
+	return c.keyInfo(q.terms)
+}
+
 // codeMerge is multiSelectByMerge: the queries on both sides of the operator
 // are co-routines that give their rows in the order of q.terms, and the rows
 // are merged.
@@ -203,11 +214,8 @@ func (c *compiler) codeMerge(q *query, d *selDest) error {
 	for i, t := range q.terms {
 		permute[i] = t.col - 1
 		moved = moved || permute[i] != i
-		if !hasCollate(t.e) {
-			q.terms[i].e = withCollate(t.e, nnColl(c.multiSelectCollSeq(q, t.col-1)))
-		}
 	}
-	keyMerge := c.keyInfo(q.terms)
+	keyMerge := c.mergeKeyInfo(q)
 
 	// regPrev is set once the n registers after it hold a row that was put out.
 	regPrev := 0

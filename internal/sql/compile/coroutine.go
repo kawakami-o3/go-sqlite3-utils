@@ -339,8 +339,11 @@ func (s *source) disableUnused() {
 
 // matchSubOrder is wherePathMatchSubqueryOB: it sets sat for the terms that
 // the ORDER BY of the subquery satisfies, and returns whether the loop runs
-// backwards.
+// backwards. That of a recursive one does not order its rows.
 func (s *source) matchSubOrder(terms []orderTerm, mode orderMode, sat []bool) (rev bool) {
+	if s.sub.recursive() {
+		return false
+	}
 	i := 0
 	for i < len(sat) && sat[i] {
 		i++
