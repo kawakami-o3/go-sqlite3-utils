@@ -135,7 +135,7 @@ func TestPartialIndexStored(t *testing.T) {
 	expectRefused(t, db, partialFill, "function json_patch")
 	expectRefused(t, db, "INSERT INTO t(a) VALUES (1)", "function json_patch")
 	// A condition that is not read is not taken for none.
-	for w, want := range map[string]string{"b REGEXP 'x'": "a WHERE that is not supported", "b -> 'x'": "function ->"} {
+	for w, want := range map[string]string{"b REGEXP 'x'": "a WHERE that is not supported"} {
 		db := sqlitecli.NewDB(t, stored(w))
 		expectRefused(t, db, partialFill, want)
 		expectRefused(t, db, "INSERT INTO t(a) VALUES (1)", want)

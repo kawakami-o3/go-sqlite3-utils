@@ -234,9 +234,6 @@ func TestJSONBuild(t *testing.T) {
 		"jsonb_array(json('" + strings.Repeat("[", 1000) + strings.Repeat("]", 1000) + "'))"}
 	var stmts []string
 	for _, v := range values {
-		if strings.Contains(v, "->") {
-			continue // not run yet
-		}
 		stmts = append(stmts, "SELECT subtype("+v+")", "SELECT json_quote("+v+")", "SELECT json_array("+v+", 1)", "SELECT jsonb_array(1, "+v+")", "SELECT json_object('k', "+v+")", "SELECT jsonb_object('k', "+v+", 'l', 2)", "SELECT json_object("+v+", 1, 'b', "+v+", 'c', 2)")
 	}
 	for _, args := range []string{"", "1", "'a'", "'a', 1, 'b'", "'a', x'ff', 1, 2", "1, x'ff'", "NULL, 1", "'a', x'1b23', 'b', x'ff'", "'a', x'ff', 'b', x'1b23'"} {
@@ -272,8 +269,100 @@ func TestJSONSubtypeArgs(t *testing.T) {
 		CREATE INDEX i ON t(json(a), lower(b)); CREATE INDEX i2 ON t(lower(b), c, a); CREATE INDEX i3 ON t(b, c) WHERE b = json('[1]');`, stmts)
 }
 
+// jsonPaths are right and wrong paths, in full and short for the arrows.
+var jsonPaths = []string{"$", "", "$x", "$.", "$..a", "$[", "$[]", "$[a]", "$[0", "$[-1]", "$[0]x", "$[#", "$[#]", "$[#-]", "$[#-0]", "$[#-1]", "$[#-2]", "$[#-99]", "$[#-1", "$[#+1]", "$[0]", "$[1]", "$[2]", "$[01]", "$[ 0]", "$[4294967295]", "$[4294967296]", "$[99999999999999999999999999]", "$[18446744073709551616]", "$[#-18446744073709551617]", "$[#-99999999999999999999999999]",
+	"$.a", "$.b", "$.a.b", "$.a[1]", "$.a[#-1].c", "$[1].a", "$[0][0]", "$.\"a\"", "$.\"a", "$.\"a\"b", "$.\"\"", "$.\"a\\\"b\"", "$.\"a\\", "$.\"\\u0061\"", "$.\"\\x61\"", "$.\\u0061", "$.a b", "$.é", "$.\"\\u00e9\"", "$.\"\\ud83d\\ude00\"", "$.\"a.b\"", "$.a.b.", "$.zz[", "$.a[", "$.a$", "$.A", "$a", " $", "$ .a", "$.c.d", "$.'a'", "$.a''b",
+	"a", "b", "a.b", "0", "1", "-1", "-2", "[0]", "[1]", "[#-1]", "[]", "[", "[a", "[a]", "a b", "a_b", "_", "1a", "é", "a\"b", "\"a\"", ".a", "😀", "#-1"}
+
+// TestJSONPath compares the functions that take a path.
+func TestJSONPath(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	docs := []string{`{"a":1,"b":[1,2,{"c":3}],"a":2}`, `{"a":[10,{"b":1},{"c":"x"}],"":5,"b":null}`, `[1,[2,3],{"a":{"b":true}}]`, `[[1,"x"],{"a":"y"}]`, `[]`, `{}`, `5`, `"text"`, `null`, `{a:1,"a\"b":2,"a b":3,'a.b':4,"é":5,"\u00e9":6,"😀":7,a_b:8,_:9,"1":10,"A":11}`, `{"\u0061":1,"b\n":2}`, `{"\x61":{b:[1,2,3]}}`, `{"\ud83d\ude00":1,"\
+a":2}`, `{"c":{"d":"\ud800"}}`, `[1,`, ``}
+	var stmts []string
+	for _, d := range docs {
+		for _, p := range jsonPaths {
+			x := sqlBytes(d) + ", " + sqlBytes(p)
+			arrow := sqlBytes(d) + " %s " + sqlBytes(p)
+			stmts = append(stmts, "SELECT json_extract("+x+")", "SELECT json_type("+x+")", "SELECT json_array_length("+x+")", "SELECT "+fmt.Sprintf(arrow, "->"), "SELECT "+fmt.Sprintf(arrow, "->>"), "SELECT jsonb_extract("+x+", '$.b')")
+		}
+	}
+	for _, p := range []string{"0", "1", "-1", "-2", "1.5", "-0", "9223372036854775807", "-9223372036854775808", "NULL", "x'61'", "x'2461'", "'a' || char(0) || 'b'", "'$.a' || char(0) || 'b'", "x''"} {
+		for _, d := range []string{`'[1,[2]]'`, `'{"a":1,"1.5":2,"":3}'`, "NULL", "'['", "x'ff'", "'{' || char(0)", "jsonb('[7,[8]]')", "5"} {
+			stmts = append(stmts, "SELECT "+d+" -> "+p, "SELECT "+d+" ->> "+p, "SELECT json_extract("+d+", "+p+")", "SELECT json_extract("+d+", '$', "+p+", '$.a')", "SELECT json_type("+d+", "+p+")", "SELECT json_array_length("+d+", "+p+")")
+		}
+	}
+	// Values, as SQL and as JSON.
+	for _, v := range []string{"0", "-0", "12", "-12", "9223372036854775807", "-9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "18446744073709551616", "0x1F", "-0x1F", "+5", "0x7fffffffffffffff", "0x8000000000000000", "-0x8000000000000000", "0xffffffffffffffff", "-0xffffffffffffffff", "0x1ffffffffffffffff", "0x00000000000000000001",
+		"1.5", "-1.5e-3", ".5", "5.", "-.5", "+.5", "1e400", "-1e400", "Infinity", "-Infinity", "NaN", "true", "false", "null", `""`, `"\u0000a"`, `"\0"`, `"\01"`, `"\ud83d\ude00\ud83d\u0061\udc00"`, `"\u00e9\u3042\u007f\u0080\u07ff\u0800\uffff"`, `"\x41\xe9\'\v\b\f\n\r\t\/\\"`, "\"a\\\nb\\\r\nc\\\u2028\"", "[1,2.50,0x10,'a']", `{a:.5,"b":"\x41"}`, "[]", "{}"} {
+		x := sqlBytes("[" + v + "]")
+		stmts = append(stmts, "SELECT json_extract("+x+", '$[0]')", "SELECT jsonb_extract("+x+", '$[0]')", "SELECT "+x+" -> 0", "SELECT "+x+" ->> 0", "SELECT json_type("+x+", '$[0]')", "SELECT json_extract("+x+", '$[0]', '$[1]', '$[0]')",
+			"SELECT subtype(json_extract("+x+", '$[0]'))", "SELECT subtype(jsonb_extract("+x+", '$[0]'))", "SELECT subtype("+x+" -> 0)", "SELECT subtype("+x+" ->> 0)", "SELECT json_array("+x+" -> 0, "+x+" ->> 0)")
+	}
+	stmts = append(stmts, "SELECT json_extract()", "SELECT json_extract('[')", "SELECT jsonb_extract(NULL)", "SELECT subtype(json_extract('[1]', '$', '$'))", "SELECT subtype(jsonb_extract('[1]', '$', '$'))", "SELECT json_extract('[1]', '$', NULL, '$x')", "SELECT json_extract('[1]', '$', '$x', NULL)")
+	// Numbers that only JSONB can hold, and elements of no type.
+	for _, b := range []string{jsonbNode(3, "", -1), jsonbNode(3, "-", -1), jsonbNode(3, "--5", -1), jsonbNode(3, "-+5", -1), jsonbNode(3, "12x", -1), jsonbNode(3, "12\r5x", -1), jsonbNode(3, " 12 ", -1), jsonbNode(3, "1.5", -1), jsonbNode(3, "1\x002", -1), jsonbNode(4, "0x", -1), jsonbNode(4, "0x1g", -1), jsonbNode(4, "0x1\x00g", -1), jsonbNode(4, "0X1F", -1), jsonbNode(4, "0x12345678901234567", -1),
+		jsonbNode(5, "", -1), jsonbNode(5, "1.5x", -1), jsonbNode(6, "-", -1), jsonbNode(6, "1", -1), jsonbNode(5, "1.5\x00x", -1), jsonbNode(9, `\`, -1), jsonbNode(9, `\u12`, -1), jsonbNode(10, "\\x4", -1), jsonbNode(10, `\u0041\q`, -1), "\x10a", "\x11a", "\x12a", "\x0d", "\x0e", "\x1fa", "\xc3\x011", "\xf3\x00\x00\x00\x00\x00\x00\x00\x011", "\x23"} {
+		x := fmt.Sprintf("x'%x'", jsonbNode(11, jsonbNode(7, "abcdefgh", -1)+b, -1))
+		stmts = append(stmts, "SELECT json_extract("+x+", '$[1]')", "SELECT "+x+" -> 1", "SELECT "+x+" ->> 1", "SELECT json_type("+x+", '$[1]')", "SELECT json_extract("+x+", '$[1]', '$[2]')", "SELECT json_extract("+x+", '$[1]', NULL)", "SELECT json_extract("+x+", '$[1].a')", "SELECT json_array_length("+x+")", "SELECT json_extract("+x+", '$[1][0]')")
+	}
+	// Objects with odd names, and that end too early.
+	label := func(typ byte, s string) string { return jsonbNode(typ, s, -1) }
+	pad := label(7, "abcdefgh") + "\x01"
+	for _, b := range []string{label(7, "a"), label(7, "zz"), label(7, "a") + "\x23", label(7, "zz") + "\x23", label(7, "zz") + "\x01" + label(7, "a") + "\x23", label(7, "a") + "\x13", label(7, "a\x00b") + "\x131", label(10, "a\x00b") + "\x131", label(8, `a\u0000b`) + "\x131", label(9, `\0`) + "\x131", label(7, "") + "\x131",
+		label(10, `a\b`) + "\x131", label(10, `\u0061`) + "\x131", label(7, `\u0061`) + "\x131", label(8, `\u0061`) + "\x131", label(9, `\x61`) + "\x131", label(9, `\`) + "\x131", "\x131\x131", "\x0b\x131", label(7, "a") + "\x0d", label(7, "zz") + "\x0d", label(7, "a") + "\xc3", "\xc7", label(7, "\xc3\xa9") + "\x131", label(7, "\xc3") + "\x131", label(9, "\\\n\xe3\x81\x82") + "\x131"} {
+		for _, x := range []string{jsonbNode(12, pad+b, -1), jsonbNode(11, jsonbNode(12, pad+b, -1)+"\x131\x131", -1)} {
+			for _, p := range []string{"$.a", `$."\u0061"`, `$."a\\b"`, "$.a.b", "$.nn", `$."\n"`, `$.""`, "$.é", `$."\u00e9"`, `$."\u3042"`, `$."a\\b"`} {
+				if x[0]&15 == 11 {
+					p = "$[0]" + p[1:]
+				}
+				stmts = append(stmts, fmt.Sprintf("SELECT json_extract(x'%x', %s)", x, sqlBytes(p)))
+			}
+		}
+	}
+	deep := strings.Repeat("[", 1000) + strings.Repeat("]", 1000)
+	obj := strings.Repeat("{a:", 999) + "[1]" + strings.Repeat("}", 999)
+	over := jsonbNode(11, "", -1)
+	for range 1001 {
+		over = jsonbNode(11, over, -1)
+	}
+	for _, n := range []int{997, 998, 999, 1000} {
+		stmts = append(stmts, "SELECT json_extract('"+deep+"', '$"+strings.Repeat("[0]", n)+"')", "SELECT json_extract('"+obj+"', '$"+strings.Repeat(".a", n)+"')", "SELECT json_type('"+deep+"', '$"+strings.Repeat("[#-1]", n)+"')")
+	}
+	x := fmt.Sprintf("x'%x'", over)
+	for _, n := range []int{998, 999, 1000} {
+		stmts = append(stmts, "SELECT json_type("+x+", '$"+strings.Repeat("[0]", n)+"')")
+	}
+	half := "'$" + strings.Repeat("[0]", 600) + "'"
+	stmts = append(stmts, "SELECT json_extract('"+deep+"', "+half+", "+half+", "+half+")")
+	for _, paths := range []string{"'$'", "'$', '$'", "'$', NULL", "'$', '$x'", "'$[0]'", "'$[0][0]'"} {
+		stmts = append(stmts, "SELECT json_extract("+x+", "+paths+")", "SELECT jsonb_extract("+x+", "+paths+")")
+	}
+	for part := range slices.Chunk(stmts, 1000) {
+		t.Run("part", func(t *testing.T) {
+			t.Parallel()
+			compareEach(t, sqlitecli.NewDB(t, "CREATE TABLE t(a)"), part)
+		})
+	}
+}
+
+// TestJSONPathPlans compares programs with these functions, on a table with
+// indexes on them.
+func TestJSONPathPlans(t *testing.T) {
+	t.Parallel()
+	requirePinned(t)
+	comparePlans(t, `CREATE TABLE t(id INTEGER PRIMARY KEY, a); INSERT INTO t(a) VALUES ('{"x":1,"y":[1,2]}'), ('{"x":"b","y":{"z":null}}'), (jsonb('{"x":2.5}')), (NULL), ('[3]');
+		CREATE INDEX i ON t(a ->> 'x'); CREATE INDEX i2 ON t(a -> 'y', a ->> '$.y[0]'); CREATE INDEX i3 ON t(json_extract(a, '$.y')) WHERE json_type(a) = 'object';`, []string{
+		"SELECT id FROM t WHERE a ->> 'x' = 1", "SELECT id, a ->> 'x' FROM t WHERE a ->> 'x' > 1", "SELECT id FROM t WHERE a ->> '$.x' = 1", "SELECT a ->> 'x' FROM t ORDER BY a ->> 'x' DESC", "SELECT a ->> 'x', count(*) FROM t GROUP BY a ->> 'x'",
+		"SELECT json_array(a -> 'y') FROM t WHERE a -> 'y' > 'A'", "SELECT json_array(a ->> 'x') FROM t WHERE a ->> 'x' IN (1, 'b')", "SELECT json_quote(json_extract(a, '$.y')) FROM t WHERE json_type(a) = 'object' AND json_extract(a, '$.y') > 'A'", "SELECT a -> 'y' -> 0, a -> 'y' ->> 'z' FROM t", "SELECT a -> 'x' || 'q', a ->> 'x' || 'q' FROM t",
+		"SELECT (SELECT a -> 'x'), (SELECT a ->> 'x') FROM t", "SELECT (SELECT json_extract(a, '$.x')), (SELECT jsonb_extract(a, '$.y')) FROM t", "SELECT (SELECT json_type(a -> 'y')), (SELECT json_array_length(json_extract(a, '$.y'))) FROM t", "SELECT u.id, v.id FROM t u JOIN t v ON u.a ->> 'x' = v.a ->> 'x'", "SELECT id FROM t WHERE a ->> 'x' = 1 AND a ->> 'x' = id",
+		"SELECT max(a ->> 'x'), min(a -> 'y') FROM t", "SELECT DISTINCT json_type(a, '$.y') FROM t", "CREATE INDEX k ON t(json_array_length(a, '$.y'), jsonb_extract(a, '$.y')) WHERE a ->> 'x' IS NOT NULL", "INSERT INTO t(a) VALUES (json_array(1) -> '$'), (json_object('x', 7, 'y', json('[9]')))", "UPDATE t SET a = a -> '$' WHERE a ->> 'x' = 7", "DELETE FROM t WHERE a ->> 'x' = 'b'", "SELECT id, a FROM t",
+	})
+}
+
 // compareJSONB compares the JSON functions on blobs, and on the same as texts
-// as far as they go.
+// as far as they go, those that may fail with a few of the calls in turn.
 func compareJSONB(t *testing.T, blobs []string) {
 	t.Helper()
 	var rows []string
@@ -290,9 +379,12 @@ func compareJSONB(t *testing.T, blobs []string) {
 		"SELECT rowid, hex(jsonb(v)), typeof(jsonb(v)) FROM j WHERE json_valid(v, 6)",
 		"SELECT jsonb(v) FROM j WHERE NOT json_valid(v, 6)",
 	})
+	exprs := []string{"json_type(v, '$[0]')", "json_type(v)", "json_extract(v, '$')", "v -> 1", "v ->> 1", "json_extract(v, '$.a', '$[1].b')", "jsonb_extract(v, '$.key', '$')", "jsonb_extract(v, '$[#-1]')", "json_array_length(v)", "json_extract(v, '$.\"\\u0061\"')", "v -> '$.key[0]'", "json_extract(v, '$[0][0][0][0]')", "json(v)", "json_pretty(v, '-')"}
 	var each []string
 	for i := range blobs {
-		each = append(each, fmt.Sprintf("SELECT json(v) FROM j WHERE rowid = %d", i+1), fmt.Sprintf("SELECT json_pretty(v, '-') FROM j WHERE rowid = %d", i+1))
+		for k := range 3 {
+			each = append(each, fmt.Sprintf("SELECT %s FROM j WHERE rowid = %d", exprs[(i+k*5)%len(exprs)], i+1))
+		}
 	}
 	compareEach(t, db, each)
 }
@@ -378,6 +470,7 @@ func TestJSONRandom(t *testing.T) {
 				"SELECT rowid, json_valid(v), json_valid(v, 2), json_error_position(v), hex(v) FROM j",
 				"SELECT rowid, hex(jsonb(v)), hex(json(v)), hex(json_pretty(v)), hex(v) FROM j WHERE json_valid(v, 2)",
 				"SELECT count(*) > 200 AND count(*) < 900 FROM j WHERE json_valid(v, 2)",
+				"SELECT rowid, hex(json_extract(v, '$.a')), hex(v -> 0), hex(v ->> 'b_1'), typeof(v ->> 0), hex(json_extract(v, '$[1].a', '$.\"$x\"', '$[#-1]')), json_type(v, '$.é'), json_array_length(v), hex(jsonb_extract(v, '$.\"\\u0061b\"', '$.ab')) FROM j WHERE json_valid(v, 2)",
 			})
 		})
 	}
@@ -441,7 +534,7 @@ func TestJSONBRandom(t *testing.T) {
 // call is a random expression of the functions that make and read subtypes.
 func (g jsonGen) call(depth int) string {
 	if depth == 0 || g.r.Intn(6) == 0 {
-		return g.pick("a", "b", "c", "d", "NULL", "1.5", "'x\"y'", "json(a)", "json(a)", "jsonb(a)", "json('[1,2]')", "jsonb('{\"a\":1}')")
+		return g.pick("a", "b", "c", "d", "NULL", "1.5", "'x\"y'", "json(a)", "json(a)", "jsonb(a)", "json('[1,2]')", "jsonb('{\"a\":1}')", "a -> 'a'", "(a ->> '$[0]')", "json_extract(d, '$')", "jsonb_extract(a, '$.a')")
 	}
 	x := func() string { return g.call(depth - 1) }
 	switch g.r.Intn(16) {
